@@ -40,6 +40,22 @@ type ebpfTotals struct {
 	InvalidIP                            uint64
 }
 
+type collectorFailure struct {
+	stage string
+	err   error
+}
+
+func (e *collectorFailure) Error() string { return e.stage + ": " + e.err.Error() }
+func (e *collectorFailure) Unwrap() error { return e.err }
+
+func collectorIssue(err error, unavailable string) string {
+	var failure *collectorFailure
+	if errors.As(err, &failure) {
+		return failure.stage
+	}
+	return unavailable
+}
+
 type ebpfSampler struct {
 	collection      *ebpf.Collection
 	links           []link.Link
@@ -68,7 +84,7 @@ func startEBPF(cfg Config) (*ebpfSampler, error) {
 		return nil, err
 	}
 	if len(iface.HardwareAddr) != 6 && dev.Attrs().EncapType != "none" {
-		return nil, errors.New("unsupported capture link format")
+		return nil, &collectorFailure{"peer_link_unsupported", errors.New("unsupported capture link format")}
 	}
 	var tcxErr error
 	if !cfg.ForceClassic {
@@ -94,12 +110,12 @@ func startEBPF(cfg Config) (*ebpfSampler, error) {
 func loadEBPFSampler(spec *ebpf.CollectionSpec, cfg Config, dev netlink.Link, classic bool) (*ebpfSampler, error) {
 	collection, err := ebpf.NewCollection(spec)
 	if err != nil {
-		return nil, fmt.Errorf("load eBPF sampler: %w", err)
+		return nil, &collectorFailure{"peer_load_failed", err}
 	}
 	s := &ebpfSampler{collection: collection, peers: collection.Maps["peer_bytes"], counters: collection.Maps["bucket_totals"]}
 	if err := s.attach(dev, cfg.LocalAddresses, classic); err != nil {
 		s.Close()
-		return nil, err
+		return nil, &collectorFailure{"peer_attach_failed", err}
 	}
 	return s, nil
 }

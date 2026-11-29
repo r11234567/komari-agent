@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -158,7 +159,11 @@ func (c *Client) runTrafficHelper(ctx context.Context, identity credentials.Iden
 	}
 	const setpriv = "/usr/bin/setpriv"
 	if err := hostops.TrustedPath(setpriv); err != nil {
-		return errors.Join(&trafficHelperError{"helper_setpriv_unavailable"}, err)
+		reason := "helper_setpriv_untrusted"
+		if errors.Is(err, os.ErrNotExist) {
+			reason = "helper_setpriv_unavailable"
+		}
+		return errors.Join(&trafficHelperError{reason}, err)
 	}
 	executable := c.hostManifest.Executable
 	if err := hostops.TrustedPath(executable); err != nil {
@@ -184,16 +189,19 @@ func (c *Client) runTrafficHelper(ctx context.Context, identity credentials.Iden
 	}
 	defer read.Close()
 	cmd.ExtraFiles = []*os.File{write}
+	// Linux ties Pdeathsig to the creating OS thread. Keep that thread
+	// alive until Wait returns so the runtime cannot retire it mid-capture.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	err = cmd.Start()
 	write.Close()
 	if err != nil {
-		return err
+		return errors.Join(&trafficHelperError{"helper_exec_failed"}, err)
 	}
 	// The pipe closes even if the child dies before acquiring collector.lock.
 	ready, err := io.ReadAll(io.LimitReader(read, 128))
 	if err != nil || len(ready) == 0 {
-		_ = cmd.Wait()
-		return errors.New("collector did not become ready")
+		return errors.Join(&trafficHelperError{"helper_not_ready"}, err, cmd.Wait())
 	}
 	sampler, reason, _ := strings.Cut(strings.TrimSpace(string(ready)), " ")
 	if sampler == "error" {
@@ -207,5 +215,5 @@ func (c *Client) runTrafficHelper(ctx context.Context, identity credentials.Iden
 	err = cmd.Wait()
 	cancel()
 	<-done
-	return err
+	return errors.Join(&trafficHelperError{"helper_exited"}, err)
 }

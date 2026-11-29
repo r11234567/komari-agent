@@ -51,12 +51,21 @@ func init() {
 			}
 			cfg.SplitRoute = split
 			cfg.SevereBytes = severeBytes
+			started := false
 			err = trafficwatch.RunManaged(ctx, cfg, func(sampler, reason string) {
+				started = true
 				_, _ = fmt.Fprintln(ready, sampler, reason)
 				_ = ready.Close()
 			})
-			if errors.Is(err, syscall.EWOULDBLOCK) {
-				_, _ = fmt.Fprintln(ready, "error collector_locked")
+			if err != nil && !started {
+				reason := "collector_start_failed"
+				switch {
+				case errors.Is(err, syscall.EWOULDBLOCK):
+					reason = "collector_locked"
+				case errors.Is(err, os.ErrPermission):
+					reason = "collector_permission_denied"
+				}
+				_, _ = fmt.Fprintln(ready, "error", reason)
 			}
 			return err
 		},

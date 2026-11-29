@@ -79,11 +79,12 @@ func runWithStatus(ctx context.Context, cfg Config, ready func(string, string)) 
 		defer managed.Close()
 		reason := ""
 		if managed.peer == nil {
-			reason = "peer_capture_unavailable"
+			managed.peerIssue = collectorIssue(err, "peer_capture_unavailable")
+			reason = managed.peerIssue
+		} else if managed.workloads == nil {
+			reason = managed.workloadIssue
 		} else if managed.cfg.SplitRoute {
 			reason = "split_default_route"
-		} else if managed.workloads == nil {
-			reason = "workloads_unavailable"
 		}
 		if ready != nil {
 			ready(managed.Name(), reason)
@@ -439,6 +440,21 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	if o.PeerPartial {
 		coverage.LatestIssues = append(coverage.LatestIssues, "peer_detail_limited")
 	}
+	if p.cfg.Managed {
+		coverage.LatestIssues = append(coverage.LatestIssues, o.collectorIssues...)
+		if o.workloadCompat {
+			coverage.LatestIssues = append(coverage.LatestIssues, "workload_address_match")
+		}
+		if o.workloadOverflow {
+			coverage.LatestIssues = append(coverage.LatestIssues, "workload_map_overflow")
+		}
+		if o.workloadAddressGap {
+			coverage.LatestIssues = append(coverage.LatestIssues, "workload_address_gap")
+		}
+		if !o.dropAvailable {
+			coverage.LatestIssues = append(coverage.LatestIssues, "firewall_drops_unavailable")
+		}
+	}
 	if p.cfg.Managed && p.cfg.SplitRoute {
 		coverage.LatestIssues = append(coverage.LatestIssues, "split_default_route")
 		p.hour.Partial = true
@@ -462,6 +478,20 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	}
 	for name, count := range o.serviceTotals {
 		p.hour.Services[name] = p.hour.Services[name].add(count)
+	}
+	if !p.cfg.Managed && p.cfg.Xray == nil && !o.Partial && !o.partial && !o.servicePartial &&
+		(coverage.LastScope == "interface_ip" || coverage.LastScope == "host_addresses") {
+		// IPAccounting can include loopback, extra interfaces and aliased
+		// units. Only a single operator-verified public source is eligible.
+		if len(p.cfg.Services) == 1 && p.cfg.Services[0].PublicInterfaceOnly {
+			name := p.cfg.Services[0].Group
+			if count, ok := o.services[name]; ok && count.RX <= o.totals().RX && count.TX <= o.totals().TX {
+				if p.hour.Attributed == nil {
+					p.hour.Attributed = make(map[string]Traffic)
+				}
+				p.hour.Attributed[name] = p.hour.Attributed[name].add(count)
+			}
+		}
 	}
 	if p.cfg.Managed {
 		p.hour.Workloads = addWorkloadCounts(p.hour.Workloads, o.workloads)

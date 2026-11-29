@@ -19,7 +19,7 @@ const (
 type managedSignal struct {
 	observed      Traffic
 	matched       Traffic // balanced workloads, not billable attribution
-	socketRX      uint64
+	socket        Traffic
 	reliable      bool
 	drops         bool
 	localDelivery bool
@@ -37,23 +37,25 @@ func (s managedSignal) decide(limit uint64) (string, uint8) {
 		return "usage_high", peerNone
 	}
 	if rx >= limit && tx <= rx/4 {
-		if s.reliable && s.localDelivery && s.socketRX <= rx/4 {
+		if s.reliable && s.socket.RX >= rx/4 {
+			return "usage_high", peerNone
+		}
+		if s.reliable && s.localDelivery && s.socket.RX < rx/4 {
 			return "ingress_delivery_suspected", peerIngress
 		}
-		return "ingress_unexplained", peerIngress
-	}
-	if tx >= limit && rx <= tx/4 {
-		return "egress_unexplained", peerEgress
-	}
-	if !s.reliable || s.matched.RX < rx/2 || s.matched.TX < tx/2 {
-		if rx < limit {
-			return "egress_unexplained", peerEgress
-		}
-		if tx < limit {
+		if rx/4 >= limit && tx <= rx/16 {
 			return "ingress_unexplained", peerIngress
 		}
-		return "bidirectional_unexplained", peerBoth
 	}
+	if tx >= limit && rx <= tx/4 {
+		if s.reliable && s.socket.TX >= tx/4 {
+			return "usage_high", peerNone
+		}
+		if tx/4 >= limit && rx <= tx/16 {
+			return "egress_unexplained", peerEgress
+		}
+	}
+	// Missing attribution or a split route cannot establish an incident.
 	return "usage_high", peerNone
 }
 
@@ -61,6 +63,43 @@ func (s managedSignal) normalBidirectional() bool {
 	rx, tx := s.observed.RX, s.observed.TX
 	return s.reliable && rx != 0 && tx != 0 && min(rx, tx) >= max(rx, tx)/2 &&
 		s.matched.RX >= rx/2 && s.matched.TX >= tx/2
+}
+
+func (s managedSignal) explainedSlice() bool {
+	if s.drops {
+		return false
+	}
+	rx, tx := s.observed.RX, s.observed.TX
+	return s.normalBidirectional() ||
+		s.reliable && (rx > 0 && tx <= rx/4 && s.socket.RX >= rx/4 ||
+			tx > 0 && rx <= tx/4 && s.socket.TX >= tx/4)
+}
+
+// Use the window's byte threshold once. A slow burst can cross it through
+// several smaller slices; each retained slice must still support the same
+// direction and reason without borrowing evidence from its neighbors.
+func (s managedSignal) supports(reason string) bool {
+	rx, tx := s.observed.RX, s.observed.TX
+	switch reason {
+	case "ingress_firewall_drop":
+		return rx > 0 && s.drops
+	case "ingress_delivery_suspected":
+		return rx > 0 && tx <= rx/4 && s.reliable && s.localDelivery && s.socket.RX < rx/4
+	case "ingress_unexplained":
+		return rx > 0 && tx <= rx/16 && !s.explainedSlice()
+	case "egress_unexplained":
+		return tx > 0 && rx <= tx/16 && !s.explainedSlice()
+	default:
+		return false
+	}
+}
+
+func (i *incident) addManagedSlice(o observation) {
+	var admitted uint8
+	if observationSignal([]observation{o}).supports(i.Reason) {
+		admitted = i.PeerScope
+	}
+	i.addManaged(o, admitted)
 }
 
 func (e *engine) addManaged(o observation) (snapshot, error) {
@@ -75,10 +114,14 @@ func (e *engine) addManaged(o observation) (snapshot, error) {
 	}
 	if e.active != nil && !o.End.After(e.active.until) {
 		// A subsequent, healthy bidirectional slice must not leak normal
-		// counterparties into an earlier incident.
-		continuing := observationSignal([]observation{o})
-		_, scope := continuing.decide(max(e.limits.Fast/4, 1))
-		e.active.addManaged(o, scope)
+		// counterparties into an earlier incident. The follow-up also needs
+		// to be large enough on its own, unlike the slices in the trigger.
+		var admitted uint8
+		signal := observationSignal([]observation{o})
+		if reason, scope := signal.decide(max(e.limits.Fast/4, 1)); reason == e.active.Reason {
+			admitted = scope
+		}
+		e.active.addManaged(o, admitted)
 		return e.active.record(), nil
 	}
 	e.active = nil
@@ -91,26 +134,47 @@ func (e *engine) addManaged(o observation) (snapshot, error) {
 	}
 	signal := observationSignal(recent)
 	reason, scope := signal.decide(e.limits.Fast)
+	trigger := recent
+	// A normal adjacent slice can mask direction imbalance in the full
+	// window. Check the remaining slices separately, without changing the
+	// amount used for a usage reminder.
+	if scope == peerNone {
+		var suspect []observation
+		for _, item := range recent {
+			if !observationSignal([]observation{item}).explainedSlice() {
+				suspect = append(suspect, item)
+			}
+		}
+		if len(suspect) > 0 && len(suspect) < len(recent) {
+			candidate := observationSignal(suspect)
+			if next, peer := candidate.decide(e.limits.Fast); peer != 0 && peer != peerNone {
+				reason, scope, signal, trigger = next, peer, candidate, suspect
+			}
+		}
+	}
 	limit := e.limits.Fast
-	if scope == peerNone && e.managedUsageLimit > limit {
-		limit = e.managedUsageLimit
-		reason, scope = signal.decide(limit)
+	if scope == peerNone {
+		limit = max(limit, e.managedUsageLimit)
+		if max(signal.observed.RX, signal.observed.TX) < limit {
+			return snapshot{}, nil
+		}
 	}
 	if reason == "" || (scope == peerNone && o.End.Before(e.usageCooldown)) ||
 		(scope != peerNone && o.End.Before(e.cooldownUntil)) {
 		return snapshot{}, nil
 	}
+	if reason == "ingress_unexplained" || reason == "egress_unexplained" {
+		limit *= 4
+	}
 	usePeers := scope != peerNone
 	e.active = &incident{
 		snapshot: snapshot{ID: uuid.NewString(), Reason: reason, Interface: e.iface, Sampler: e.backend,
-			TriggeredAt: o.End, PeerScope: scope, TriggerStart: recent[0].Start, TriggerObserved: signal.observed,
+			TriggeredAt: o.End, PeerScope: scope, TriggerStart: trigger[0].Start, TriggerObserved: signal.observed,
 			TriggerLimit: limit},
 		until: o.End.Add(followWindow), rx: make(map[netip.Addr]uint64), tx: make(map[netip.Addr]uint64),
 	}
 	for _, item := range recent {
-		segment := observationSignal([]observation{item})
-		_, itemScope := segment.decide(1)
-		e.active.addManaged(item, itemScope)
+		e.active.addManagedSlice(item)
 	}
 	if !usePeers {
 		e.active.Complete = true
@@ -135,7 +199,7 @@ func observationSignal(recent []observation) managedSignal {
 		dropBytes += item.firewallDrops
 		s.localDelivery = s.localDelivery && item.localDelivery
 		for name, data := range item.workloads {
-			s.socketRX += data.RX
+			s.socket = s.socket.add(data)
 			totals[name] = totals[name].add(data)
 		}
 	}
@@ -156,9 +220,12 @@ func (i *incident) addManaged(o observation, admitted uint8) {
 	}
 	t := o.totals()
 	o.InterfaceTotals = &t
+	if i.PeerScope == peerNone {
+		// Missing peer evidence cannot make a usage-only event partial.
+		o.PeerPartial, o.Unknown, o.InvalidIP = false, 0, 0
+	}
 	o.RX, o.RXOverflow = admittedPeers(o.RX, t.RX, (i.PeerScope == peerIngress || i.PeerScope == peerBoth), (admitted == peerIngress || admitted == peerBoth))
 	o.TX, o.TXOverflow = admittedPeers(o.TX, t.TX, (i.PeerScope == peerEgress || i.PeerScope == peerBoth), (admitted == peerEgress || admitted == peerBoth))
-	// Accounting-only events never contain peer detail, even overflow.
 	i.add(o)
 }
 

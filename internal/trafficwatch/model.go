@@ -99,15 +99,20 @@ func (s *snapshot) shift(delta time.Duration) {
 }
 
 type evidence struct {
-	xray           proxyTraffic
-	services       map[string]Traffic // Service bytes eligible for public-interface attribution.
-	serviceTotals  map[string]Traffic // All measured service bytes, for hourly reporting.
-	partial        bool
-	servicePartial bool
-	workloads      map[string]Traffic
-	workloadState  string
-	firewallDrops  uint64
-	localDelivery  bool
+	xray               proxyTraffic
+	services           map[string]Traffic // Service bytes eligible for public-interface attribution.
+	serviceTotals      map[string]Traffic // All measured service bytes, for hourly reporting.
+	partial            bool
+	servicePartial     bool
+	workloads          map[string]Traffic
+	workloadState      string
+	workloadCompat     bool
+	workloadOverflow   bool
+	workloadAddressGap bool
+	firewallDrops      uint64
+	dropAvailable      bool
+	collectorIssues    []string
+	localDelivery      bool
 }
 
 type observation struct {

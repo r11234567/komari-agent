@@ -3,6 +3,7 @@ package trafficwatch
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,12 +24,21 @@ func TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := startWorkloads(iface.Index, time.Now().UnixNano()-mono)
+		offset := time.Now().UnixNano() - mono
+		w, err := openWorkloads(iface.Index, offset, interfaceAddresses(iface), os.Getenv("KOMARI_FORCE_ADDRESS_MATCH") == "1")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer w.Close()
-		d, err := startDropCollector(iface.Index, time.Now().UnixNano()-mono)
+		backend := "cookie"
+		if w.compat {
+			backend = "address"
+		}
+		t.Logf("workload backend: %s", backend)
+		if want := os.Getenv("KOMARI_EXPECT_WORKLOAD_BACKEND"); want != "" && want != backend {
+			t.Fatalf("workload backend %s, want %s", backend, want)
+		}
+		d, err := startDropCollector(iface.Index, offset)
 		if err != nil {
 			t.Fatalf("%+v", err)
 		}
@@ -56,6 +66,24 @@ eth=bytes.fromhex('0200000000010200000000020800')
 for port in (29124,29125):
  for _ in range(8): raw.send(eth+ip+struct.pack('!HHHH',31000,port,1008,0)+b'x'*1000)
 for _ in range(8): assert len(listener.recv(2048))==1000
+lo=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+lo.bind(("::1",0))
+for _ in range(8): lo.sendto(b'x'*1000,lo.getsockname())
+v6=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+for _ in range(8): v6.sendto(b'x'*1000,("2001:db8::2",29124))
+listener6=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+listener6.bind(("2001:db8::1",29124))
+listener6.settimeout(2)
+src=socket.inet_pton(socket.AF_INET6,"2001:db8::2")
+dst=socket.inet_pton(socket.AF_INET6,"2001:db8::1")
+datagram=struct.pack("!HHHH",31000,29124,1008,0)+b'x'*1000
+pseudo=src+dst+struct.pack("!I3xB",len(datagram),17)+datagram
+v6sum=sum(struct.unpack("!"+"H"*(len(pseudo)//2),pseudo))
+while v6sum>>16: v6sum=(v6sum&65535)+(v6sum>>16)
+datagram=datagram[:6]+struct.pack("!H",(v6sum^65535) or 65535)+datagram[8:]
+frame=bytes.fromhex("02000000000102000000000286dd")+struct.pack("!IHBB",6<<28,len(datagram),17,64)+src+dst+datagram
+for _ in range(8): raw.send(frame)
+for _ in range(8): assert len(listener6.recv(2048))==1000
 `
 		before := time.Now().UTC().Truncate(captureSlice)
 		if out, err := exec.Command("python3", "-c", code).CombinedOutput(); err != nil {
@@ -67,16 +95,40 @@ for _ in range(8): assert len(listener.recv(2048))==1000
 		for it.Next(&key, &count) {
 			sum = sum.add(count)
 		}
-		if it.Err() != nil || sum.TX != 8*(1000+28) || sum.RX != 8*(1000+28) {
+		const expected = 8 * (1028 + 1048)
+		if it.Err() != nil || sum.TX != expected || sum.RX != expected {
 			t.Fatalf("selected-interface/loopback socket totals: %+v (error %v)", sum, it.Err())
 		}
 		after := time.Now().UTC().Truncate(captureSlice)
-		dropped := d.read(before)
+		dropped, err := d.read(before)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !after.Equal(before) {
-			dropped += d.read(after)
+			tail, err := d.read(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dropped += tail
 		}
 		if dropped != 8*(1000+28) {
 			t.Fatalf("firewall drop total: %d", dropped)
+		}
+		if w.compat {
+			if err := w.setAddresses([]netip.Addr{netip.MustParseAddr("2001:db8::1")}); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("python3", "-c", code).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			got := Traffic{}
+			it = w.collection.Maps["workload_bytes"].Iterate()
+			for it.Next(&key, &count) {
+				got = got.add(count)
+			}
+			if it.Err() != nil || got.TX-sum.TX != 8*1048 || got.RX-sum.RX != 8*1048 {
+				t.Fatalf("address change retained stale IPv4 counts: before %+v, after %+v, error %v", sum, got, it.Err())
+			}
 		}
 		state := t.TempDir()
 		if err := os.Chmod(state, 0o700); err != nil {
@@ -113,13 +165,14 @@ for _ in range(8): assert len(listener.recv(2048))==1000
 	cmd := exec.Command("unshare", "--net", "--", "bash", "-ceu", `
 ip link set lo up
 ip link add dummy0 type veth peer name fixture0
-sysctl -qw net.ipv6.conf.dummy0.disable_ipv6=1 net.ipv6.conf.fixture0.disable_ipv6=1
 ip link set dummy0 address 02:00:00:00:00:01
 ip link set fixture0 address 02:00:00:00:00:02
 ip addr add 192.0.2.1/24 dev dummy0
+ip -6 addr add 2001:db8::1/64 dev dummy0 nodad
 ip link set dummy0 up
 ip link set fixture0 up
 ip neigh replace 192.0.2.2 lladdr 02:00:00:00:00:02 dev dummy0
+ip -6 neigh replace 2001:db8::2 lladdr 02:00:00:00:00:02 dev dummy0
 exec env KOMARI_TEST_WORKLOAD_INNER=1 "$1" -test.run '^TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback$' -test.v
 `, "fixture", exe)
 	if data, err := cmd.CombinedOutput(); err != nil {

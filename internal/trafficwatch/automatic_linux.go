@@ -100,9 +100,14 @@ func ManagedConfig(stateDir, name string) (Config, error) {
 }
 
 func interfaceAddresses(iface *net.Interface) []netip.Addr {
+	addresses, _ := readInterfaceAddresses(iface)
+	return addresses
+}
+
+func readInterfaceAddresses(iface *net.Interface) ([]netip.Addr, error) {
 	raw, err := iface.Addrs()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var addresses []netip.Addr
 	for _, value := range raw {
@@ -112,7 +117,7 @@ func interfaceAddresses(iface *net.Interface) []netip.Addr {
 		}
 	}
 	slices.SortFunc(addresses, netip.Addr.Compare)
-	return slices.Compact(addresses)
+	return slices.Compact(addresses), nil
 }
 
 func automaticConfigForInterface(name string, source netip.Addr, addresses []netip.Addr, stateDir string) Config {
