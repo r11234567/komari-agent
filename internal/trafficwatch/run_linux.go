@@ -390,9 +390,11 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	}
 	if p.hour.Coverage == nil {
 		p.hour.Coverage = &hourCoverage{Sampler: p.source.Name(), Interface: p.cfg.Interface, ObservedSince: o.Start, Scope: scope, LastScope: scope}
-		if p.hour.Through.After(hour) {
+		if !p.cfg.Managed && p.hour.Through.After(hour) {
 			p.hour.Coverage.Issues = []string{"legacy_prefix"}
 			p.hour.Coverage.Scope = "mixed"
+		} else if p.cfg.Managed && o.Start.After(hour) {
+			p.hour.Coverage.Issues = []string{"started_mid_hour"}
 		}
 	}
 	coverage := p.hour.Coverage

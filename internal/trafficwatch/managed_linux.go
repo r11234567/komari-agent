@@ -25,6 +25,7 @@ type managedSampler struct {
 	drops       *dropCollector
 	previous    Traffic
 	tick        time.Time
+	first       time.Time
 	offset      int64
 	stats       map[time.Time]evidence
 	addresses   []netip.Addr
@@ -45,7 +46,11 @@ func startManagedSampler(cfg Config, peer *ebpfSampler) (*managedSampler, error)
 	if peer != nil {
 		offset = peer.offset
 	}
-	m := &managedSampler{cfg: cfg, index: iface.Index, peer: peer, offset: offset, stats: make(map[time.Time]evidence), addresses: cfg.LocalAddresses}
+	started := time.Unix(0, ns+offset).UTC()
+	// A mid-slice start cannot supply the beginning-of-slice interface counter.
+	// Only use the next boundary to establish a baseline.
+	first := started.Truncate(captureSlice).Add(captureSlice)
+	m := &managedSampler{cfg: cfg, index: iface.Index, peer: peer, first: first, offset: offset, stats: make(map[time.Time]evidence), addresses: cfg.LocalAddresses}
 	if _, err := m.readInterface(); err != nil {
 		return nil, err
 	}
@@ -114,6 +119,9 @@ func (m *managedSampler) Next() ([]sample, error) {
 		return nil, err
 	}
 	end := now.Add(-sealDelay).Truncate(captureSlice)
+	if end.Before(m.first) {
+		return nil, nil
+	}
 	refresh := end.After(m.tick)
 	if m.addrUpdates != nil {
 		for range min(len(m.addrUpdates), cap(m.addrUpdates)) {
