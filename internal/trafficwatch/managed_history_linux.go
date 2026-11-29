@@ -39,10 +39,13 @@ func (p *processor) loadManagedHistory(now time.Time) {
 			normal = append(normal, max(h.Observed.RX, h.Observed.TX)/30)
 		}
 	}
+	// A new node has no normal-use baseline. Use the sustained floor for
+	// informational reminders while leaving security trigger limits alone.
 	floor := p.engine.limits.Fast
-	p.engine.managedUsageLimit = floor
+	coldFloor := max(floor, p.engine.limits.Slow)
+	p.engine.managedUsageLimit = coldFloor
 	if len(normal) >= 12 {
 		slices.Sort(normal)
-		p.engine.managedUsageLimit = max(floor, 4*min(normal[len(normal)/2], 2*floor))
+		p.engine.managedUsageLimit = max(coldFloor, 4*min(normal[len(normal)/2], 2*floor))
 	}
 }

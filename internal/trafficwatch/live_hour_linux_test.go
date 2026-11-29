@@ -80,6 +80,35 @@ func TestEBPFPeerMismatchCannotInflateObservedBytes(t *testing.T) {
 	}
 }
 
+func TestManualHourOnlyAttributesOneVerifiedNonOverlappingSource(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Hour)
+	public := ServiceConfig{Group: "backup", Unit: "backup.service", PublicInterfaceOnly: true}
+	for _, tc := range []struct {
+		name     string
+		services []ServiceConfig
+		xray     *XrayConfig
+		count    Traffic
+		want     Traffic
+	}{
+		{"one verified source", []ServiceConfig{public}, nil, Traffic{800, 200}, Traffic{800, 200}},
+		{"second service may overlap", []ServiceConfig{public, {Group: "another", Unit: "another.service"}}, nil, Traffic{800, 200}, Traffic{}},
+		{"Xray may overlap", []ServiceConfig{public}, &XrayConfig{}, Traffic{800, 200}, Traffic{}},
+		{"exceeds interface in one direction", []ServiceConfig{public}, nil, Traffic{800, 501}, Traffic{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProcessor(&ebpfSampler{}, Config{StateDir: t.TempDir(), Interface: "eth0", Services: tc.services, Xray: tc.xray})
+			o := observation{sample: sample{Start: start, End: start.Add(captureSlice), InterfaceTotals: &Traffic{1000, 500}},
+				evidence: evidence{services: map[string]Traffic{"backup": tc.count}, serviceTotals: map[string]Traffic{"backup": tc.count}}}
+			if err := p.addHour(o, start); err != nil {
+				t.Fatal(err)
+			}
+			if p.hour.Attributed["backup"] != tc.want || p.hour.Services["backup"] != tc.count {
+				t.Fatalf("hour attributed=%v, raw=%v", p.hour.Attributed, p.hour.Services)
+			}
+		})
+	}
+}
+
 func TestManagedSegmentMidHourKeepsInterfaceCounterScope(t *testing.T) {
 	start := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
 	sampler := &managedSampler{}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,17 +34,37 @@ type workloadsCollector struct {
 	links      []link.Link
 	names      map[uint64]string
 	refreshed  time.Time
+	config     workloadConfig
+	compat     bool
 }
 
-func startWorkloads(index int, offset int64) (*workloadsCollector, error) {
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	cookie, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
-	_ = unix.Close(fd)
-	if err != nil {
-		return nil, err
+type workloadConfig struct {
+	Offset, NetNS     uint64
+	Index, Generation uint32
+}
+
+type workloadAddress struct {
+	IP         [16]byte
+	Generation uint32
+}
+
+func startWorkloads(index int, offset int64, addresses []netip.Addr) (*workloadsCollector, error) {
+	return openWorkloads(index, offset, addresses, false)
+}
+
+func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool) (*workloadsCollector, error) {
+	var cookie uint64
+	if !compat {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return nil, fmt.Errorf("open socket for network namespace cookie: %w", err)
+		}
+		cookie, err = unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
+		_ = unix.Close(fd)
+		compat = errors.Is(err, unix.ENOPROTOOPT)
+		if err != nil && !compat {
+			return nil, fmt.Errorf("read socket network namespace cookie: %w", err)
+		}
 	}
 	object := workloadsLittleEndian
 	if binary.NativeEndian.Uint16([]byte{1, 0}) != 1 {
@@ -52,40 +74,109 @@ func startWorkloads(index int, offset int64) (*workloadsCollector, error) {
 	if err != nil {
 		return nil, err
 	}
-	col, err := ebpf.NewCollection(spec)
-	if err != nil {
-		return nil, err
+	col, err := loadWorkloadPrograms(spec, compat)
+	if err != nil && !compat && lacksWorkloadCookie(err) {
+		compat = true
+		col, err = loadWorkloadPrograms(spec, true)
 	}
-	w := &workloadsCollector{collection: col}
-	if err := col.Maps["workload_config"].Put(uint32(0), struct {
-		Offset, NetNS uint64
-		Index, Pad    uint32
-	}{uint64(offset), cookie, uint32(index), 0}); err != nil {
+	if err != nil {
+		return nil, &collectorFailure{"workloads_load_failed", err}
+	}
+	w := &workloadsCollector{collection: col, compat: compat, config: workloadConfig{Offset: uint64(offset), NetNS: cookie, Index: uint32(index)}}
+	if err := w.setAddresses(addresses); err != nil {
 		w.Close()
 		return nil, err
+	}
+	prefix := "workload_"
+	if compat {
+		prefix += "compat_"
 	}
 	for _, hook := range []struct {
 		program string
 		attach  ebpf.AttachType
 	}{
-		{"workload_in", ebpf.AttachCGroupInetIngress}, {"workload_out", ebpf.AttachCGroupInetEgress},
+		{prefix + "in", ebpf.AttachCGroupInetIngress}, {prefix + "out", ebpf.AttachCGroupInetEgress},
 	} {
 		// Do not fall back to legacy cgroup attachment, which can survive a
 		// process crash. Older kernels can still report interface and TC data.
 		path, err := os.Open(cgroupRoot)
 		if err != nil {
 			w.Close()
-			return nil, err
+			return nil, fmt.Errorf("open cgroup root: %w", err)
 		}
 		l, err := link.AttachRawLink(link.RawLinkOptions{Target: int(path.Fd()), Program: col.Programs[hook.program], Attach: hook.attach})
 		path.Close()
 		if err != nil {
 			w.Close()
-			return nil, err
+			return nil, &collectorFailure{"workloads_attach_failed", fmt.Errorf("%s: %w", hook.program, err)}
 		}
 		w.links = append(w.links, l)
 	}
 	return w, nil
+}
+
+func loadWorkloadPrograms(spec *ebpf.CollectionSpec, compat bool) (*ebpf.Collection, error) {
+	selected := spec.Copy()
+	for name := range selected.Programs {
+		if strings.HasPrefix(name, "workload_compat_") != compat {
+			delete(selected.Programs, name)
+		}
+	}
+	return ebpf.NewCollection(selected)
+}
+
+func lacksWorkloadCookie(err error) bool {
+	var verifier *ebpf.VerifierError
+	if !errors.As(err, &verifier) {
+		return false
+	}
+	for _, line := range verifier.Log {
+		if (strings.Contains(line, "unknown func") || strings.Contains(line, "invalid func") || strings.Contains(line, "cannot use helper")) &&
+			(strings.Contains(line, "get_netns_cookie#122") || strings.Contains(line, "unknown#122")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *workloadsCollector) setAddresses(addresses []netip.Addr) error {
+	m := w.collection.Maps["workload_config"]
+	if !w.compat {
+		return m.Put(uint32(0), w.config)
+	}
+	if len(addresses) > 1024 {
+		return fmt.Errorf("workload address map capacity exceeded: %d", len(addresses))
+	}
+	local := w.collection.Maps["workload_local"]
+	next := w.config
+	next.Generation ^= 1
+	var key workloadAddress
+	var value uint8
+	var inactive []workloadAddress
+	it := local.Iterate()
+	for it.Next(&key, &value) {
+		if key.Generation == next.Generation {
+			inactive = append(inactive, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	for _, key := range inactive {
+		if err := local.Delete(key); err != nil {
+			return err
+		}
+	}
+	for _, addr := range addresses {
+		if err := local.Put(workloadAddress{IP: addr.As16(), Generation: next.Generation}, uint8(1)); err != nil {
+			return err
+		}
+	}
+	if err := m.Put(uint32(0), next); err != nil {
+		return err
+	}
+	w.config = next
+	return nil
 }
 
 func (w *workloadsCollector) Close() {
@@ -101,6 +192,9 @@ func (w *workloadsCollector) refreshNames(now time.Time) error {
 	names := make(map[uint64]string)
 	err := filepath.WalkDir(cgroupRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if path != cgroupRoot && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if !entry.IsDir() {
@@ -108,6 +202,9 @@ func (w *workloadsCollector) refreshNames(now time.Time) error {
 		}
 		var st syscall.Stat_t
 		if err := syscall.Stat(path, &st); err != nil {
+			if path != cgroupRoot && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		rel, _ := filepath.Rel(cgroupRoot, path)
@@ -134,7 +231,7 @@ func (w *workloadsCollector) refreshNames(now time.Time) error {
 	return err
 }
 
-func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string) {
+func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, uint64) {
 	state := "healthy"
 	if stamp.Sub(w.refreshed) >= time.Minute {
 		if err := w.refreshNames(stamp); err != nil {
@@ -171,7 +268,21 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string) 
 			state = "partial"
 		}
 	}
-	return addWorkloadCounts(nil, result), state
+	var lost []struct{ Stamp, Packets uint64 }
+	var dropped uint64
+	if err := w.collection.Maps["workload_lost"].Lookup(uint32(current%32), &lost); err != nil {
+		state = "partial"
+	} else {
+		for _, cpu := range lost {
+			if cpu.Stamp == current {
+				dropped += cpu.Packets
+			}
+		}
+		if dropped > 0 {
+			state = "partial"
+		}
+	}
+	return addWorkloadCounts(nil, result), state, dropped
 }
 
 func addWorkloadCounts(dst, src map[string]Traffic) map[string]Traffic {

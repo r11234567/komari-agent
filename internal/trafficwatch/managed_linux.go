@@ -18,19 +18,24 @@ import (
 // Interface totals and peer evidence are intentionally independent. Peer
 // capture can fail without suspending interface counters.
 type managedSampler struct {
-	cfg         Config
-	index       int
-	peer        *ebpfSampler
-	workloads   *workloadsCollector
-	drops       *dropCollector
-	previous    Traffic
-	tick        time.Time
-	first       time.Time
-	offset      int64
-	stats       map[time.Time]evidence
-	addresses   []netip.Addr
-	addrUpdates chan netlink.AddrUpdate
-	addrDone    chan struct{}
+	cfg                  Config
+	index                int
+	peer                 *ebpfSampler
+	workloads            *workloadsCollector
+	drops                *dropCollector
+	previous             Traffic
+	tick                 time.Time
+	first                time.Time
+	offset               int64
+	stats                map[time.Time]evidence
+	addresses            []netip.Addr
+	peerAddresses        []netip.Addr
+	workloadAddressOK    bool
+	workloadAddressSince time.Time
+	peerIssue            string
+	workloadIssue        string
+	addrUpdates          chan netlink.AddrUpdate
+	addrDone             chan struct{}
 }
 
 func startManagedSampler(cfg Config, peer *ebpfSampler) (*managedSampler, error) {
@@ -50,19 +55,22 @@ func startManagedSampler(cfg Config, peer *ebpfSampler) (*managedSampler, error)
 	// A mid-slice start cannot supply the beginning-of-slice interface counter.
 	// Only use the next boundary to establish a baseline.
 	first := started.Truncate(captureSlice).Add(captureSlice)
-	m := &managedSampler{cfg: cfg, index: iface.Index, peer: peer, first: first, offset: offset, stats: make(map[time.Time]evidence), addresses: cfg.LocalAddresses}
+	m := &managedSampler{cfg: cfg, index: iface.Index, peer: peer, first: first, offset: offset, stats: make(map[time.Time]evidence), addresses: cfg.LocalAddresses, peerAddresses: cfg.LocalAddresses, workloadAddressOK: len(cfg.LocalAddresses) > 0}
 	if _, err := m.readInterface(); err != nil {
 		return nil, err
 	}
-	m.workloads, err = startWorkloads(iface.Index, offset)
+	m.workloads, err = startWorkloads(iface.Index, offset, cfg.LocalAddresses)
 	if err != nil {
-		log.Printf("Traffic workload accounting unavailable: %v", err)
+		m.workloadIssue = collectorIssue(err, "workloads_unavailable")
+		log.Printf("Traffic workload accounting unavailable: %+v", err)
+	} else if m.workloads.compat {
+		log.Printf("Traffic workload accounting uses interface address matching")
 	}
 	m.drops, err = startDropCollector(iface.Index, offset)
 	if err != nil {
 		log.Printf("Traffic firewall drop diagnostics unavailable: %v", err)
 	}
-	if peer != nil {
+	if peer != nil || m.workloads != nil && m.workloads.compat {
 		m.addrUpdates = make(chan netlink.AddrUpdate, 16)
 		m.addrDone = make(chan struct{})
 		if err := netlink.AddrSubscribe(m.addrUpdates, m.addrDone); err != nil {
@@ -133,8 +141,8 @@ func (m *managedSampler) Next() ([]sample, error) {
 			refresh = refresh || update.LinkIndex == m.index
 		}
 	}
-	if m.peer != nil && refresh {
-		m.refreshAddresses()
+	if refresh && (m.peer != nil || m.workloads != nil && m.workloads.compat) {
+		m.refreshAddresses(now)
 	}
 	if !end.After(m.tick) {
 		return nil, nil
@@ -153,7 +161,7 @@ func (m *managedSampler) Next() ([]sample, error) {
 	}
 	if from.IsZero() || end.Sub(from) != captureSlice || observed.RX < prior.RX || observed.TX < prior.TX {
 		if m.workloads != nil {
-			_, _ = m.workloads.read(end.Add(-captureSlice))
+			_, _, _ = m.workloads.read(end.Add(-captureSlice))
 		}
 		if from.IsZero() {
 			return nil, peerErr
@@ -174,32 +182,72 @@ func (m *managedSampler) Next() ([]sample, error) {
 	frame.PeerPartial = frame.PeerPartial || !peerFrame || peerErr != nil
 	frame.Partial = false // the independent interface counters covered the interval
 	data := evidence{workloadState: "unavailable"}
+	for _, issue := range []string{m.peerIssue, m.workloadIssue} {
+		if issue != "" {
+			data.collectorIssues = append(data.collectorIssues, issue)
+		}
+	}
 	if m.drops != nil {
-		data.firewallDrops = m.drops.read(from)
+		dropped, err := m.drops.read(from)
+		if err == nil {
+			data.firewallDrops = dropped
+			data.dropAvailable = true
+		}
 	}
 	if m.workloads != nil {
-		data.workloads, data.workloadState = m.workloads.read(from)
+		var lost uint64
+		data.workloads, data.workloadState, lost = m.workloads.read(from)
+		data.workloadCompat = m.workloads.compat
+		if m.workloads.compat && (!m.workloadAddressOK || from.Before(m.workloadAddressSince)) {
+			data.workloadState = "partial"
+			data.workloadAddressGap = true
+		}
+		if lost > 0 {
+			data.workloadOverflow = true
+			log.Printf("Traffic workload map missed %d packets in slice %s", lost, from.Format(time.RFC3339))
+		}
 	}
-	if data.workloadState == "healthy" && !m.cfg.SplitRoute && t.RX >= max(m.cfg.Thresholds.Fast, m.cfg.SevereBytes)/4 && t.TX <= t.RX/4 {
+	// Address matching can undercount DNAT and cross-device delivery. Use it
+	// to explain observed traffic, never to prove delivery was missing.
+	if data.workloadState == "healthy" && !data.workloadCompat && !m.cfg.SplitRoute {
 		data.localDelivery = m.forwardingDisabled()
-	}
-	if m.cfg.SplitRoute && data.workloadState == "healthy" {
-		data.workloadState = "partial"
 	}
 	m.stats[from] = data
 	return []sample{frame}, peerErr
 }
 
-func (m *managedSampler) refreshAddresses() {
+func (m *managedSampler) refreshAddresses(now time.Time) {
 	iface, err := net.InterfaceByIndex(m.index)
 	if err != nil {
+		m.workloadAddressOK = false
 		return
 	}
-	if addresses := interfaceAddresses(iface); !slices.Equal(addresses, m.addresses) {
+	addresses, err := readInterfaceAddresses(iface)
+	if err != nil {
+		m.workloadAddressOK = false
+		return
+	}
+	if m.workloads != nil && m.workloads.compat {
+		changed := !slices.Equal(addresses, m.addresses)
+		valid := true
+		if changed {
+			if err := m.workloads.setAddresses(addresses); err != nil {
+				valid = false
+				log.Printf("Traffic workload address update unavailable: %v", err)
+			} else {
+				m.addresses = addresses
+			}
+		}
+		if valid && (changed || !m.workloadAddressOK) {
+			m.workloadAddressSince = now.Truncate(captureSlice).Add(captureSlice)
+		}
+		m.workloadAddressOK = valid && len(addresses) > 0
+	}
+	if m.peer != nil && !slices.Equal(addresses, m.peerAddresses) {
 		if err := m.peer.setAddresses(addresses); err != nil {
 			log.Printf("Traffic peer address update unavailable: %v", err)
 		} else {
-			m.addresses = addresses
+			m.peerAddresses = addresses
 		}
 	}
 }

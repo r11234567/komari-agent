@@ -52,3 +52,57 @@ func TestManagedFallbackDoesNotRequireDropCounters(t *testing.T) {
 		t.Fatalf("%s %d", got, scope)
 	}
 }
+
+func TestManagedNormalDownloadsAndPartialRoutesDoNotRetainPeers(t *testing.T) {
+	base := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	peer := netip.MustParseAddr("192.0.2.123")
+	for _, tc := range []struct {
+		name     string
+		total    Traffic
+		workload Traffic
+		state    string
+	}{
+		{"download", Traffic{22000, 100}, Traffic{19000, 100}, "healthy"},
+		{"upload", Traffic{100, 22000}, Traffic{100, 19000}, "healthy"},
+		{"split route with useful accounting", Traffic{20000, 18000}, Traffic{17000, 16000}, "healthy"},
+		{"limited accounting alone", Traffic{6000, 1000}, Traffic{}, "partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEngine("edge0", "", "classic_tc", thresholds{Fast: 1000})
+			e.managedUsageLimit = 5000
+			o := observation{sample: sample{Start: base, End: base.Add(captureSlice),
+				InterfaceTotals: &tc.total, RX: map[netip.Addr]uint64{peer: tc.total.RX}, TX: map[netip.Addr]uint64{peer: tc.total.TX},
+				FirstPacket: base, LastPacket: base.Add(time.Second)},
+				evidence: evidence{workloadState: tc.state, workloads: map[string]Traffic{"job.service": tc.workload}}}
+			got, err := e.addManaged(o)
+			if err != nil || got.Reason != "usage_high" || got.PeerScope != peerNone || got.TriggerLimit != 5000 ||
+				len(got.Sources)+len(got.Destinations) != 0 || !got.FirstPacket.IsZero() || !got.LastPacket.IsZero() {
+				t.Fatalf("usage event retained evidence: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestManagedDeliverySignalAccumulatesAcrossSlices(t *testing.T) {
+	start := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	e := newEngine("edge0", "", "classic_tc", thresholds{Fast: 1000})
+	e.managedUsageLimit = 5000
+	source := netip.MustParseAddr("198.51.100.1")
+	for i, received := range []uint64{120, 130, 360, 390} {
+		totals := Traffic{RX: received}
+		o := observation{sample: sample{Start: start, End: start.Add(captureSlice),
+			InterfaceTotals: &totals, RX: map[netip.Addr]uint64{source: received}},
+			evidence: evidence{workloadState: "healthy", localDelivery: true}}
+		start = o.End
+		got, err := e.addManaged(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 3 && got.ID != "" {
+			t.Fatalf("premature event: %+v", got)
+		}
+		if i == 3 && (got.Reason != "ingress_delivery_suspected" || got.PeerScope != peerIngress || len(got.Sources) != 1 || got.Sources[0].Bytes != 1000 || got.Partial) {
+			t.Fatalf("missing delivery event: %+v", got)
+		}
+	}
+}

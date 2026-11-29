@@ -12,7 +12,6 @@ typedef struct { struct net *net; } possible_net_t;
 struct net_device { int ifindex; possible_net_t nd_net; } CORE;
 struct sk_buff { struct net_device *dev; unsigned int len; int skb_iif; } CORE;
 enum skb_drop_reason { SKB_DROP_REASON_NETFILTER_DROP = 0 };
-struct trace_event_raw_kfree_skb { void *skbaddr; enum skb_drop_reason reason; } CORE;
 
 struct limits { __u64 offset; __u32 ifindex, netns; };
 struct row { __u64 bucket, bytes; };
@@ -33,16 +32,14 @@ static void *(*lookup)(void *, const void *) = (void *)BPF_FUNC_map_lookup_elem;
 static long (*probe)(void *, __u32, const void *) = (void *)BPF_FUNC_probe_read_kernel;
 static __u64 (*clock_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
 
-SEC("tracepoint/skb/kfree_skb")
-int firewall_drop(struct trace_event_raw_kfree_skb *ctx) {
+static __attribute__((always_inline)) inline int count_drop(struct sk_buff *skb, __u32 reason) {
     int code = __builtin_preserve_enum_value(*(enum skb_drop_reason *)SKB_DROP_REASON_NETFILTER_DROP, 1);
-    if (ctx->reason != code)
+    if (reason != (__u32)code)
         return 0;
     __u32 zero = 0;
     struct limits *cfg = lookup(&drop_config, &zero);
     if (!cfg)
         return 0;
-    struct sk_buff *skb = ctx->skbaddr;
     struct net_device *dev = 0;
     int ingress = 0, index = 0;
     __u32 length = 0, inum = 0;
@@ -65,5 +62,13 @@ int firewall_drop(struct trace_event_raw_kfree_skb *ctx) {
         r->bytes += length;
     }
     return 0;
+}
+SEC("tp_btf/kfree_skb")
+int firewall_drop(__u64 *ctx) {
+    return count_drop((struct sk_buff *)ctx[0], (__u32)ctx[2]);
+}
+SEC("raw_tp/kfree_skb")
+int firewall_drop_raw(__u64 *ctx) {
+    return count_drop((struct sk_buff *)ctx[0], (__u32)ctx[2]);
 }
 char drop_license[] SEC("license") = "GPL";
