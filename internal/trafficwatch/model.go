@@ -42,6 +42,7 @@ type sample struct {
 	InvalidIP               uint64
 	Partial                 bool
 	PeerPartial             bool
+	InterfaceTotals         *Traffic
 }
 
 type sampler interface {
@@ -50,6 +51,9 @@ type sampler interface {
 }
 
 func (s sample) totals() Traffic {
+	if s.InterfaceTotals != nil {
+		return *s.InterfaceTotals
+	}
 	return Traffic{RX: total(s.RX) + s.RXOverflow, TX: total(s.TX) + s.TXOverflow}
 }
 
@@ -80,10 +84,14 @@ type snapshot struct {
 	Sources            []peer    `json:"ingress_sources"`
 	Destinations       []peer    `json:"egress_destinations"`
 	Other              Traffic   `json:"other"`
+	TriggerStart       time.Time `json:"trigger_start,omitzero"`
+	TriggerObserved    Traffic   `json:"trigger_observed,omitzero"`
+	TriggerLimit       uint64    `json:"trigger_limit_bytes,omitempty"`
+	PeerScope          uint8     `json:"peer_scope,omitempty"`
 }
 
 func (s *snapshot) shift(delta time.Duration) {
-	for _, stamp := range []*time.Time{&s.TriggeredAt, &s.Start, &s.End, &s.ExpiresAt, &s.FirstPacket, &s.LastPacket} {
+	for _, stamp := range []*time.Time{&s.TriggeredAt, &s.Start, &s.End, &s.ExpiresAt, &s.FirstPacket, &s.LastPacket, &s.TriggerStart} {
 		if !stamp.IsZero() {
 			*stamp = stamp.Add(delta)
 		}
@@ -96,6 +104,10 @@ type evidence struct {
 	serviceTotals  map[string]Traffic // All measured service bytes, for hourly reporting.
 	partial        bool
 	servicePartial bool
+	workloads      map[string]Traffic
+	workloadState  string
+	firewallDrops  uint64
+	localDelivery  bool
 }
 
 type observation struct {

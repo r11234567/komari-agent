@@ -44,9 +44,13 @@ func (c *Client) sendTrafficEvidence(ctx context.Context, identity credentials.I
 	if err != nil {
 		return
 	}
-	entries, err := dir.ReadDir(1024)
+	// A healthy collector produces one file per hour. During repeated
+	// disconnects, leave room for every disjoint 30-second segment in the
+	// seven-day archive, so older files cannot block the live uploader.
+	const maxInboxEntries = 24*7*120 + 1024
+	entries, err := dir.ReadDir(maxInboxEntries)
 	dir.Close()
-	if err != nil && err != io.EOF || len(entries) == 1024 {
+	if err != nil && err != io.EOF || len(entries) == maxInboxEntries {
 		log.Print("Traffic evidence inbox exceeds its file limit or is unreadable")
 		return
 	}
@@ -63,7 +67,7 @@ func (c *Client) sendTrafficEvidence(ctx context.Context, identity credentials.I
 	currentHour := "hour-" + now.Format("20060102T15") + ".json"
 	priority := func(name string) int {
 		switch {
-		case name == currentHour:
+		case name == currentHour || strings.HasPrefix(name, "segment-"+now.Format("20060102T15")+"-"):
 			return 0
 		case strings.HasPrefix(name, "event-"):
 			return 1
@@ -97,7 +101,12 @@ func (c *Client) sendTrafficEvidence(ctx context.Context, identity credentials.I
 			callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			response, err := c.metrics.SubmitTrafficEvidence(callCtx, request)
 			cancel()
-			if connect.CodeOf(err) == connect.CodeInvalidArgument {
+			if err == nil && response.Msg.SegmentConflict {
+				log.Print("Panel rejected an overlapping traffic observation segment")
+			} else if connect.CodeOf(err) == connect.CodeInvalidArgument {
+				if record.GetSegment() != nil {
+					continue
+				} // older panel; preserve for upgrade
 				log.Print("Panel rejected a traffic evidence record")
 			} else if err != nil || !response.Msg.Accepted {
 				return

@@ -1378,7 +1378,8 @@ func (c *Client) SubmitReport(parent context.Context) error {
 func (c *Client) trafficMonitoringReportPending() bool {
 	current := c.trafficMonitoring.Load()
 	previous := c.reportedTrafficMonitoring.Load()
-	return current != nil && (current.State != previous.GetState() || current.InterfaceName != previous.GetInterfaceName())
+	return current != nil && (current.State != previous.GetState() || current.InterfaceName != previous.GetInterfaceName() ||
+		current.Sampler != previous.GetSampler() || current.ReasonCode != previous.GetReasonCode())
 }
 
 func (c *Client) SyncConfig(parent context.Context) error {

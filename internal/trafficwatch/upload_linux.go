@@ -31,7 +31,15 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 		if err != nil || value.String() != id {
 			return nil, nil
 		}
-	case "hour":
+	case "hour", "segment":
+		if kind == "segment" {
+			stamp, segment, found := strings.Cut(id, "-")
+			value, err := uuid.Parse(segment)
+			if !found || err != nil || value.String() != segment {
+				return nil, nil
+			}
+			id = stamp
+		}
 		if _, err := time.Parse("20060102T15", id); err != nil {
 			return nil, nil
 		}
@@ -59,10 +67,13 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 	decode := func(dst any) bool {
 		return decoder.Decode(dst) == nil && errors.Is(decoder.Decode(new(any)), io.EOF)
 	}
-	if kind == "hour" {
+	if kind == "hour" || kind == "segment" {
 		var h hourSummary
 		if !decode(&h) || h.Hour.UTC().Format("20060102T15") != id || !h.Through.After(h.Hour) {
 			return nil, errors.New("invalid evidence hour")
+		}
+		if (kind == "segment" && base != "segment-"+id+"-"+h.Segment) || (kind == "hour" && h.Segment != "") {
+			return nil, errors.New("traffic segment identity mismatch")
 		}
 		started := h.StartedAt
 		if started.IsZero() {
@@ -89,15 +100,22 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 				CoveredSeconds: c.CoveredSeconds, AttributionSources: c.Sources, Issues: c.Issues,
 				LatestIssues: c.LatestIssues, UnmatchedIpBytes: c.Unmatched,
 				ObservationScope: c.Scope, InvalidIpBytes: c.InvalidIP,
+				WorkloadState: c.WorkloadState,
 			}
 		}
-		return &metrics.SubmitTrafficEvidenceRequest{Record: &metrics.SubmitTrafficEvidenceRequest_Hour{
-			Hour: &metrics.TrafficEvidenceHour{
-				HourUtc: timestamppb.New(h.Hour), Through: timestamppb.New(h.Through),
-				Observed: evidenceBytes(h.Observed), Services: services, Unexplained: evidenceBytes(h.Unexplained), Partial: h.Partial,
-				Coverage: coverage, AttributedServices: attributed,
-			},
-		}}, nil
+		body := &metrics.TrafficEvidenceHour{
+			HourUtc: timestamppb.New(h.Hour), Through: timestamppb.New(h.Through),
+			Observed: evidenceBytes(h.Observed), Services: services, Unexplained: evidenceBytes(h.Unexplained), Partial: h.Partial,
+			Coverage: coverage, AttributedServices: attributed, SegmentId: h.Segment,
+		}
+		if h.Segment != "" {
+			body.Workloads = make(map[string]*metrics.TrafficEvidenceBytes, len(h.Workloads))
+			for key, count := range h.Workloads {
+				body.Workloads[key] = evidenceBytes(count)
+			}
+			return &metrics.SubmitTrafficEvidenceRequest{Record: &metrics.SubmitTrafficEvidenceRequest_Segment{Segment: body}}, nil
+		}
+		return &metrics.SubmitTrafficEvidenceRequest{Record: &metrics.SubmitTrafficEvidenceRequest_Hour{Hour: body}}, nil
 	}
 	var s snapshot
 	if !decode(&s) || s.ID != id || !s.End.After(s.Start) {
@@ -106,16 +124,21 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 	if s.Start.Before(enrolled) || (!s.FirstPacket.IsZero() && s.FirstPacket.Before(enrolled)) || !s.End.Add(snapshotTTL).After(now) {
 		return nil, nil
 	}
-	return &metrics.SubmitTrafficEvidenceRequest{Record: &metrics.SubmitTrafficEvidenceRequest_Incident{
-		Incident: &metrics.TrafficEvidenceIncident{
-			Id: s.ID, Reason: s.Reason, InterfaceName: s.Interface, Sampler: s.Sampler,
-			TriggeredAt: timestamppb.New(s.TriggeredAt), Start: timestamppb.New(s.Start), End: timestamppb.New(s.End),
-			FirstPacketAt: evidenceTime(s.FirstPacket), LastPacketAt: evidenceTime(s.LastPacket), FlowsSpanSlices: s.SpansSlices,
-			Observed: evidenceBytes(s.Observed), TriggerUnexplained: evidenceBytes(s.TriggerUnexplained), UnclassifiedBytes: s.Unclassified,
-			Partial: s.Partial, Complete: s.Complete, IngressSources: evidencePeers(s.Sources), EgressDestinations: evidencePeers(s.Destinations),
-			Other: evidenceBytes(s.Other),
-		},
-	}}, nil
+	event := &metrics.TrafficEvidenceIncident{
+		Id: s.ID, Reason: s.Reason, InterfaceName: s.Interface, Sampler: s.Sampler,
+		TriggeredAt: timestamppb.New(s.TriggeredAt), Start: timestamppb.New(s.Start), End: timestamppb.New(s.End),
+		FirstPacketAt: evidenceTime(s.FirstPacket), LastPacketAt: evidenceTime(s.LastPacket), FlowsSpanSlices: s.SpansSlices,
+		Observed: evidenceBytes(s.Observed), TriggerUnexplained: evidenceBytes(s.TriggerUnexplained), UnclassifiedBytes: s.Unclassified,
+		Partial: s.Partial, Complete: s.Complete, IngressSources: evidencePeers(s.Sources), EgressDestinations: evidencePeers(s.Destinations),
+		Other: evidenceBytes(s.Other),
+	}
+	if s.PeerScope != 0 {
+		event.PeerScope = metrics.TrafficEvidencePeerScope(s.PeerScope)
+		event.TriggerStart = evidenceTime(s.TriggerStart)
+		event.TriggerObserved = evidenceBytes(s.TriggerObserved)
+		event.TriggerLimitBytes = s.TriggerLimit
+	}
+	return &metrics.SubmitTrafficEvidenceRequest{Record: &metrics.SubmitTrafficEvidenceRequest_Incident{Incident: event}}, nil
 }
 
 func evidenceTime(t time.Time) *timestamppb.Timestamp {

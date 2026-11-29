@@ -62,6 +62,7 @@ jobs:
         run: |
           go test -c -o "$RUNNER_TEMP/traffic-watch.test" ./internal/trafficwatch
           bash scripts/ci/run-audit-check.sh traffic-automatic-tcx sudo env KOMARI_TEST_TCX=1 "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestAutomaticEBPFPublishesInterfaceTraffic$' -test.v
+          bash scripts/ci/run-audit-check.sh traffic-classic-restart sudo env KOMARI_TEST_TCX=1 KOMARI_TEST_CLASSIC=1 "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestAutomaticEBPFPublishesInterfaceTraffic$' -test.v
       - name: Build the actual Linux Agent
         run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/traffic-e2e/komari-agent" .
       - name: Capture real network flows on Ubuntu

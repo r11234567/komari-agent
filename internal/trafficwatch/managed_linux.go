@@ -1,0 +1,236 @@
+package trafficwatch
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/vishvananda/netlink"
+)
+
+// Interface totals and peer evidence are intentionally independent. Peer
+// capture can fail without suspending interface counters.
+type managedSampler struct {
+	cfg         Config
+	index       int
+	peer        *ebpfSampler
+	workloads   *workloadsCollector
+	drops       *dropCollector
+	previous    Traffic
+	tick        time.Time
+	first       time.Time
+	offset      int64
+	stats       map[time.Time]evidence
+	addresses   []netip.Addr
+	addrUpdates chan netlink.AddrUpdate
+	addrDone    chan struct{}
+}
+
+func startManagedSampler(cfg Config, peer *ebpfSampler) (*managedSampler, error) {
+	iface, err := net.InterfaceByName(cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	ns, err := bootNanos()
+	if err != nil {
+		return nil, err
+	}
+	offset := time.Now().UnixNano() - ns
+	if peer != nil {
+		offset = peer.offset
+	}
+	started := time.Unix(0, ns+offset).UTC()
+	// A mid-slice start cannot supply the beginning-of-slice interface counter.
+	// Only use the next boundary to establish a baseline.
+	first := started.Truncate(captureSlice).Add(captureSlice)
+	m := &managedSampler{cfg: cfg, index: iface.Index, peer: peer, first: first, offset: offset, stats: make(map[time.Time]evidence), addresses: cfg.LocalAddresses}
+	if _, err := m.readInterface(); err != nil {
+		return nil, err
+	}
+	m.workloads, err = startWorkloads(iface.Index, offset)
+	if err != nil {
+		log.Printf("Traffic workload accounting unavailable: %v", err)
+	}
+	m.drops, err = startDropCollector(iface.Index, offset)
+	if err != nil {
+		log.Printf("Traffic firewall drop diagnostics unavailable: %v", err)
+	}
+	if peer != nil {
+		m.addrUpdates = make(chan netlink.AddrUpdate, 16)
+		m.addrDone = make(chan struct{})
+		if err := netlink.AddrSubscribe(m.addrUpdates, m.addrDone); err != nil {
+			close(m.addrDone)
+			m.addrDone, m.addrUpdates = nil, nil
+		}
+	}
+	return m, nil
+}
+
+func (m *managedSampler) captureTime() (time.Time, error) {
+	ns, err := bootNanos()
+	return time.Unix(0, ns+m.offset).UTC(), err
+}
+
+func (m *managedSampler) Name() string {
+	if m.peer == nil {
+		return "interface_counters"
+	}
+	return m.peer.Name()
+}
+
+func (m *managedSampler) observationScope() string { return "interface_counters" }
+func (m *managedSampler) Close() {
+	if m.addrDone != nil {
+		close(m.addrDone)
+	}
+	if m.drops != nil {
+		m.drops.Close()
+	}
+	if m.peer != nil {
+		m.peer.Close()
+	}
+	if m.workloads != nil {
+		m.workloads.Close()
+	}
+}
+
+func (m *managedSampler) readInterface() (Traffic, error) {
+	dev, err := netlink.LinkByIndex(m.index)
+	if err != nil {
+		return Traffic{}, err
+	}
+	a := dev.Attrs()
+	if a.Name != m.cfg.Interface || a.Statistics == nil {
+		return Traffic{}, errors.New("interface counters unavailable")
+	}
+	return Traffic{RX: a.Statistics.RxBytes, TX: a.Statistics.TxBytes}, nil
+}
+
+func (m *managedSampler) Next() ([]sample, error) {
+	now, err := m.captureTime()
+	if err != nil {
+		return nil, err
+	}
+	end := now.Add(-sealDelay).Truncate(captureSlice)
+	if end.Before(m.first) {
+		return nil, nil
+	}
+	refresh := end.After(m.tick)
+	if m.addrUpdates != nil {
+		for range min(len(m.addrUpdates), cap(m.addrUpdates)) {
+			update, ok := <-m.addrUpdates
+			if !ok {
+				m.addrUpdates = nil
+				break
+			}
+			refresh = refresh || update.LinkIndex == m.index
+		}
+	}
+	if m.peer != nil && refresh {
+		m.refreshAddresses()
+	}
+	if !end.After(m.tick) {
+		return nil, nil
+	}
+	observed, err := m.readInterface()
+	if err != nil {
+		m.tick = time.Time{}
+		return nil, err
+	}
+	from, prior := m.tick, m.previous
+	m.tick, m.previous = end, observed
+	var peers []sample
+	var peerErr error
+	if m.peer != nil {
+		peers, peerErr = m.peer.Next()
+	}
+	if from.IsZero() || end.Sub(from) != captureSlice || observed.RX < prior.RX || observed.TX < prior.TX {
+		if m.workloads != nil {
+			_, _ = m.workloads.read(end.Add(-captureSlice))
+		}
+		if from.IsZero() {
+			return nil, peerErr
+		}
+		return nil, errors.Join(peerErr, errors.New("interface counter discontinuity"))
+	}
+	t := Traffic{RX: observed.RX - prior.RX, TX: observed.TX - prior.TX}
+	frame := sample{Start: from, End: end}
+	peerFrame := false
+	for _, f := range peers {
+		if f.Start.Equal(from) && f.End.Equal(end) {
+			frame = f
+			peerFrame = !f.Partial
+			break
+		}
+	}
+	frame.InterfaceTotals = &t
+	frame.PeerPartial = frame.PeerPartial || !peerFrame || peerErr != nil
+	frame.Partial = false // the independent interface counters covered the interval
+	data := evidence{workloadState: "unavailable"}
+	if m.drops != nil {
+		data.firewallDrops = m.drops.read(from)
+	}
+	if m.workloads != nil {
+		data.workloads, data.workloadState = m.workloads.read(from)
+	}
+	if data.workloadState == "healthy" && !m.cfg.SplitRoute && t.RX >= max(m.cfg.Thresholds.Fast, m.cfg.SevereBytes)/4 && t.TX <= t.RX/4 {
+		data.localDelivery = m.forwardingDisabled()
+	}
+	if m.cfg.SplitRoute && data.workloadState == "healthy" {
+		data.workloadState = "partial"
+	}
+	m.stats[from] = data
+	return []sample{frame}, peerErr
+}
+
+func (m *managedSampler) refreshAddresses() {
+	iface, err := net.InterfaceByIndex(m.index)
+	if err != nil {
+		return
+	}
+	if addresses := interfaceAddresses(iface); !slices.Equal(addresses, m.addresses) {
+		if err := m.peer.setAddresses(addresses); err != nil {
+			log.Printf("Traffic peer address update unavailable: %v", err)
+		} else {
+			m.addresses = addresses
+		}
+	}
+}
+
+// Only label a gap as suspected nondelivery if we can rule out ordinary
+// kernel forwarding and L2 bridging. Missing kernel settings are inconclusive.
+func (m *managedSampler) forwardingDisabled() bool {
+	paths := []string{"ipv4/ip_forward", "ipv6/conf/all/forwarding",
+		"ipv4/conf/" + m.cfg.Interface + "/forwarding", "ipv6/conf/" + m.cfg.Interface + "/forwarding"}
+	for _, path := range paths {
+		body, err := os.ReadFile(filepath.Join("/proc/sys/net", path))
+		if err != nil || strings.TrimSpace(string(body)) != "0" {
+			return false
+		}
+	}
+	links, err := netlink.LinkList()
+	if err != nil {
+		return false
+	}
+	for _, dev := range links {
+		if dev.Type() == "bridge" || (dev.Attrs().Index == m.index && dev.Attrs().MasterIndex != 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *managedSampler) takeEvidence(start time.Time) evidence {
+	data := m.stats[start]
+	delete(m.stats, start)
+	return data
+}
+
+func (m *managedSampler) String() string { return fmt.Sprintf("%s on %s", m.Name(), m.cfg.Interface) }

@@ -24,6 +24,21 @@ func Run(ctx context.Context, cfg Config) error {
 // RunWithReady reports when the kernel sampler has attached. The manual
 // collector uses Run and does not need a readiness callback.
 func RunWithReady(ctx context.Context, cfg Config, ready func()) error {
+	return runWithStatus(ctx, cfg, func(_, _ string) {
+		if ready != nil {
+			ready()
+		}
+	})
+}
+
+func RunManaged(ctx context.Context, cfg Config, ready func(string, string)) error {
+	if !cfg.Managed {
+		return errors.New("expected managed traffic config")
+	}
+	return runWithStatus(ctx, cfg, ready)
+}
+
+func runWithStatus(ctx context.Context, cfg Config, ready func(string, string)) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -50,13 +65,38 @@ func RunWithReady(ctx context.Context, cfg Config, ready func()) error {
 		return runNFDump(ctx, cfg)
 	}
 	source, err := startEBPF(cfg)
+	if cfg.Managed {
+		if err != nil {
+			log.Printf("Traffic peer capture unavailable: %v", err)
+		}
+		managed, managedErr := startManagedSampler(cfg, source)
+		if managedErr != nil {
+			if source != nil {
+				source.Close()
+			}
+			return managedErr
+		}
+		defer managed.Close()
+		reason := ""
+		if managed.peer == nil {
+			reason = "peer_capture_unavailable"
+		} else if managed.cfg.SplitRoute {
+			reason = "split_default_route"
+		} else if managed.workloads == nil {
+			reason = "workloads_unavailable"
+		}
+		if ready != nil {
+			ready(managed.Name(), reason)
+		}
+		return runSampler(ctx, cfg, managed, nil, nil)
+	}
 	if err != nil {
 		return err
 	}
 	defer source.Close()
 	log.Printf("Traffic sampler ebpf attached to %s", cfg.Interface)
 	if ready != nil {
-		ready()
+		ready(source.Name(), "")
 	}
 	return runSampler(ctx, cfg, source, nil, nil)
 }
@@ -115,6 +155,9 @@ func runSampler(ctx context.Context, cfg Config, source sampler, done <-chan err
 	}
 	processor := newProcessor(source, cfg)
 	defer processor.counters.close()
+	if cfg.Managed {
+		processor.loadManagedHistory(time.Now().UTC())
+	}
 	processor.recoverHandoff()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -155,6 +198,8 @@ type processor struct {
 	retryHandoff     bool
 	publishedThrough time.Time
 	readFailed       bool
+	acceptAfter      time.Time
+	historyHour      time.Time
 }
 
 func newProcessor(src sampler, cfg Config) *processor {
@@ -165,6 +210,9 @@ func newProcessor(src sampler, cfg Config) *processor {
 	attribution := cfg.Xray != nil || slices.ContainsFunc(cfg.Services, func(service ServiceConfig) bool {
 		return service.PublicInterfaceOnly
 	})
+	if cfg.Managed && cfg.SevereBytes != 0 {
+		cfg.Thresholds.Fast = cfg.SevereBytes
+	}
 	return &processor{cfg: cfg, source: src, engine: newEngine(cfg.Interface, legs, src.Name(), cfg.Thresholds),
 		attribution: attribution, evidence: make(map[time.Time]evidence)}
 }
@@ -188,7 +236,10 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 	if boundary.After(p.boundary) {
 		last := p.boundary
 		p.boundary = boundary
-		stats := p.counters.read(ctx, p.cfg)
+		var stats evidence
+		if !p.cfg.Managed {
+			stats = p.counters.read(ctx, p.cfg)
+		}
 		if last.Add(captureSlice).Equal(boundary) {
 			p.evidence[last] = stats
 		}
@@ -206,6 +257,12 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 		}
 	}
 	for _, frame := range slices {
+		if p.cfg.Managed && frame.Start.Add(wallShift).Before(maxTime(p.acceptAfter, p.hour.Through)) {
+			if managed, ok := p.source.(*managedSampler); ok {
+				managed.takeEvidence(frame.Start)
+			}
+			continue
+		}
 		stats, available := p.evidence[frame.Start]
 		delete(p.evidence, frame.Start)
 		if !available {
@@ -213,7 +270,19 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 			stats.servicePartial = len(p.cfg.Services) != 0
 		}
 		o := observation{sample: frame, evidence: stats}
-		event, err := p.engine.add(o)
+		var event snapshot
+		if managed, ok := p.source.(*managedSampler); ok {
+			o.evidence = managed.takeEvidence(frame.Start)
+			if hour := frame.Start.Add(wallShift).Truncate(time.Hour); !hour.Equal(p.historyHour) {
+				if err := p.flush(); err != nil {
+					return err
+				}
+				p.loadManagedHistory(hour)
+			}
+			event, err = p.engine.addManaged(o)
+		} else {
+			event, err = p.engine.add(o)
+		}
 		if err != nil {
 			return err
 		}
@@ -261,6 +330,8 @@ type hourSummary struct {
 	Partial     bool               `json:"partial"`
 	Coverage    *hourCoverage      `json:"coverage,omitempty"`
 	Attributed  map[string]Traffic `json:"attributed_services,omitempty"`
+	Segment     string             `json:"segment_id,omitempty"`
+	Workloads   map[string]Traffic `json:"workloads,omitempty"`
 }
 
 type hourCoverage struct {
@@ -274,24 +345,35 @@ type hourCoverage struct {
 	Unmatched      uint64    `json:"unmatched_ip_bytes,omitempty"`
 	InvalidIP      uint64    `json:"invalid_ip_bytes,omitempty"`
 	Scope          string    `json:"observation_scope"`
+	WorkloadState  string    `json:"workload_state,omitempty"`
 	LastScope      string    `json:"last_scope"`
 }
 
 func (p *processor) addHour(o observation, startedAt time.Time) error {
 	hour := o.Start.Truncate(time.Hour)
-	if !p.hour.Hour.Equal(hour) {
+	if p.cfg.Managed && o.Start.Before(p.hour.Through) {
+		return nil // an interval moved backwards after a wall-clock correction
+	}
+	if !p.hour.Hour.Equal(hour) || (p.cfg.Managed && !p.hour.Through.Equal(o.Start)) {
 		if err := p.flush(); err != nil {
 			return err
 		}
 		p.hour = hourSummary{Hour: hour, StartedAt: maxTime(o.Start, startedAt), Through: hour, Services: make(map[string]Traffic)}
 		p.publishedThrough = time.Time{}
-		body, err := readBoundedFile(p.hourPath(), maxSnapshotBytes)
-		if err == nil {
-			if err := json.Unmarshal(body, &p.hour); err != nil || !p.hour.Hour.Equal(hour) || p.hour.Services == nil {
-				return errors.New("invalid saved traffic hour")
+		if p.cfg.Managed {
+			p.hour.Segment = uuid.NewString()
+			p.hour.Through = o.Start
+			p.hour.StartedAt = o.Start
+			p.hour.Partial = o.Start.After(hour)
+		} else {
+			body, err := readBoundedFile(p.hourPath(), maxSnapshotBytes)
+			if err == nil {
+				if err := json.Unmarshal(body, &p.hour); err != nil || !p.hour.Hour.Equal(hour) || p.hour.Services == nil {
+					return errors.New("invalid saved traffic hour")
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
 		}
 	}
 	if o.Start.Before(p.hour.Through) {
@@ -308,12 +390,15 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	}
 	if p.hour.Coverage == nil {
 		p.hour.Coverage = &hourCoverage{Sampler: p.source.Name(), Interface: p.cfg.Interface, ObservedSince: o.Start, Scope: scope, LastScope: scope}
-		if p.hour.Through.After(hour) {
+		if !p.cfg.Managed && p.hour.Through.After(hour) {
 			p.hour.Coverage.Issues = []string{"legacy_prefix"}
 			p.hour.Coverage.Scope = "mixed"
+		} else if p.cfg.Managed && o.Start.After(hour) {
+			p.hour.Coverage.Issues = []string{"started_mid_hour"}
 		}
 	}
 	coverage := p.hour.Coverage
+	coverage.WorkloadState = o.workloadState
 	coverage.LatestIssues = nil
 	if p.readFailed {
 		coverage.LatestIssues = append(coverage.LatestIssues, "read_error")
@@ -354,6 +439,10 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	if o.PeerPartial {
 		coverage.LatestIssues = append(coverage.LatestIssues, "peer_detail_limited")
 	}
+	if p.cfg.Managed && p.cfg.SplitRoute {
+		coverage.LatestIssues = append(coverage.LatestIssues, "split_default_route")
+		p.hour.Partial = true
+	}
 	for _, issue := range coverage.LatestIssues {
 		coverage.Issues = appendIssue(coverage.Issues, issue)
 		// Outside-address packets describe the capture scope. A multicast,
@@ -365,12 +454,20 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 	p.hour.Observed = p.hour.Observed.add(o.totals())
 	w := observationWindow{Services: make(map[string]Traffic)}
 	w.add(o)
-	p.hour.Unexplained = p.hour.Unexplained.add(w.unexplained(p.engine.legs))
+	if !p.cfg.Managed {
+		p.hour.Unexplained = p.hour.Unexplained.add(w.unexplained(p.engine.legs))
+	}
 	if p.cfg.Xray != nil {
 		p.hour.Services["xray"] = p.hour.Services["xray"].add(o.xray.explained(p.engine.legs))
 	}
 	for name, count := range o.serviceTotals {
 		p.hour.Services[name] = p.hour.Services[name].add(count)
+	}
+	if p.cfg.Managed {
+		p.hour.Workloads = addWorkloadCounts(p.hour.Workloads, o.workloads)
+		if !p.publishedThrough.IsZero() && o.End.Sub(p.publishedThrough) < time.Minute && !o.End.Equal(hour.Add(time.Hour)) {
+			return nil
+		}
 	}
 	return p.flush()
 }
@@ -394,6 +491,9 @@ func (p *processor) attributionSources() []string {
 }
 
 func (p *processor) hourPath() string {
+	if p.hour.Segment != "" {
+		return filepath.Join(p.cfg.StateDir, "segment-"+p.hour.Hour.Format("20060102T15")+"-"+p.hour.Segment+".json")
+	}
 	return filepath.Join(p.cfg.StateDir, "hour-"+p.hour.Hour.Format("20060102T15")+".json")
 }
 
@@ -440,7 +540,7 @@ func (p *processor) recoverHandoff() {
 	for _, file := range files {
 		name := file.Name()
 		if !file.Type().IsRegular() || !strings.HasSuffix(name, ".json") ||
-			(!strings.HasPrefix(name, "hour-") && !strings.HasPrefix(name, "event-")) {
+			(!strings.HasPrefix(name, "hour-") && !strings.HasPrefix(name, "event-") && !strings.HasPrefix(name, "segment-")) {
 			continue
 		}
 		source, err := file.Info()
@@ -480,8 +580,10 @@ func pruneArchive(dir string, now time.Time) error {
 		}
 		path := filepath.Join(dir, name)
 		switch {
-		case strings.HasPrefix(name, "hour-"):
-			hour, err := time.Parse("20060102T15", strings.TrimSuffix(strings.TrimPrefix(name, "hour-"), ".json"))
+		case strings.HasPrefix(name, "hour-"), strings.HasPrefix(name, "segment-"):
+			_, suffix, _ := strings.Cut(name, "-")
+			stamp, _, _ := strings.Cut(strings.TrimSuffix(suffix, ".json"), "-")
+			hour, err := time.Parse("20060102T15", stamp)
 			if err == nil && !hour.Add(baselineDays*24*time.Hour).After(now) {
 				if err := os.Remove(path); err != nil {
 					return err

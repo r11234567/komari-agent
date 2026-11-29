@@ -21,6 +21,9 @@ func TestAutomaticEBPFPublishesInterfaceTraffic(t *testing.T) {
 		if cfg.Interface != "edge0" {
 			t.Fatalf("selected %s, expected edge0", cfg.Interface)
 		}
+		// Keep the legacy L3 verifier independent of the NIC byte source.
+		cfg.Managed = false
+		cfg.ForceClassic = os.Getenv("KOMARI_TEST_CLASSIC") == "1"
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 		if err := RunWithReady(ctx, cfg, func() {
@@ -71,23 +74,36 @@ func TestAutomaticEBPFPublishesInterfaceTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	child := exec.Command("ip", "netns", "exec", node, "env", key+"="+state, binary, "-test.run=^TestAutomaticEBPFPublishesInterfaceTraffic$", "-test.v")
-	child.Stdout, child.Stderr = log, log
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
 	fail := func(message string) {
 		body, _ := os.ReadFile(log.Name())
 		t.Fatalf("%s\n%s", message, body)
 	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		if _, err := os.Stat(filepath.Join(state, "ready")); err == nil {
-			break
+	startCollector := func() *exec.Cmd {
+		t.Helper()
+		_ = os.Remove(filepath.Join(state, "ready"))
+		child := exec.Command("ip", "netns", "exec", node, "env", key+"="+state, binary, "-test.run=^TestAutomaticEBPFPublishesInterfaceTraffic$", "-test.v")
+		child.Stdout, child.Stderr = log, log
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
-			fail("TCX collector did not attach")
+		t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(state, "ready")); err == nil {
+				return child
+			}
+			if time.Now().After(deadline) {
+				fail("TCX collector did not attach")
+			}
 		}
+	}
+	child := startCollector()
+	if os.Getenv("KOMARI_TEST_CLASSIC") == "1" {
+		// Kill without letting Go tear down the filters, then reattach on the same qdisc.
+		if err := child.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = child.Wait()
+		startCollector()
 	}
 
 	// Add addresses after the automatic collector has populated its local

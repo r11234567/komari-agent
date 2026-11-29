@@ -79,3 +79,20 @@ func TestEBPFPeerMismatchCannotInflateObservedBytes(t *testing.T) {
 		t.Fatalf("peer detail overrode authoritative byte totals: %+v", frame)
 	}
 }
+
+func TestManagedSegmentMidHourKeepsInterfaceCounterScope(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
+	sampler := &managedSampler{}
+	p := newProcessor(sampler, Config{Managed: true, StateDir: t.TempDir(), Interface: "eth0"})
+	observation := observation{sample: sample{
+		Start: start, End: start.Add(captureSlice), InterfaceTotals: &Traffic{RX: 123, TX: 456},
+	}}
+	if err := p.addHour(observation, start); err != nil {
+		t.Fatal(err)
+	}
+	coverage := p.hour.Coverage
+	if coverage.Scope != "interface_counters" || coverage.CoveredSeconds != 30 ||
+		!slices.Contains(coverage.Issues, "started_mid_hour") || slices.Contains(coverage.Issues, "legacy_prefix") {
+		t.Fatalf("new segment confused with an imported hourly prefix: %+v", coverage)
+	}
+}
