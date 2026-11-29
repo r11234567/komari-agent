@@ -154,14 +154,16 @@ func (m *managedSampler) Next() ([]sample, error) {
 	}
 	t := Traffic{RX: observed.RX - prior.RX, TX: observed.TX - prior.TX}
 	frame := sample{Start: from, End: end}
+	peerFrame := false
 	for _, f := range peers {
 		if f.Start.Equal(from) && f.End.Equal(end) {
 			frame = f
+			peerFrame = !f.Partial
 			break
 		}
 	}
 	frame.InterfaceTotals = &t
-	frame.PeerPartial = frame.PeerPartial || m.peer == nil || peerErr != nil
+	frame.PeerPartial = frame.PeerPartial || !peerFrame || peerErr != nil
 	frame.Partial = false // the independent interface counters covered the interval
 	data := evidence{workloadState: "unavailable"}
 	if m.drops != nil {

@@ -44,9 +44,13 @@ func (c *Client) sendTrafficEvidence(ctx context.Context, identity credentials.I
 	if err != nil {
 		return
 	}
-	entries, err := dir.ReadDir(1024)
+	// A healthy collector produces one file per hour. During repeated
+	// disconnects, leave room for every disjoint 30-second segment in the
+	// seven-day archive, so older files cannot block the live uploader.
+	const maxInboxEntries = 24*7*120 + 1024
+	entries, err := dir.ReadDir(maxInboxEntries)
 	dir.Close()
-	if err != nil && err != io.EOF || len(entries) == 1024 {
+	if err != nil && err != io.EOF || len(entries) == maxInboxEntries {
 		log.Print("Traffic evidence inbox exceeds its file limit or is unreadable")
 		return
 	}
