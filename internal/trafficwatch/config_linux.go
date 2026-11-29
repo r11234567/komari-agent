@@ -26,6 +26,10 @@ type Config struct {
 	Xray           *XrayConfig     `json:"xray"`
 	Services       []ServiceConfig `json:"services"`
 	Thresholds     thresholds      `json:"thresholds"`
+	ForceClassic   bool            `json:"force_classic_tc,omitempty"`
+	SevereBytes    uint64          `json:"severe_bytes_per_two_minutes,omitempty"`
+	Managed        bool            `json:"-"`
+	SplitRoute     bool            `json:"-"`
 }
 
 func (c Config) captureBackend() string {
@@ -68,7 +72,7 @@ func (c Config) validate() error {
 	if !ifaceName.MatchString(c.Interface) || c.Interface == "lo" {
 		return errors.New("select one external network interface")
 	}
-	if len(c.LocalAddresses) == 0 || len(c.LocalAddresses) > 16 {
+	if (!c.Managed && (len(c.LocalAddresses) == 0 || len(c.LocalAddresses) > 16)) || len(c.LocalAddresses) > 1024 {
 		return errors.New("configure one to sixteen local addresses as seen on the selected interface")
 	}
 	for _, ip := range c.LocalAddresses {
@@ -79,6 +83,9 @@ func (c Config) validate() error {
 	if c.Thresholds.Fast == 0 || c.Thresholds.Slow == 0 || c.Thresholds.Sustained == 0 ||
 		max(c.Thresholds.Fast, c.Thresholds.Slow, c.Thresholds.Sustained) > 1<<50 {
 		return errors.New("traffic thresholds must be between 1 byte and 1 PiB")
+	}
+	if c.SevereBytes > 1<<50 {
+		return errors.New("severe traffic threshold exceeds 1 PiB")
 	}
 	if !filepath.IsAbs(c.StateDir) {
 		return errors.New("state_dir must be an absolute directory")

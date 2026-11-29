@@ -12,6 +12,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -45,15 +46,14 @@ type ebpfSampler struct {
 	offset          int64
 	first, next     uint64
 	peers, counters *ebpf.Map
+	classicCleanup  func()
+	updateAddresses func() []netip.Addr
 }
 
 func startEBPF(cfg Config) (*ebpfSampler, error) {
 	iface, err := net.InterfaceByName(cfg.Interface)
 	if err != nil {
 		return nil, fmt.Errorf("resolve eBPF capture interface: %w", err)
-	}
-	if len(iface.HardwareAddr) != 6 {
-		return nil, errors.New("eBPF capture requires an Ethernet interface")
 	}
 	object := captureLittleEndian
 	if binary.NativeEndian.Uint16([]byte{1, 0}) != 1 {
@@ -63,19 +63,48 @@ func startEBPF(cfg Config) (*ebpfSampler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read embedded eBPF sampler: %w", err)
 	}
+	dev, err := netlink.LinkByIndex(iface.Index)
+	if err != nil {
+		return nil, err
+	}
+	if len(iface.HardwareAddr) != 6 && dev.Attrs().EncapType != "none" {
+		return nil, errors.New("unsupported capture link format")
+	}
+	var tcxErr error
+	if !cfg.ForceClassic {
+		if err := removeClassic(dev); err != nil {
+			return nil, fmt.Errorf("clean old classic TC filters: %w", err)
+		}
+		s, err := loadEBPFSampler(spec, cfg, dev, false)
+		if err == nil {
+			return s, nil
+		}
+		tcxErr = err
+	}
+	for _, p := range spec.Programs {
+		p.AttachType = ebpf.AttachNone
+	}
+	s, err := loadEBPFSampler(spec, cfg, dev, true)
+	if err != nil {
+		return nil, errors.Join(tcxErr, fmt.Errorf("classic TC capture: %w", err))
+	}
+	return s, nil
+}
+
+func loadEBPFSampler(spec *ebpf.CollectionSpec, cfg Config, dev netlink.Link, classic bool) (*ebpfSampler, error) {
 	collection, err := ebpf.NewCollection(spec)
 	if err != nil {
-		return nil, fmt.Errorf("load eBPF sampler (requires TCX and BPF privileges): %w", err)
+		return nil, fmt.Errorf("load eBPF sampler: %w", err)
 	}
 	s := &ebpfSampler{collection: collection, peers: collection.Maps["peer_bytes"], counters: collection.Maps["bucket_totals"]}
-	if err := s.attach(iface.Index, cfg.LocalAddresses); err != nil {
+	if err := s.attach(dev, cfg.LocalAddresses, classic); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *ebpfSampler) attach(index int, addresses []netip.Addr) error {
+func (s *ebpfSampler) attach(dev netlink.Link, addresses []netip.Addr, classic bool) error {
 	ns, err := bootNanos()
 	if err != nil {
 		return err
@@ -84,22 +113,32 @@ func (s *ebpfSampler) attach(index int, addresses []netip.Addr) error {
 	if err := s.collection.Maps["offset_ns"].Put(uint32(0), uint64(s.offset)); err != nil {
 		return fmt.Errorf("configure eBPF clock: %w", err)
 	}
-	for _, address := range addresses {
-		if err := s.collection.Maps["local_addrs"].Put(address.As16(), uint8(1)); err != nil {
-			return fmt.Errorf("configure eBPF address map: %w", err)
+	if dev.Attrs().EncapType == "none" {
+		if err := s.collection.Maps["offset_ns"].Put(uint32(1), uint64(1)); err != nil {
+			return err
 		}
 	}
-	for _, hook := range []struct {
-		program string
-		attach  ebpf.AttachType
-	}{{"capture_ingress", ebpf.AttachTCXIngress}, {"capture_egress", ebpf.AttachTCXEgress}} {
-		attached, err := link.AttachTCX(link.TCXOptions{
-			Interface: index, Program: s.collection.Programs[hook.program], Attach: hook.attach, Anchor: link.Head(),
-		})
+	if err := s.setAddresses(addresses); err != nil {
+		return err
+	}
+	if classic {
+		s.classicCleanup, err = attachClassic(dev, s.collection)
 		if err != nil {
-			return fmt.Errorf("attach %s (requires Linux TCX support and network administration privilege): %w", hook.program, err)
+			return err
 		}
-		s.links = append(s.links, attached)
+	} else {
+		for _, hook := range []struct {
+			program string
+			attach  ebpf.AttachType
+		}{{"capture_ingress", ebpf.AttachTCXIngress}, {"capture_egress", ebpf.AttachTCXEgress}} {
+			attached, err := link.AttachTCX(link.TCXOptions{
+				Interface: dev.Attrs().Index, Program: s.collection.Programs[hook.program], Attach: hook.attach, Anchor: link.Head(),
+			})
+			if err != nil {
+				return fmt.Errorf("attach %s (requires Linux TCX support and network administration privilege): %w", hook.program, err)
+			}
+			s.links = append(s.links, attached)
+		}
 	}
 	ns, err = bootNanos()
 	if err != nil {
@@ -112,13 +151,49 @@ func (s *ebpfSampler) attach(index int, addresses []netip.Addr) error {
 
 func bootNanos() (int64, error) {
 	var clock unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &clock); err != nil {
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &clock); err != nil {
 		return 0, fmt.Errorf("read eBPF capture clock: %w", err)
 	}
 	return clock.Nano(), nil
 }
 
-func (s *ebpfSampler) Name() string { return "ebpf" }
+func (s *ebpfSampler) Name() string {
+	if s.classicCleanup != nil {
+		return "classic_tc"
+	}
+	return "ebpf"
+}
+
+func (s *ebpfSampler) setAddresses(addresses []netip.Addr) error {
+	m := s.collection.Maps["local_addrs"]
+	wanted := make(map[[16]byte]bool, len(addresses))
+	for _, addr := range addresses {
+		wanted[addr.As16()] = true
+	}
+	var key [16]byte
+	var value uint8
+	var stale [][16]byte
+	it := m.Iterate()
+	for it.Next(&key, &value) {
+		if !wanted[key] {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	for _, key := range stale {
+		if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+	for key := range wanted {
+		if err := m.Put(key, uint8(1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (s *ebpfSampler) observationScope() string { return "interface_ip" }
 
@@ -131,6 +206,9 @@ func (s *ebpfSampler) captureTime() (time.Time, error) {
 }
 
 func (s *ebpfSampler) Close() {
+	if s.classicCleanup != nil {
+		s.classicCleanup()
+	}
 	for _, attached := range s.links {
 		_ = attached.Close()
 	}

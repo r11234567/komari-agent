@@ -3,10 +3,14 @@ package clientcore
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -18,6 +22,10 @@ import (
 // Keep snapshots outside the Agent state trees that Host may transfer to an
 // unprivileged service account during a local identity change.
 const managedTrafficRoot = "/var/lib/komari-traffic-monitoring"
+
+type trafficHelperError struct{ reason string }
+
+func (e *trafficHelperError) Error() string { return "traffic helper: " + e.reason }
 
 func (c *Client) trafficMonitoringStatus() *reportv1.TrafficMonitoringStatus {
 	if status := c.trafficMonitoring.Load(); status != nil {
@@ -56,8 +64,15 @@ func (c *Client) runManagedTrafficMonitoring(ctx context.Context, identity crede
 	var cancel context.CancelFunc
 	var stopped chan error
 	var nextDiscovery time.Time
-	setState := func(state reportv1.TrafficMonitoringState, iface string) {
-		c.trafficMonitoring.Store(&reportv1.TrafficMonitoringStatus{State: state, InterfaceName: iface})
+	setState := func(state reportv1.TrafficMonitoringState, iface string, detail ...string) {
+		status := &reportv1.TrafficMonitoringStatus{State: state, InterfaceName: iface}
+		if len(detail) != 0 {
+			status.Sampler = detail[0]
+		}
+		if len(detail) > 1 {
+			status.ReasonCode = detail[1]
+		}
+		c.trafficMonitoring.Store(status)
 	}
 	stop := func() {
 		if stopped != nil {
@@ -77,7 +92,7 @@ func (c *Client) runManagedTrafficMonitoring(ctx context.Context, identity crede
 					stop()
 					setState(reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_NO_DEFAULT_INTERFACE, "")
 					log.Printf("Traffic monitoring interface: %v", err)
-				} else if stopped == nil || next.Interface != config.Interface || !slices.Equal(next.LocalAddresses, config.LocalAddresses) {
+				} else if stopped == nil || next.Interface != config.Interface || next.SplitRoute != config.SplitRoute || next.SevereBytes != config.SevereBytes {
 					stop()
 					config = next
 					var workerCtx context.Context
@@ -100,14 +115,19 @@ func (c *Client) runManagedTrafficMonitoring(ctx context.Context, identity crede
 		case err := <-stopped:
 			cancel()
 			stopped = nil
-			setState(reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_CAPTURE_UNAVAILABLE, config.Interface)
+			reason := "helper_failed"
+			var helperErr *trafficHelperError
+			if errors.As(err, &helperErr) {
+				reason = helperErr.reason
+			}
+			setState(reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_CAPTURE_UNAVAILABLE, config.Interface, "", reason)
 			log.Printf("Traffic monitoring capture stopped: %v", err)
 		case <-ticker.C:
 		}
 	}
 }
 
-func (c *Client) collectManagedTraffic(ctx context.Context, identity credentials.Identity, config trafficwatch.Config, stopped chan<- error, setState func(reportv1.TrafficMonitoringState, string)) {
+func (c *Client) collectManagedTraffic(ctx context.Context, identity credentials.Identity, config trafficwatch.Config, stopped chan<- error, setState func(reportv1.TrafficMonitoringState, string, ...string)) {
 	if err := hostops.TrustedPath(filepath.Dir(managedTrafficRoot)); err != nil {
 		stopped <- err
 		return
@@ -120,19 +140,72 @@ func (c *Client) collectManagedTraffic(ctx context.Context, identity credentials
 		stopped <- err
 		return
 	}
-	uploadCtx, cancel := context.WithCancel(ctx)
-	var uploadDone chan struct{}
-	err := trafficwatch.RunWithReady(ctx, config, func() {
-		uploadDone = make(chan struct{})
-		go func() {
-			defer close(uploadDone)
-			c.runTrafficEvidence(uploadCtx, identity, config.StateDir)
-		}()
-		setState(reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_RUNNING, config.Interface)
-	})
-	cancel()
-	if uploadDone != nil {
-		<-uploadDone
-	}
+	err := c.runTrafficHelper(ctx, identity, config, setState)
 	stopped <- err
+}
+
+func (c *Client) runTrafficHelper(ctx context.Context, identity credentials.Identity, cfg trafficwatch.Config, setState func(reportv1.TrafficMonitoringState, string, ...string)) error {
+	if filepath.Dir(cfg.StateDir) != managedTrafficRoot || cfg.StateDir == managedTrafficRoot {
+		return errors.New("invalid managed traffic state path")
+	}
+	capabilities := "-all,+net_admin"
+	// CAP_BPF was introduced with CAP_PERFMON; old kernels degrade instead
+	// of granting the collector all of CAP_SYS_ADMIN.
+	if data, err := os.ReadFile("/proc/sys/kernel/cap_last_cap"); err == nil {
+		if last, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && last >= 39 {
+			capabilities += ",+bpf,+perfmon"
+		}
+	}
+	const setpriv = "/usr/bin/setpriv"
+	if err := hostops.TrustedPath(setpriv); err != nil {
+		return errors.Join(&trafficHelperError{"helper_setpriv_unavailable"}, err)
+	}
+	executable := c.hostManifest.Executable
+	if err := hostops.TrustedPath(executable); err != nil {
+		return err
+	}
+	args := []string{"--no-new-privs", "--bounding-set=" + capabilities, "--", executable,
+		"traffic-managed-helper", "--state-dir", cfg.StateDir, "--interface", cfg.Interface}
+	if cfg.SplitRoute {
+		args = append(args, "--split-route")
+	}
+	if cfg.SevereBytes != 0 {
+		args = append(args, "--severe-bytes", strconv.FormatUint(cfg.SevereBytes, 10))
+	}
+	cmd := exec.CommandContext(ctx, setpriv, args...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 8 * time.Second
+	read, write, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer read.Close()
+	cmd.ExtraFiles = []*os.File{write}
+	err = cmd.Start()
+	write.Close()
+	if err != nil {
+		return err
+	}
+	// The pipe closes even if the child dies before acquiring collector.lock.
+	ready, err := io.ReadAll(io.LimitReader(read, 128))
+	if err != nil || len(ready) == 0 {
+		_ = cmd.Wait()
+		return errors.New("collector did not become ready")
+	}
+	sampler, reason, _ := strings.Cut(strings.TrimSpace(string(ready)), " ")
+	if sampler == "error" {
+		_ = cmd.Wait()
+		return &trafficHelperError{reason}
+	}
+	setState(reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_RUNNING, cfg.Interface, sampler, reason)
+	uploadCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); c.runTrafficEvidence(uploadCtx, identity, cfg.StateDir) }()
+	err = cmd.Wait()
+	cancel()
+	<-done
+	return err
 }

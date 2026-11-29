@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -30,4 +32,38 @@ func init() {
 	}
 	command.Flags().StringVar(&path, "config-file", "/etc/komari/traffic-anomaly.json", "Local collector configuration")
 	RootCmd.AddCommand(command)
+
+	var stateDir, iface string
+	var split bool
+	var severeBytes uint64
+	helper := &cobra.Command{
+		Use: "traffic-managed-helper", Hidden: true, Args: cobra.NoArgs,
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			ready := os.NewFile(3, "collector-readiness")
+			defer ready.Close()
+			cfg, err := trafficwatch.ManagedConfig(stateDir, iface)
+			if err != nil {
+				_, _ = fmt.Fprintln(ready, "error interface_unavailable")
+				return err
+			}
+			cfg.SplitRoute = split
+			cfg.SevereBytes = severeBytes
+			err = trafficwatch.RunManaged(ctx, cfg, func(sampler, reason string) {
+				_, _ = fmt.Fprintln(ready, sampler, reason)
+				_ = ready.Close()
+			})
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				_, _ = fmt.Fprintln(ready, "error collector_locked")
+			}
+			return err
+		},
+	}
+	helper.Flags().StringVar(&stateDir, "state-dir", "", "Collector state directory")
+	helper.Flags().StringVar(&iface, "interface", "", "Selected interface")
+	helper.Flags().BoolVar(&split, "split-route", false, "Another address family has a different outlet")
+	helper.Flags().Uint64Var(&severeBytes, "severe-bytes", 0, "Bytes per direction in two minutes")
+	RootCmd.AddCommand(helper)
 }

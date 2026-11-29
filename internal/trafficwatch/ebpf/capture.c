@@ -12,7 +12,7 @@
 static void *(*lookup)(void *, const void *) = (void *)BPF_FUNC_map_lookup_elem;
 static long (*update)(void *, const void *, const void *, __u64) = (void *)BPF_FUNC_map_update_elem;
 static long (*load)(void *, __u32, void *, __u32) = (void *)BPF_FUNC_skb_load_bytes;
-static __u64 (*clock_ns)(void) = (void *)BPF_FUNC_ktime_get_boot_ns;
+static __u64 (*clock_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
 
 struct address {
     __u8 ip[16];
@@ -37,14 +37,14 @@ struct totals {
 
 struct {
     UINT(type, BPF_MAP_TYPE_ARRAY);
-    UINT(max_entries, 1);
+    UINT(max_entries, 2);
     TYPE(key, __u32);
     TYPE(value, __u64);
 } offset_ns SEC(".maps");
 
 struct {
     UINT(type, BPF_MAP_TYPE_HASH);
-    UINT(max_entries, 16);
+    UINT(max_entries, 1024);
     TYPE(key, struct address);
     TYPE(value, __u8);
 } local_addrs SEC(".maps");
@@ -88,6 +88,12 @@ INLINE int account(struct __sk_buff *skb, __u8 ingress) {
         return -1;
     __u32 protocol = ((__u32)ethernet[12] << 8) | ethernet[13];
     __u32 header = sizeof(ethernet);
+    __u32 flag_key = 1;
+    __u64 *l3 = lookup(&offset_ns, &flag_key);
+    if (l3 && *l3) {
+        protocol = ethernet[0] >> 4 == 4 ? 0x0800 : ethernet[0] >> 4 == 6 ? 0x86dd : 0;
+        header = 0;
+    }
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         __u8 vlan[4];
