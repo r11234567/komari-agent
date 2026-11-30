@@ -248,6 +248,7 @@ Get-ReleaseVersion
         function = ps_function("Start-ServiceAndWait")
         script = r"""
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.ServiceProcess }
 $script:service = [PSCustomObject]@{Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped}
 $script:service | Add-Member ScriptMethod Refresh {}
 $script:service | Add-Member ScriptMethod WaitForStatus {param($Status, $Timeout)}
@@ -269,22 +270,26 @@ catch {
         script = function + r"""
 $ErrorActionPreference = 'Stop'
 $Arch = 'amd64'
-$script:attempts = 0
-$script:sleeps = @()
+$publisher = 'https://nssm.cc/ci/nssm-2.24-101-g897c7ad.zip'
+$mirror = 'https://repo.jellyfin.org/files/other/nssm-2.24-101-g897c7ad.zip'
+$script:requests = @()
 $script:expanded = 0
+$script:primaryDown = $true
+$script:mirrorFailures = 1
 $script:invalid = $false
 function Invoke-WebRequest {
     [CmdletBinding()] param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
-    if ($TimeoutSec -ne 45 -or $Uri -notlike 'https://nssm.cc/ci/nssm-*') { throw 'unexpected download request' }
-    $script:attempts++
-    if ($script:attempts -lt 3) {
-        $failure = [System.Exception]::new('upstream gateway timeout')
-        $failure | Add-Member -NotePropertyName Response -NotePropertyValue @{StatusCode = 504}
+    if ($TimeoutSec -ne 45 -or $Uri -notin @($publisher, $mirror)) { throw 'unexpected download request' }
+    $script:requests += $Uri
+    if (($Uri -eq $publisher -and $script:primaryDown) -or ($Uri -eq $mirror -and $script:mirrorFailures -gt 0)) {
+        if ($Uri -eq $mirror) { $script:mirrorFailures-- }
+        $failure = [System.Exception]::new('503 Service Temporarily Unavailable')
+        $failure | Add-Member -NotePropertyName Response -NotePropertyValue @{StatusCode = 503}
         throw $failure
     }
     [IO.File]::WriteAllText($OutFile, 'fixture archive')
 }
-function Start-Sleep { param($Seconds); $script:sleeps += $Seconds }
+function Start-Sleep { param($Seconds) }
 function Get-FileHash {
     param($LiteralPath, $Algorithm)
     if (-not (Test-Path $LiteralPath) -or $Algorithm -ne 'SHA256') { throw 'missing archive hash check' }
@@ -301,13 +306,23 @@ function Expand-Archive {
 $stage = Join-Path $PSScriptRoot 'staging'
 New-Item -ItemType Directory -Path $stage | Out-Null
 $binary = Get-VerifiedNssm $stage
-if ((Get-Content $binary) -ne 'fixture binary' -or $script:attempts -ne 3 -or ($script:sleeps -join ',') -ne '2,4') {
-    throw 'NSSM download did not recover after two transient errors'
+if ((Get-Content $binary) -ne 'fixture binary' -or ($script:requests -join ',') -ne "$publisher,$mirror,$mirror") {
+    throw 'NSSM download did not recover from a publisher outage'
 }
 $script:invalid = $true
-try { Get-VerifiedNssm $stage; throw 'accepted invalid archive' }
-catch { if ($_.Exception.Message -notlike '*SHA-256*') { throw } }
-if ($script:expanded -ne 1 -or $script:attempts -ne 4) { throw 'retried or extracted an invalid archive' }
+foreach ($down in @($false, $true)) {
+    $script:primaryDown = $down
+    $script:requests = @()
+    try { Get-VerifiedNssm $stage; throw 'accepted invalid archive' }
+    catch { if ($_.Exception.Message -notlike '*SHA-256*') { throw } }
+    $expected = if ($down) { "$publisher,$mirror" } else { $publisher }
+    if ($script:expanded -ne 1 -or ($script:requests -join ',') -ne $expected) { throw 'retried or extracted an invalid archive' }
+}
+$script:requests = @()
+$script:mirrorFailures = 5
+try { Get-VerifiedNssm $stage; throw 'accepted a stale archive after both sources failed' }
+catch { if ($_.Exception.Message -notlike '*503*') { throw } }
+if ($script:expanded -ne 1 -or ($script:requests -join ',') -ne "$publisher,$mirror,$mirror") { throw 'unexpected retry after exhausting sources' }
 Write-Output 'retried NSSM download and verified archive'
 """
         self.assertIn("retried NSSM download and verified archive", self.run_ps(script))
