@@ -1,0 +1,9 @@
+[Unit]
+Description=Komari QGA audit socket (local administrator opt-in)
+[Socket]
+ListenStream=/run/komari-system-helper.sock
+SocketUser=root
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

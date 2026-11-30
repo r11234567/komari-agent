@@ -1,0 +1,19 @@
+[Unit]
+Description=Komari QGA operation audit (journal metadata only)
+Requires=komari-system-helper.socket
+After=komari-system-helper.socket
+[Service]
+ExecStart=/usr/local/bin/komari-host qga-audit-serve
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=64M
+TasksMax=12

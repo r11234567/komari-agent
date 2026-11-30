@@ -69,6 +69,7 @@ func TestHashMatchesProtocolVectors(t *testing.T) {
 		Mode                     reportv1.PrivilegeMode `json:"required_privilege_mode"`
 		RootExecutionAllowed     bool                   `json:"root_execution_allowed"`
 		TrafficMonitoringEnabled bool                   `json:"traffic_monitoring_enabled"`
+		QgaAuditEnabled          bool                   `json:"qga_audit_enabled"`
 		Hash                     string                 `json:"sha256"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
@@ -87,6 +88,7 @@ func TestHashMatchesProtocolVectors(t *testing.T) {
 			RequiredPrivilegeMode:    vector.Mode,
 			RootExecutionAllowed:     vector.RootExecutionAllowed,
 			TrafficMonitoringEnabled: vector.TrafficMonitoringEnabled,
+			QgaAuditEnabled:          vector.QgaAuditEnabled,
 		}
 		if got := Hash(settings); got != vector.Hash {
 			t.Errorf("protocol vector %d: hash = %q, want %q", i, got, vector.Hash)

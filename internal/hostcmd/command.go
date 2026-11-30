@@ -16,9 +16,18 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh")
+		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|import-evidence")
 	}
 	switch args[0] {
+	case "setup-qga-audit":
+		return setupQGA(args[1:], out)
+	case "import-evidence":
+		return importEvidence(args[1:], out)
+	case "qga-audit-serve":
+		if len(args) != 1 {
+			return errors.New("qga-audit-serve accepts no arguments")
+		}
+		return qgaServe()
 	case "version":
 		_, err := fmt.Fprintf(out, "komari-host release=%s protocol=2; host actions require Linux systemd, protected trust and fresh PAM authentication; %s\n", ReleaseVersion, hostops.RootExecutionApprovalFeature)
 		return err
