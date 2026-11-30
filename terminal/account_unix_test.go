@@ -61,7 +61,7 @@ func TestSelectedAccountInteractiveLoginPTY(t *testing.T) {
 	t.Setenv("KOMARI_WORKSPACE_USERS", target)
 	t.Setenv("SHELL", "/bin/false")
 	t.Setenv("AGENT_TOKEN", "must-not-reach-the-shell")
-	terminal, err := newTerminalAs(target, "", "")
+	terminal, err := newTerminalAs(target, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

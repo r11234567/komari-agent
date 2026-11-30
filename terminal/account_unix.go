@@ -14,12 +14,10 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-	"github.com/komari-monitor/komari-agent/core/capability"
 	"github.com/komari-monitor/komari-agent/core/osidentity"
 )
 
-func newTerminalAs(username, shell, directory string) (*terminalImpl, error) {
-	rootAllowed, _ := capability.RootExecutionAllowed()
+func newTerminalAs(username, shell, directory string, rootAllowed bool) (*terminalImpl, error) {
 	identity, err := osidentity.ResolveRemote(username, rootAllowed)
 	if err != nil {
 		return nil, err
@@ -37,7 +35,9 @@ func newTerminalAs(username, shell, directory string) (*terminalImpl, error) {
 		return nil, err
 	}
 	cmd.Env = append(cmd.Env, "SHELL="+shell)
-	if identity.User.Uid != "0" {
+	// An approved WebSSH session keeps the selected UID and may use the
+	// machine's own sudo policy. Without approval, keep setuid blocked.
+	if !rootAllowed {
 		if err := osidentity.RestrictPrivilegeGain(cmd); err != nil {
 			return nil, err
 		}
