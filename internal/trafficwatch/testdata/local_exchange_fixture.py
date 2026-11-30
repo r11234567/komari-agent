@@ -1,4 +1,5 @@
 """Three separate service cgroups, one local TCP hop and one Unix stream hop."""
+import errno
 import os
 import socket
 import sys
@@ -15,7 +16,18 @@ def read(sock, n):
         data += chunk
     return data
 
-request, response = b"q" * 173, b"r" * 1573
+def finish_writes(sock):
+    # Read peer data afterwards, so the connection remains available for pairing.
+    sock.shutdown(socket.SHUT_WR)
+    for _ in range(2):
+        try:
+            sock.send(b"not transferred", socket.MSG_NOSIGNAL)
+        except OSError as exc:
+            assert exc.errno == errno.EPIPE, exc
+        else:
+            raise AssertionError("write after SHUT_WR succeeded")
+
+request, response = b"q" * 1024, b"r" * 1573
 unix = os.path.join(directory, "backend.sock")
 def child(unit, run):
     rd, wr = os.pipe()
@@ -41,12 +53,14 @@ def nginx(wr):
     conn, _ = s.accept()
     upstream = socket.socket(socket.AF_UNIX); upstream.connect(unix)
     upstream.sendall(read(conn, len(request)))
+    finish_writes(upstream)
     conn.sendall(read(upstream, len(response)))
 back = child("backend", backend)
 web = child("nginx", nginx)
 enter("entry")
 s = socket.create_connection(("127.0.0.1", 32193), 3)
 s.sendall(request)
+finish_writes(s)
 assert read(s, len(response)) == response
 for pid in (web, back):
     assert os.waitpid(pid, 0)[1] == 0

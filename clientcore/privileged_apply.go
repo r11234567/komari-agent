@@ -109,6 +109,7 @@ func (c *Client) recordPrivilegedRevision(ctx context.Context, r *configv1.Privi
 	// Derive capabilities from the checked candidate and actual process identity.
 	// GPU availability is independent from configuration acceptance.
 	caps := capability.Detect(false)
+	caps.QgaAuditAuthorized = c.qgaConsented()
 	caps.RemoteControl.Available = settings.RemoteControlEnabled
 	caps.RemoteControl.Limitation = ""
 	caps.Webssh.Available = settings.RemoteControlEnabled && settings.WebSSHEnabled

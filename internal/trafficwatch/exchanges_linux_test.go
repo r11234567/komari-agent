@@ -42,7 +42,7 @@ func TestDirectedLocalExchanges(t *testing.T) {
 	}
 	s := w.readExchanges(at)
 	want := map[exchangeKey]uint64{
-		{"entry.service", "nginx.service", "tcp"}: 173, {"nginx.service", "entry.service", "tcp"}: 1573, {"nginx.service", "backend.service", "unix"}: 173, {"backend.service", "nginx.service", "unix"}: 1573}
+		{"entry.service", "nginx.service", "tcp"}: 1024, {"nginx.service", "entry.service", "tcp"}: 1573, {"nginx.service", "backend.service", "unix"}: 1024, {"backend.service", "nginx.service", "unix"}: 1573}
 	for _, r := range s.Rows {
 		if want[r.exchangeKey] != r.Bytes {
 			t.Fatalf("unexpected exchange: %+v", s)

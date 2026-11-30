@@ -74,8 +74,14 @@ INLINE int tcp(struct sock *sk,__u64 n){
  if(!port||!k.local.port||!k.cookie||!k.group)return 0;
  k.slice=(clock_ns()+cfg->offset)/30000000000ULL;count(&tcp_endpoints,&k,n,k.slice);return 0;
 }
+/* Both sendmsg implementations return int. Upper bits of a tracing slot
+ * cannot be used to determine whether the call returned a negative errno. */
+INLINE __u32 written(void *ctx){
+ __u64 raw=0;if(getret(ctx,&raw))return 0;
+ __s32 n=(__s32)raw;return n>0?(__u32)n:0;
+}
 SEC("fexit/tcp_sendmsg")
-int tcp_write(__u64 *ctx){__u64 n=0;if(!getret(ctx,&n)&&(__s64)n>0)return tcp((void*)ctx[0],n);return 0;}
+int tcp_write(__u64 *ctx){__u32 n=written(ctx);return n?tcp((void*)ctx[0],n):0;}
 SEC("fentry/tcp_rcv_established")
 int tcp_peer(__u64 *ctx){return tcp((void*)ctx[0],0);}
 static __u64 (*current_group)(void)=(void*)BPF_FUNC_get_current_cgroup_id;
@@ -89,7 +95,7 @@ INLINE int unix_side(struct socket *socket,__u64 n){
  if(k.from&&k.to&&k.group)count(&unix_bytes,&k,n,k.slice);return 0;
 }
 SEC("fexit/unix_stream_sendmsg")
-int unix_write(__u64 *ctx){__u64 n=0;if(!getret(ctx,&n)&&(__s64)n>0)return unix_side((void*)ctx[0],n);return 0;}
+int unix_write(__u64 *ctx){__u32 n=written(ctx);return n?unix_side((void*)ctx[0],n):0;}
 SEC("fentry/unix_stream_recvmsg")
 int unix_reader(__u64 *ctx){return unix_side((void*)ctx[0],0);}
 char exchange_license[] SEC("license")="GPL";

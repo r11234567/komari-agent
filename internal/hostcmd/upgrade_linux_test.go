@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -92,6 +93,7 @@ func exerciseInstalledRescueUpgrade(t *testing.T, m *hostops.Manifest, key ed255
 	if err := waitHelper(m); err != nil {
 		t.Fatal("real helper did not recover after coordinated upgrade:", err)
 	}
+	fmt.Println("HOST_UPGRADE_VERIFIED signed-install")
 	// Valid publisher signature, but an ELF that cannot execute: all components
 	// and the previous helper config must be restored, not just the Agent.
 	broken := []byte("\x7fELFisolated-invalid-executable")
@@ -108,6 +110,7 @@ func exerciseInstalledRescueUpgrade(t *testing.T, m *hostops.Manifest, key ed255
 	if err := waitHelper(m); err != nil {
 		t.Fatal("previous real rescue did not recover after upgrade rollback:", err)
 	}
+	fmt.Println("HOST_UPGRADE_VERIFIED rollback")
 	// A newer desired revision waiting for approval immediately withdraws work,
 	// including across process restart and upgrade. It is not an unhealthy ELF.
 	panel.mu.Lock()
@@ -147,6 +150,7 @@ func exerciseInstalledRescueUpgrade(t *testing.T, m *hostops.Manifest, key ed255
 	}
 	assertIdle()
 	unchanged(after)
+	fmt.Println("HOST_UPGRADE_VERIFIED pending-approval")
 	// Isolated interrupted-upgrade fixtures reproduce each on-disk legacy
 	// Snapshot phase, with mixed installed versions and damaged live config.
 	// Only root-owned originals, not those mixed files, may be rollback input.
@@ -257,6 +261,7 @@ func exerciseInstalledRescueUpgrade(t *testing.T, m *hostops.Manifest, key ed255
 			if err := rejectPendingSoftwareUpgrade(m); err != nil {
 				t.Fatal("completed recovery still blocks apply:", err)
 			}
+			fmt.Println("HOST_UPGRADE_VERIFIED interrupted-" + phase)
 		})
 	}
 	// Startup during a panel outage must also remain idle rather than prevent
@@ -284,5 +289,6 @@ func exerciseInstalledRescueUpgrade(t *testing.T, m *hostops.Manifest, key ed255
 	if err := waitHelper(m); err != nil {
 		t.Fatal("helper did not regain readiness after genuine signed approval:", err)
 	}
+	fmt.Println("HOST_UPGRADE_VERIFIED approval-restored")
 	t.Log("Real installed-rescue upgrade verified signatures, all three binaries, preserved authority/identity, and complete rollback after startup failure")
 }

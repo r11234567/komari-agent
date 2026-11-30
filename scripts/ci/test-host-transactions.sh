@@ -55,6 +55,7 @@ PY
 trap collect EXIT
 sudo apt-get update -qq
 sudo apt-get install -y iproute2 openssh-client openssh-server pamtester python3-pexpect
+/usr/bin/python3 -B scripts/ci/test-drive-host-approval.py
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin komari-stage6-agent
 sudo useradd --create-home --shell /bin/bash komari-stage6-admin
 sudo install -d -m 755 "$rootdir"

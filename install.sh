@@ -137,6 +137,7 @@ runtime_identity="service-account"
 uninstall_only=false
 rescue_enabled=false
 setup_rescue_ssh=false
+setup_qga_audit=false
 rescue_endpoint=""
 rescue_token=""
 legacy_discovery_requested=false
@@ -242,6 +243,10 @@ while [[ $# -gt 0 ]]; do
             setup_rescue_ssh=true
             shift
             ;;
+        --install-qga-audit)
+            setup_qga_audit=true
+            shift
+            ;;
         --endpoint=*)
             rescue_endpoint="${1#*=}"
             komari_argv+=(--endpoint "$rescue_endpoint")
@@ -342,6 +347,9 @@ fi
 
 # Decide the installation path before creating accounts or touching services.
 init_system=""
+if [ "$setup_qga_audit" = true ] && { [ "$register_only" = true ] || [ "$metrics_only" = true ] || [ "$uninstall_only" = true ]; }; then
+    log_error "--install-qga-audit requires an enrolled Linux systemd installation with host preparation"; exit 64
+fi
 if [ "$setup_rescue_ssh" = true ] && { [ "$rescue_enabled" != true ] || [ "$uninstall_only" = true ]; }; then
     log_error "--install-setup-rescue-ssh requires --install-rescue"; exit 64
 fi
@@ -372,6 +380,9 @@ if [ "$uninstall_only" != true ]; then
         *) log_error "This installer supports Linux systemd, Linux OpenRC and macOS launchd"; exit 1 ;;
     esac
     if [ "$init_system" != systemd ]; then
+        if [ "$setup_qga_audit" = true ]; then
+            log_error "--install-qga-audit requires Linux systemd"; exit 64
+        fi
         if [ "$rescue_enabled" = true ] || [ "$runtime_identity" = root-or-administrator ] ||
            [ -n "$panel_key_id$panel_public_key$host_service_user$host_access_config" ]; then
             log_error "Host privilege changes and rescue require Linux systemd. $init_system installs monitoring under a service account."; exit 64
@@ -783,6 +794,12 @@ if [ "$init_system" = systemd ]; then
         [ "$component" != komari-agent ] || agent_digest="$expected"
         [ "$component" != komari-host ] || host_digest="$expected"
     done
+    if [ "$setup_qga_audit" = true ]; then
+        qga_usage=$("$staging/komari-host" setup-qga-audit -h 2>&1) || true
+        if [[ "$qga_usage" != *"Usage of setup-qga-audit:"* ]]; then
+            log_error "Signed Host $install_version lacks QGA setup. Use --install-version with a signed QGA-capable release."; exit 1
+        fi
+    fi
     case "$install_mode" in
         fresh)
             prepare_service_directories "$target_dir"
@@ -1123,6 +1140,15 @@ ALLOW_HELPER
         log_info "Registration-only mode: enrollment, host setup and service restart were explicitly skipped."
     fi
     log_success "$install_mode complete: $install_version. Node identity and existing state retained."
+    if [ "$setup_qga_audit" = true ]; then
+        # Core installation and health checks have committed. An optional PAM
+        # cancellation must not roll back a successfully upgraded service.
+        update_started=false
+        log_info "Authorizing QGA journal monitoring for this node in this SSH session."
+        "$host_path" setup-qga-audit --manifest "$installed_manifest" || {
+            log_error "Agent installed; QGA authorization did not complete. Retry: sudo komari-host setup-qga-audit --manifest $installed_manifest"; exit 1
+        }
+    fi
     log_info "Privileged changes still require panel approval and local PAM authentication via komari-host apply."
     exit 0
 fi

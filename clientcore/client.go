@@ -1234,6 +1234,8 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 			return c.runUnaryMetricLoop(ctx)
 		}
 		if streamErr != nil {
+			// A restarted panel can acknowledge metrics before it knows our capabilities.
+			nextInfoReport = time.Time{}
 			log.Printf("Connect metrics stream interrupted: %v", streamErr)
 		}
 		if !streamRetry.Wait(ctx, streamErr) {
@@ -1245,10 +1247,11 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 
 func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 	infoInterval := time.Duration(max(flags_pkg.GlobalConfig.InfoReportInterval, 1)) * time.Minute
-	nextInfoReport := time.Now().Add(infoInterval)
+	var nextInfoReport time.Time
 	var retry retryPolicy
 	for {
 		if err := c.SubmitMetrics(ctx); err != nil {
+			nextInfoReport = time.Time{}
 			if permanentCredentialRejection(err) {
 				log.Printf("[FATAL] The enrollment service rejected refresh credentials. Stopping all probes and polling. Please re-enroll via 'komari-agent login'")
 				c.cancelProbes()
