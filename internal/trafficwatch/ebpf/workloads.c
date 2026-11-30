@@ -50,6 +50,10 @@ INLINE int loop6(const __u8 *p) {
         (!(p[10] | p[11] | p[12] | p[13] | p[14]) && p[15] == 1);
 }
 
+#ifdef PROGRAM_DETAIL
+#include "program_identity.h"
+#endif
+
 INLINE int count(struct __sk_buff *skb, int ingress, int cookie) {
     __u32 zero = 0;
     struct limits *cfg = lookup(&workload_config, &zero);
@@ -91,6 +95,9 @@ INLINE int count(struct __sk_buff *skb, int ingress, int cookie) {
     if (!id)
         return 1;
     struct bucket_key key = { .stamp = (clock_ns() + cfg->offset) / 30000000000ULL, .cgroup = id };
+#ifdef PROGRAM_DETAIL
+    return record_program(skb, &key, ingress);
+#else
     struct counts *n = lookup(&workload_bytes, &key);
     if (!n) {
         struct counts empty = {};
@@ -115,6 +122,7 @@ INLINE int count(struct __sk_buff *skb, int ingress, int cookie) {
             __sync_fetch_and_add(&n->tx, skb->len);
     }
     return 1;
+#endif
 }
 
 SEC("cgroup_skb/ingress")

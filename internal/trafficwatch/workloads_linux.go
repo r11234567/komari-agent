@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -33,6 +34,8 @@ type workloadsCollector struct {
 	collection *ebpf.Collection
 	links      []link.Link
 	names      map[uint64]string
+	seen       map[uint64]time.Time
+	programs   *programCollector
 	refreshed  time.Time
 	config     workloadConfig
 	compat     bool
@@ -112,6 +115,10 @@ func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool)
 		}
 		w.links = append(w.links, l)
 	}
+	w.programs, err = openPrograms(w)
+	if err != nil {
+		log.Printf("Optional socket creator accounting unavailable: %v", err)
+	}
 	return w, nil
 }
 
@@ -180,6 +187,7 @@ func (w *workloadsCollector) setAddresses(addresses []netip.Addr) error {
 }
 
 func (w *workloadsCollector) Close() {
+	w.programs.Close()
 	for _, l := range w.links {
 		_ = l.Close()
 	}
@@ -188,8 +196,20 @@ func (w *workloadsCollector) Close() {
 
 var unsafeWorkloadName = regexp.MustCompile(`[^a-zA-Z0-9_.@:-]`)
 
-func (w *workloadsCollector) refreshNames(now time.Time) error {
+func (w *workloadsCollector) groupName(id uint64) string {
+	if label := w.names[id]; label != "" {
+		return label
+	}
+	if id == 1 {
+		return "root-cgroup"
+	}
+	return fmt.Sprintf("cgroup-%d", id)
+}
+
+func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool) error {
+	w.refreshed = now // Rate limit failed scans and misses as well as successful scans.
 	names := make(map[uint64]string)
+	seen := make(map[uint64]time.Time)
 	err := filepath.WalkDir(cgroupRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			if path != cgroupRoot && errors.Is(err, os.ErrNotExist) {
@@ -211,9 +231,12 @@ func (w *workloadsCollector) refreshNames(now time.Time) error {
 		parts := strings.Split(rel, string(filepath.Separator))
 		label := ""
 		for _, part := range parts {
-			if strings.HasSuffix(part, ".service") || strings.HasSuffix(part, ".scope") {
+			if strings.HasSuffix(part, ".service") || strings.HasSuffix(part, ".scope") || (label == "" && strings.HasSuffix(part, ".slice")) {
 				label = part
 			}
+		}
+		if path == cgroupRoot {
+			label = "root-cgroup"
 		}
 		if label == "" {
 			label = "cgroup-" + fmt.Sprint(st.Ino)
@@ -222,28 +245,38 @@ func (w *workloadsCollector) refreshNames(now time.Time) error {
 		if label[0] == '_' || strings.ContainsRune(".@:-", rune(label[0])) {
 			label = "unit-" + label
 		}
-		names[st.Ino] = label[:min(len(label), 96)]
+		if wanted[st.Ino] || len(names) < 4096-len(wanted) {
+			names[st.Ino] = label[:min(len(label), 96)]
+			seen[st.Ino] = now
+		}
 		return nil
 	})
 	if err == nil {
-		w.names, w.refreshed = names, now
+		for id, stamp := range w.seen {
+			if len(names) >= 4096 {
+				break
+			}
+			if _, ok := names[id]; !ok && now.Sub(stamp) < 10*time.Minute {
+				names[id] = w.names[id]
+				seen[id] = stamp
+			}
+		}
+		w.names, w.seen = names, seen
 	}
 	return err
 }
 
 func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, uint64) {
 	state := "healthy"
-	if stamp.Sub(w.refreshed) >= time.Minute {
-		if err := w.refreshNames(stamp); err != nil {
-			state = "partial"
-		}
-	}
 	current := uint64(stamp.UnixNano() / int64(captureSlice))
 	type bucket struct{ Stamp, Group uint64 }
 	var key bucket
 	var counts Traffic
 	var consumed []bucket
 	result := make(map[string]Traffic)
+	groups := make(map[uint64]Traffic)
+	wanted := make(map[uint64]bool)
+	missing := false
 	m := w.collection.Maps["workload_bytes"]
 	iter := m.Iterate()
 	for iter.Next(&key, &counts) {
@@ -254,11 +287,18 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, 
 		if key.Stamp != current {
 			continue
 		}
-		label := w.names[key.Group]
-		if label == "" {
-			label = fmt.Sprintf("cgroup-%d", key.Group)
+		groups[key.Group] = groups[key.Group].add(counts)
+		wanted[key.Group] = true
+		missing = missing || w.names[key.Group] == ""
+	}
+	if elapsed := time.Since(w.refreshed); elapsed >= time.Minute || (missing && elapsed >= 10*time.Second) {
+		if w.refreshNames(time.Now(), wanted) != nil {
+			state = "partial"
 		}
-		result[label] = result[label].add(counts)
+	}
+	for id, count := range groups {
+		label := w.groupName(id)
+		result[label] = result[label].add(count)
 	}
 	if iter.Err() != nil || len(consumed) >= int(m.MaxEntries()) {
 		state = "partial"

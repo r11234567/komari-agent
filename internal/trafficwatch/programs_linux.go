@@ -1,0 +1,205 @@
+package trafficwatch
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/binary"
+	"fmt"
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed ebpf/programs_bpfel.o
+var programsLE []byte
+
+//go:embed ebpf/programs_bpfeb.o
+var programsBE []byte
+
+type programCollector struct {
+	col   *ebpf.Collection
+	links []link.Link
+}
+
+func (p *programCollector) Close() {
+	if p == nil {
+		return
+	}
+	for _, l := range p.links {
+		l.Close()
+	}
+	p.col.Close()
+}
+func openPrograms(w *workloadsCollector) (*programCollector, error) {
+	object := programsLE
+	if binary.NativeEndian.Uint16([]byte{1, 0}) != 1 {
+		object = programsBE
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		return nil, err
+	}
+	for name := range spec.Programs {
+		if name != "remember_creator" && strings.HasPrefix(name, "workload_compat_") != w.compat {
+			delete(spec.Programs, name)
+		}
+	}
+	delete(spec.Maps, "workload_lost")
+	delete(spec.Maps, "workload_bytes")
+	col, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"workload_config": w.collection.Maps["workload_config"], "workload_local": w.collection.Maps["workload_local"]}})
+	if err != nil {
+		return nil, err
+	}
+	p := &programCollector{col: col}
+	cg, err := os.Open(cgroupRoot)
+	if err != nil {
+		p.Close()
+		return nil, err
+	}
+	defer cg.Close()
+	for name, prog := range col.Programs {
+		l, err := link.AttachRawLink(link.RawLinkOptions{Target: int(cg.Fd()), Program: prog, Attach: spec.Programs[name].AttachType})
+		if err != nil {
+			p.Close()
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		p.links = append(p.links, l)
+	}
+	return p, nil
+}
+
+func ambiguousWorkload(s string) bool {
+	return s == "root-cgroup" || strings.HasPrefix(s, "cgroup-") || strings.HasPrefix(s, "session-") || strings.HasSuffix(s, ".slice")
+}
+
+// Keep comm when the short-lived method is gone or PID reuse cannot be ruled
+// out. /proc stat starttime is USER_HZ (100 on supported Linux targets).
+func liveAPTMethod(pid, observed uint32, comm string) bool {
+	if comm != "http" && comm != "https" {
+		return false
+	}
+	dir := fmt.Sprintf("/proc/%d", pid)
+	exe, err := os.Readlink(dir + "/exe")
+	if err != nil || (exe != "/usr/lib/apt/methods/http" && exe != "/usr/lib/apt/methods/https") {
+		return false
+	}
+	raw, err := os.ReadFile(dir + "/stat")
+	if err != nil {
+		return false
+	}
+	i := strings.LastIndexByte(string(raw), ')')
+	if i < 0 {
+		return false
+	}
+	fields := strings.Fields(string(raw[i+1:]))
+	if len(fields) <= 19 {
+		return false
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	return err == nil && start < 100*uint64(observed)
+}
+
+func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Traffic) programSummary {
+	if w.programs == nil {
+		return programSummary{State: "unavailable"}
+	}
+	current := uint64(stamp.UnixNano() / int64(captureSlice))
+	type key struct {
+		Stamp, Group     uint64
+		Comm             [16]byte
+		PID, ObservedSec uint32
+	}
+	var k key
+	var v Traffic
+	m := w.programs.col.Maps["program_bytes"]
+	it := m.Iterate()
+	var consumed []key
+	totals := map[programKey]Traffic{}
+	seen := map[string]Traffic{}
+	s := programSummary{State: "healthy"}
+	for it.Next(&k, &v) {
+		if k.Stamp > current {
+			continue
+		}
+		consumed = append(consumed, k)
+		if k.Stamp != current {
+			continue
+		}
+		name := w.groupName(k.Group)
+		if !ambiguousWorkload(name) {
+			continue
+		}
+		proc := unsafeWorkloadName.ReplaceAllString(string(bytes.TrimRight(k.Comm[:], "\x00")), "_")
+		if k.PID != 0 && liveAPTMethod(k.PID, k.ObservedSec, proc) {
+			proc = "apt-" + proc
+		}
+		if proc == "" {
+			s.State = "partial"
+			continue
+		}
+		pair := programKey{name, proc}
+		totals[pair] = totals[pair].add(v)
+		seen[name] = seen[name].add(v)
+	}
+	if it.Err() != nil {
+		s.State = "partial"
+	}
+	for _, k := range consumed {
+		if m.Delete(k) != nil {
+			s.State = "partial"
+		}
+	}
+	for name, total := range parents {
+		if ambiguousWorkload(name) && total != seen[name] {
+			s.State = "partial"
+		}
+	}
+	for pair, count := range totals {
+		s.Rows = append(s.Rows, programRow{pair.Workload, pair.Comm, count})
+	}
+	s.limit()
+	return s
+}
+func (s *programSummary) limit() {
+	slices.SortFunc(s.Rows, func(a, b programRow) int {
+		aa, bb := a.Bytes.RX+a.Bytes.TX, b.Bytes.RX+b.Bytes.TX
+		if aa > bb {
+			return -1
+		}
+		if aa < bb {
+			return 1
+		}
+		if a.Workload != b.Workload {
+			return strings.Compare(a.Workload, b.Workload)
+		}
+		return strings.Compare(a.Comm, b.Comm)
+	})
+	if len(s.Rows) > 16 {
+		for _, v := range s.Rows[16:] {
+			s.Other = s.Other.add(v.Bytes)
+		}
+		s.Rows = s.Rows[:16]
+	}
+}
+func (s *programSummary) merge(v programSummary) {
+	if s.State == "" {
+		s.State = v.State
+	} else if s.State != v.State {
+		s.State = "partial"
+	}
+	s.Other = s.Other.add(v.Other)
+	rows := map[programKey]Traffic{}
+	for _, r := range append(s.Rows, v.Rows...) {
+		k := programKey{r.Workload, r.Comm}
+		rows[k] = rows[k].add(r.Bytes)
+	}
+	s.Rows = nil
+	for k, c := range rows {
+		s.Rows = append(s.Rows, programRow{k.Workload, k.Comm, c})
+	}
+	s.limit()
+}
