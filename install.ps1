@@ -370,17 +370,24 @@ function Get-VerifiedNssm([string]$Stage) {
     $NssmVersion = '2.24-101-g897c7ad'
     $ZipPath = Join-Path $Stage 'nssm.zip'
     $ExtractPath = Join-Path $Stage 'nssm'
+    $Publisher = "https://nssm.cc/ci/nssm-$NssmVersion.zip"
+    $Mirror = "https://repo.jellyfin.org/files/other/nssm-$NssmVersion.zip"
     for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+        $Uri = if ($Attempt -eq 1) { $Publisher } else { $Mirror }
         try {
-            Invoke-WebRequest -Uri "https://nssm.cc/ci/nssm-$NssmVersion.zip" -OutFile $ZipPath -UseBasicParsing -TimeoutSec 45 -ErrorAction Stop
+            Invoke-WebRequest -Uri $Uri -OutFile $ZipPath -UseBasicParsing -TimeoutSec 45 -ErrorAction Stop
             break
         } catch {
+            if ($Uri -eq $Publisher) {
+                Write-Warning "NSSM publisher download failed. Trying the mirror."
+                continue
+            }
             $Response = $_.Exception.Response
             $StatusCode = if ($null -ne $Response) { [int]$Response.StatusCode } else { 0 }
             $Transient = $StatusCode -eq 0 -or $StatusCode -in @(408, 429) -or $StatusCode -ge 500
             if (-not $Transient -or $Attempt -eq 3) { throw }
-            Write-Warning "NSSM download attempt $Attempt failed. Retrying."
-            Start-Sleep -Seconds (2 * $Attempt)
+            Write-Warning "NSSM mirror download failed. Retrying once."
+            Start-Sleep -Seconds 2
         }
     }
     $Digest = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
