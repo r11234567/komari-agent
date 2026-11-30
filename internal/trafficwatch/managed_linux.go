@@ -183,6 +183,7 @@ func (m *managedSampler) Next() ([]sample, error) {
 	frame.Partial = false // the independent interface counters covered the interval
 	data := evidence{workloadState: "unavailable"}
 	data.programs.State = "unavailable"
+	data.exchanges = exchangeSummary{TCP: "unavailable", Unix: "unavailable"}
 	for _, issue := range []string{m.peerIssue, m.workloadIssue} {
 		if issue != "" {
 			data.collectorIssues = append(data.collectorIssues, issue)
@@ -199,6 +200,7 @@ func (m *managedSampler) Next() ([]sample, error) {
 		var lost uint64
 		data.workloads, data.workloadState, lost = m.workloads.read(from)
 		data.programs = m.workloads.readPrograms(from, data.workloads)
+		data.exchanges = m.workloads.readExchanges(from)
 		data.workloadCompat = m.workloads.compat
 		if m.workloads.compat && (!m.workloadAddressOK || from.Before(m.workloadAddressSince)) {
 			data.workloadState = "partial"

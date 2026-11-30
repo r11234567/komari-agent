@@ -31,14 +31,15 @@ var workloadsBigEndian []byte
 const cgroupRoot = "/sys/fs/cgroup"
 
 type workloadsCollector struct {
-	collection *ebpf.Collection
-	links      []link.Link
-	names      map[uint64]string
-	seen       map[uint64]time.Time
-	programs   *programCollector
-	refreshed  time.Time
-	config     workloadConfig
-	compat     bool
+	collection          *ebpf.Collection
+	links               []link.Link
+	names               map[uint64]string
+	seen                map[uint64]time.Time
+	programs            *programCollector
+	tcpEdges, unixEdges *programCollector
+	refreshed           time.Time
+	config              workloadConfig
+	compat              bool
 }
 
 type workloadConfig struct {
@@ -119,6 +120,14 @@ func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool)
 	if err != nil {
 		log.Printf("Optional socket creator accounting unavailable: %v", err)
 	}
+	w.tcpEdges, err = openExchange("tcp", w.config.Offset)
+	if err != nil {
+		log.Printf("Local TCP exchange accounting unavailable: %v", err)
+	}
+	w.unixEdges, err = openExchange("unix", w.config.Offset)
+	if err != nil {
+		log.Printf("Local Unix exchange accounting unavailable: %v", err)
+	}
 	return w, nil
 }
 
@@ -188,6 +197,8 @@ func (w *workloadsCollector) setAddresses(addresses []netip.Addr) error {
 
 func (w *workloadsCollector) Close() {
 	w.programs.Close()
+	w.tcpEdges.Close()
+	w.unixEdges.Close()
 	for _, l := range w.links {
 		_ = l.Close()
 	}
