@@ -970,7 +970,7 @@ func (c *Client) attachRemoteSession(ctx context.Context, assignment *websshv1.S
 	defer pty.Close()
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	accountAllowed := func() (bool, string) { return capability.WebSSHAccountAllowed(assignment.GetSystemUser()) }
+	accountAllowed := pty.Allowed
 	go capability.CancelOnRevocation(sessionCtx, cancel, accountAllowed)
 	until := time.Now().Add(30 * time.Second)
 	if assignment.LeaseExpiresAt != nil {

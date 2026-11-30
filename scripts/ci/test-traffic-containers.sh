@@ -68,7 +68,7 @@ send='import socket,sys
 s=socket.socket(type=socket.SOCK_DGRAM);s.sendto(bytes(800),(sys.argv[1],31235))'
 run_group "docker-$a.scope" ip netns exec ca python3 -c "$receiver" "$tmp/ca" 1 & p1=$!
 run_group "docker-$b.scope" ip netns exec cb python3 -c "$receiver" "$tmp/cb" 1 & p2=$!
-ip netns exec upstream python3 -c "$receiver" "$tmp/upstream" 2 & p3=$!
+ip netns exec upstream python3 -c "$receiver" "$tmp/upstream" 3 & p3=$!
 env KOMARI_TEST_CONTAINER_PATHS="$tmp" setpriv --no-new-privs --bounding-set=-all,+net_admin,+bpf,+perfmon -- "$binary" -test.run '^TestContainerPathsWithoutNamespacePrivileges$' -test.v >"$tmp/helper.log" 2>&1 & helper=$!
 for _ in {1..100}; do
  [[ -f $tmp/ca && -f $tmp/cb && -f $tmp/upstream && -f $tmp/ready ]] && break
@@ -83,6 +83,7 @@ if [[ ${KOMARI_PATH_VARIANTS:-0} == 1 ]];then
 fi
 run_group "docker-$a.scope" ip netns exec ca python3 -c "$send" 10.63.0.3
 run_group nginx.service python3 -c "$send" 10.63.0.2
+run_group "docker-$b.scope" python3 -c "$send" 198.51.100.2
 run_group docker.service python3 -c "$send" 198.51.100.2
 if [[ ${KOMARI_REAL_PULL:-0} == 1 ]];then docker pull 198.51.100.2:5000/fixture:test;fi
 wait "$p1";wait "$p2";wait "$p3"

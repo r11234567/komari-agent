@@ -1,4 +1,4 @@
-struct creator { char comm[16]; __u32 pid, observed_sec; };
+struct creator { char comm[16]; __u32 pid, pad; __u64 observed_boot_ns; };
 struct {
     U(type, BPF_MAP_TYPE_SK_STORAGE);
     U(map_flags, BPF_F_NO_PREALLOC | BPF_F_CLONE);
@@ -13,6 +13,7 @@ struct {
     T(value, struct counts);
 } program_bytes SEC(".maps");
 static void *(*storage)(void *, void *, void *, __u64) = (void *)BPF_FUNC_sk_storage_get;
+static __u64 (*boot_time_ns)(void) = (void *)BPF_FUNC_ktime_get_boot_ns;
 static long (*comm)(void *, __u32) = (void *)BPF_FUNC_get_current_comm;
 static __u64 (*pid_tgid)(void) = (void *)BPF_FUNC_get_current_pid_tgid;
 static struct bpf_sock *(*fullsk)(void *) = (void *)BPF_FUNC_sk_fullsock;
@@ -24,7 +25,7 @@ int remember_creator(struct bpf_sock *sk) {
         if (id->comm[0]=='h' && id->comm[1]=='t' && id->comm[2]=='t' && id->comm[3]=='p' &&
             (!id->comm[4] || (id->comm[4]=='s' && !id->comm[5]))) {
             id->pid = pid_tgid() >> 32;
-            id->observed_sec = clock_ns()/1000000000ULL;
+            id->observed_boot_ns = boot_time_ns();
         }
     }
     return 1;

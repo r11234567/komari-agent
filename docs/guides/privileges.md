@@ -11,3 +11,5 @@
 | 临时救援入口 | 不由普通 Agent 自动取得防火墙权限。 | 独立的救援辅助进程、本机设置及授权；见[恢复](recovery.md)。 |
 
 Linux 排查时查看 `systemctl show komari-agent -p User -p AmbientCapabilities -p CapabilityBoundingSet`、实际 PID 的有效身份和 service 日志；Windows 在服务管理器中核对 Log On 身份和安装器 ACL。面板报告的能力如与本机不符，分别核对已保存、已下发、实际生效和上报版本。不要重新启用已退役的 daemon 自更新，使用 [Host 更新](host-updates.md)。
+
+已批准 root 的 Linux WebSSH 会话在本服务的 cgroup v2 允许创建子组且内核支持时，使用仅属于该会话的子组；关闭时清理仍在组内的作业。没有可用子组时，关闭 PTY 和原进程组。拥有真正 root 权限的进程可以脱离限制；撤销批准不能撤回已执行的系统修改。流量和 QGA 监控均不创建这种会话子组。

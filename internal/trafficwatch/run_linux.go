@@ -618,7 +618,7 @@ func pruneArchive(dir string, now time.Time) error {
 		path    string
 		expires time.Time
 	}
-	var events []saved
+	var events [2][]saved
 	for _, file := range files {
 		name := file.Name()
 		if !file.Type().IsRegular() || !strings.HasSuffix(name, ".json") {
@@ -647,14 +647,20 @@ func pruneArchive(dir string, now time.Time) error {
 				}
 				continue
 			}
-			events = append(events, saved{path: path, expires: record.ExpiresAt})
+			class := 0
+			if record.Reason == "usage_total_15m" || record.Reason == "usage_high" {
+				class = 1
+			}
+			events[class] = append(events[class], saved{path: path, expires: record.ExpiresAt})
 		}
 	}
-	slices.SortFunc(events, func(a, b saved) int { return a.expires.Compare(b.expires) })
-	const maxEvents = 288
-	for _, item := range events[:max(0, len(events)-maxEvents)] {
-		if err := os.Remove(item.path); err != nil {
-			return err
+	for class, events := range events {
+		slices.SortFunc(events, func(a, b saved) int { return a.expires.Compare(b.expires) })
+		maxEvents := [2]int{216, 72}[class]
+		for _, item := range events[:max(0, len(events)-maxEvents)] {
+			if err := os.Remove(item.path); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

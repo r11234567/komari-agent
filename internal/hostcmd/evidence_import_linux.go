@@ -71,7 +71,7 @@ func importEvidence(args []string, out io.Writer) error {
 	if e != nil {
 		return e
 	}
-	fd, e := unix.Open(*path, unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_RDONLY, 0)
+	fd, e := unix.Openat2(unix.AT_FDCWD, *path, &unix.OpenHow{Flags: unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_RDONLY, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
 	if e != nil {
 		return e
 	}
