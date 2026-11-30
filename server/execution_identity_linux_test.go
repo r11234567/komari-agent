@@ -150,8 +150,8 @@ func TestRootWebSSHGrantOverridesNeitherDefaultDenyNorLocalUserList(t *testing.T
 	}
 }
 
-func TestRootWebSSHGrantUsesSelectedUIDAndRestrictsOrdinaryPTY(t *testing.T) {
-	rootExecutionFixture(t, true)
+func TestRootWebSSHGrantUsesSelectedUIDAndRestrictsPTYAfterRevocation(t *testing.T) {
+	store := rootExecutionFixture(t, true)
 	loginUser := os.Getenv("KOMARI_TERMINAL_TEST_USER")
 	if loginUser == "" {
 		loginUser = os.Getenv("SUDO_USER")
@@ -161,47 +161,62 @@ func TestRootWebSSHGrantUsesSelectedUIDAndRestrictsOrdinaryPTY(t *testing.T) {
 		t.Fatal("component fixture needs a non-root interactive login account")
 	}
 	t.Setenv("KOMARI_WORKSPACE_USERS", "root,"+loginUser)
-	for _, name := range []string{"root", loginUser} {
-		t.Run(name, func(t *testing.T) {
-			account, err := user.Lookup(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			session, err := terminal.OpenSessionAs(80, 24, name, "", "/")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer session.Close()
-			_, err = session.Write([]byte("printf '__PTY_UID__%s\\n' \"$(id -u)\"; awk '/^NoNewPrivs:/ {print \"__PTY_PRIVS__\" $2}' /proc/self/status\n"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			result := make(chan string, 1)
-			go func() {
-				var output strings.Builder
-				buffer := make([]byte, 4096)
-				for output.Len() < 64<<10 {
-					n, err := session.Read(buffer)
-					output.Write(buffer[:n])
-					if err != nil || strings.Contains(output.String(), "__PTY_PRIVS__0") || strings.Contains(output.String(), "__PTY_PRIVS__1") {
-						break
-					}
+	checkPTY := func(t *testing.T, username, wantNoNewPrivs string) {
+		t.Helper()
+		account, err := user.Lookup(username)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := terminal.OpenSessionAs(80, 24, username, "", "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		_, err = session.Write([]byte("printf '__PTY_UID__%s\\n' \"$(id -u)\"; awk '/^NoNewPrivs:/ {print \"__PTY_PRIVS__\" $2}' /proc/self/status\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan string, 1)
+		go func() {
+			var output strings.Builder
+			buffer := make([]byte, 4096)
+			for output.Len() < 64<<10 {
+				n, err := session.Read(buffer)
+				output.Write(buffer[:n])
+				if err != nil || strings.Contains(output.String(), "__PTY_PRIVS__0\r\n") || strings.Contains(output.String(), "__PTY_PRIVS__1\r\n") {
+					break
 				}
-				result <- output.String()
-			}()
-			select {
-			case output := <-result:
-				if !strings.Contains(output, "__PTY_UID__"+account.Uid+"\r\n") {
-					t.Fatalf("terminal used the wrong account: %q", output)
-				}
-				if name == loginUser && !strings.Contains(output, "__PTY_PRIVS__1") {
-					t.Fatalf("ordinary terminal could elevate after root permission withdrawal: %q", output)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("terminal did not report its OS identity")
 			}
-		})
+			result <- output.String()
+		}()
+		select {
+		case output := <-result:
+			if !strings.Contains(output, "__PTY_UID__"+account.Uid+"\r\n") {
+				t.Fatalf("terminal used the wrong account: %q", output)
+			}
+			if !strings.Contains(output, "__PTY_PRIVS__"+wantNoNewPrivs+"\r\n") {
+				t.Fatalf("want NoNewPrivs=%s: %q", wantNoNewPrivs, output)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("terminal did not report its OS identity")
+		}
 	}
+	t.Run("approved-root", func(t *testing.T) { checkPTY(t, "root", "0") })
+	t.Run("approved-selected-user", func(t *testing.T) { checkPTY(t, loginUser, "0") })
+
+	reduced := store.Effective()
+	reduced.RootExecutionAllowed = false
+	if err := store.RecordPending(&configv1.PrivilegedRevision{Revision: 3, Privileged: reduced.Proto()}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("revoked-selected-user", func(t *testing.T) { checkPTY(t, loginUser, "1") })
+	t.Run("revoked-root", func(t *testing.T) {
+		session, err := terminal.OpenSessionAs(80, 24, "root", "", "/")
+		if err == nil {
+			_ = session.Close()
+			t.Fatal("root terminal opened after root approval was withdrawn")
+		}
+	})
 }
 
 func TestRemoteExecutionDropsRootAndFinishesBothStreamsWithDefaultBudget(t *testing.T) {
