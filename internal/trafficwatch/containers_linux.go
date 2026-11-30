@@ -7,6 +7,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"log"
 	"net/netip"
 	"os"
@@ -23,14 +24,15 @@ var containersBE []byte
 
 type containerPaths struct {
 	*programCollector
-	ids      map[uint64]string
-	names    map[string]string
-	checked  map[string]time.Time
-	bridges  map[uint32]string
-	kinds    map[uint32]string
-	locals   map[netip.Addr]bool
-	selected uint32
-	limited  bool
+	ids        map[uint64]string
+	names      map[string]string
+	checked    map[string]time.Time
+	bridges    map[uint32]string
+	kinds      map[uint32]string
+	locals     map[netip.Addr]bool
+	selected   uint32
+	hostCookie uint64
+	limited    bool
 }
 
 func openContainerPaths(w *workloadsCollector) (*containerPaths, error) {
@@ -45,13 +47,19 @@ func openContainerPaths(w *workloadsCollector) (*containerPaths, error) {
 	// Route witnesses are independently optional. Socket rows with no confirmed
 	// route remain unknown, including on kernels without the tracing hooks.
 	forward := spec.Copy()
+	delete(spec.Programs, "remember_ns")
 	delete(spec.Programs, "forward4")
 	delete(spec.Programs, "forward6")
+	for name := range spec.Programs {
+		if strings.HasPrefix(name, "host_path_") == w.compat {
+			delete(spec.Programs, name)
+		}
+	}
 	col, err := ebpf.NewCollection(spec)
 	if err != nil {
 		return nil, err
 	}
-	c := &containerPaths{programCollector: &programCollector{col: col}, selected: w.config.Index}
+	c := &containerPaths{programCollector: &programCollector{col: col}, selected: w.config.Index, hostCookie: w.config.NetNS}
 	var ns syscall.Stat_t
 	err = syscall.Stat("/proc/self/ns/net", &ns)
 	if err == nil {
@@ -78,7 +86,16 @@ func openContainerPaths(w *workloadsCollector) (*containerPaths, error) {
 		}
 		c.links = append(c.links, l)
 	}
-	for _, name := range []string{"forward4", "forward6"} {
+	optional := []string{"forward4", "forward6"}
+	if w.compat {
+		optional = append(optional, "remember_ns")
+		fd, e := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if e == nil {
+			c.hostCookie, _ = unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
+			unix.Close(fd)
+		}
+	}
+	for _, name := range optional {
 		ps := forward.Copy()
 		for n := range ps.Programs {
 			if n != name {
@@ -92,14 +109,20 @@ func openContainerPaths(w *workloadsCollector) (*containerPaths, error) {
 		collection, e := ebpf.NewCollectionWithOptions(ps, ebpf.CollectionOptions{MapReplacements: repl})
 		if e == nil {
 			var l link.Link
-			l, e = link.AttachTracing(link.TracingOptions{Program: collection.Programs[name]})
+			if name == "remember_ns" {
+				l, e = link.AttachRawLink(link.RawLinkOptions{Target: int(cg.Fd()), Program: collection.Programs[name], Attach: ebpf.AttachCGroupInetSockCreate})
+			} else {
+				l, e = link.AttachTracing(link.TracingOptions{Program: collection.Programs[name]})
+			}
 			if e == nil {
 				c.links = append(c.links, l)
 			}
 			collection.Close()
 		}
 		if e != nil {
-			c.limited = true
+			if name != "remember_ns" {
+				c.limited = true
+			}
 			log.Printf("Optional container %s route witness unavailable: %v", name, e)
 		}
 	}
@@ -156,7 +179,9 @@ func (c *containerPaths) refresh(groups map[uint64]string) bool {
 		kind := l.Type()
 		kinds[idx] = kind
 		if len(ids) > 0 && (kind == "bridge" || kind == "veth") {
-			bridges[idx] = kind
+			if kind == "bridge" {
+				bridges[idx] = kind
+			}
 			as, e := netlink.AddrList(l, netlink.FAMILY_ALL)
 			if e != nil {
 				return false
@@ -168,11 +193,24 @@ func (c *containerPaths) refresh(groups map[uint64]string) bool {
 			}
 		}
 	}
+	// Reserve the finite kernel slots for actual bridges before their veth ports.
+	complete := len(bridges) <= 256
+	for _, l := range links {
+		idx := uint32(l.Attrs().Index)
+		if len(ids) == 0 || l.Type() != "veth" {
+			continue
+		}
+		if len(bridges) < 256 {
+			bridges[idx] = "veth"
+		} else {
+			complete = false
+		}
+	}
 	ok := syncSet(c.col.Maps["host_bridges"], c.bridges, bridges)
 	ok = syncSet(c.col.Maps["container_ids"], c.ids, ids) && ok
 	c.ids, c.names, c.kinds, c.locals = ids, names, kinds, locals
 	c.checked, c.bridges = checked, bridges
-	return ok
+	return ok && complete
 }
 
 type wireFlow struct {
@@ -185,6 +223,7 @@ type pathSocket struct {
 	Slice, Group uint64
 	F            wireFlow
 	In, Idx      uint32
+	Cookie       uint64
 }
 type pathWitness struct {
 	Slice   uint64
@@ -284,6 +323,9 @@ func (c *containerPaths) read(at time.Time, w *workloadsCollector) containerSumm
 			case idx == c.selected:
 				path = "uplink"
 			}
+		}
+		if path == "unknown" && !own.ambiguous && k.Cookie != 0 && k.Cookie == c.hostCookie && k.Idx == c.selected {
+			path = "uplink"
 		}
 		if path == "unknown" && !own.ambiguous {
 			candidate := peers[endpoint{k.F, k.In ^ 1}]

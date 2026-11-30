@@ -18,6 +18,9 @@ import (
 )
 
 func newTerminalAs(username, shell, directory string, rootAllowed bool) (*terminalImpl, error) {
+	return startAccountTerminal(username, shell, directory, rootAllowed, true)
+}
+func startAccountTerminal(username, shell, directory string, rootAllowed, useScope bool) (*terminalImpl, error) {
 	identity, err := osidentity.ResolveRemote(username, rootAllowed)
 	if err != nil {
 		return nil, err
@@ -42,11 +45,21 @@ func newTerminalAs(username, shell, directory string, rootAllowed bool) (*termin
 			return nil, err
 		}
 	}
+	var scope *sessionScope
+	if useScope && rootAllowed {
+		scope = prepareSessionScope(cmd)
+	}
 	tty, err := pty.Start(cmd)
 	if err != nil {
+		if scope != nil {
+			scope.close()
+			if unsupportedSessionScope(err) {
+				return startAccountTerminal(username, shell, directory, rootAllowed, false)
+			}
+		}
 		return nil, fmt.Errorf("start terminal as %s: %w", username, err)
 	}
-	return &terminalImpl{shell: shell, workingDir: cmd.Dir, term: &unixTerminal{tty: tty, cmd: cmd}}, nil
+	return &terminalImpl{shell: shell, workingDir: cmd.Dir, term: &unixTerminal{tty: tty, cmd: cmd, scope: scope}}, nil
 }
 
 func selectAccountShell(loginShell, requested string) (string, error) {

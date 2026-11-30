@@ -16,6 +16,7 @@ import (
 
 // unixTerminal 实现了 Unix 系统下的终端接口。
 type unixTerminal struct {
+	scope     *sessionScope
 	tty       *os.File  // 伪终端设备文件
 	cmd       *exec.Cmd // 启动的 shell 进程命令
 	waitOnce  sync.Once
@@ -32,6 +33,9 @@ func (t *unixTerminal) Close() error {
 }
 
 func (t *unixTerminal) close() error {
+	if t.scope != nil {
+		defer t.scope.close()
+	}
 	// Release blocked PTY reads/writes even when the shell has already exited.
 	// The transport owns cancellation; closing the descriptor is unconditional.
 	if t.tty != nil {

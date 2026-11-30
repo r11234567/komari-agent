@@ -16,4 +16,5 @@ PrivateTmp=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 MemoryMax=64M
-TasksMax=12
+Environment=GOMAXPROCS=2
+TasksMax=32

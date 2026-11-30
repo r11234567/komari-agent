@@ -44,9 +44,10 @@ for i in range(8): s.sendto(b'K'*1000,('192.0.2.2',12345))`).CombinedOutput(); e
 		t.Fatalf("%s: %v", out, err)
 	}
 	var k struct {
-		Stamp, Group     uint64
-		Comm             [16]byte
-		PID, ObservedSec uint32
+		Stamp, Group   uint64
+		Comm           [16]byte
+		PID, Pad       uint32
+		ObservedBootNS uint64
 	}
 	var c Traffic
 	var total uint64
@@ -75,5 +76,11 @@ func TestBoundSocketPrograms(t *testing.T) {
 	s.merge(programSummary{State: "unavailable"})
 	if s.State != "partial" {
 		t.Fatal(s.State)
+	}
+}
+
+func TestSameSecondCreatorAndPIDReuse(t *testing.T) {
+	if !priorProcessTick(101, 1_025_000_000, 100) || priorProcessTick(102, 1_025_000_000, 100) || priorProcessTick(103, 1_025_000_000, 100) || priorProcessTick(0, 1, 0) {
+		t.Fatal("creator start time proof")
 	}
 }

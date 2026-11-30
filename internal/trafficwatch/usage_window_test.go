@@ -35,7 +35,13 @@ func TestCombinedUsageWindow(t *testing.T) {
 	if next(0, 0).ID != "" {
 		t.Fatal("recovery notified")
 	}
-	second := next(500_000_000, 0)
+	if next(500_000_000, 0).ID != "" {
+		t.Fatal("threshold chatter rearmed")
+	}
+	for range 30 {
+		next(0, 0)
+	}
+	second := next(usageLimit+1, 0)
 	if second.ID == "" || second.ID == got.ID {
 		t.Fatal("did not rearm", second)
 	}
@@ -44,7 +50,7 @@ func TestCombinedUsageWindow(t *testing.T) {
 		t.Fatal("included expired bytes", got)
 	}
 	got = next(0, 1)
-	if got.ID == "" || !got.Partial || got.Observed != (Traffic{0, usageLimit + 1}) {
+	if got.ID == "" || !got.Partial || got.End.Sub(got.Start) != 2*captureSlice || got.Observed != (Traffic{0, usageLimit + 1}) {
 		t.Fatal("short coverage", got)
 	}
 }

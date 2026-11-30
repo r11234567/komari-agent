@@ -6,7 +6,7 @@
 #define MAP(n,kt,vt,kind,cap) struct {int (*type)[kind];int (*max_entries)[cap];kt *key;vt *value;} n SEC(".maps")
 struct settings {__u64 offset;__u32 netns,pad;};
 struct flow {__u8 src[16],dst[16];__u16 sport,dport;__u8 proto,pad[3];};
-struct row {__u64 slice,group;struct flow tuple;__u32 ingress,idx;};
+struct row {__u64 slice,group;struct flow tuple;__u32 ingress,idx; __u64 cookie;};
 struct witness {__u64 slice;struct flow tuple;__u32 in,out;};
 struct lost {__u64 slice,count;};
 MAP(path_config,__u32,struct settings,BPF_MAP_TYPE_ARRAY,1);
@@ -30,20 +30,30 @@ INLINE int iptuple(__u8 *ip,struct flow *f){
  }else if(ip[0]>>4==6){off=40;__builtin_memcpy(f->src,ip+8,16);__builtin_memcpy(f->dst,ip+24,16);f->proto=ip[6];}else return 0;
  return (f->proto==6||f->proto==17)?off:0;
 }
-INLINE int socket_count(struct __sk_buff *skb,__u32 in){
+INLINE int socket_count(struct __sk_buff *skb,__u32 in,__u64 cookie){
  __u32 i=0,idx=skb->ifindex;struct settings *cfg=get(&path_config,&i);if(!cfg||!idx)return 1;
  __u64 g=groupid(skb);if(!g||(!get(&container_ids,&g)&&!get(&host_bridges,&idx)))return 1;
  // ifindex 1 may also be a namespace-local lo; never count loopback.
  if(idx==1)return 1;
- struct row r={.group=g,.ingress=in,.idx=idx,.slice=(ktime()+cfg->offset)/30000000000ULL};
+ struct row r={.group=g,.cookie=cookie,.ingress=in,.idx=idx,.slice=(ktime()+cfg->offset)/30000000000ULL};
  __u8 ip[40]={};__u8 first=0;if(load(skb,0,&first,1))return 1;
  if(first>>4==4){if(load(skb,0,ip,20))return 1;}else if(first>>4==6){if(load(skb,0,ip,40))return 1;}else return 1;
  int off=iptuple(ip,&r.tuple);if(!off||load(skb,off,&r.tuple.sport,4)){if(get(&container_ids,&g))loss(r.slice);return 1;}
  __u64 zero=0,*n=get(&path_sockets,&r);if(!n){put(&path_sockets,&r,&zero,BPF_NOEXIST);n=get(&path_sockets,&r);}
  if(n)__sync_fetch_and_add(n,skb->len);else loss(r.slice);return 1;
 }
-SEC("cgroup_skb/ingress") int path_in(struct __sk_buff *skb){return socket_count(skb,1);}
-SEC("cgroup_skb/egress") int path_out(struct __sk_buff *skb){return socket_count(skb,0);}
+MAP(socket_namespaces,__u64,__u64,BPF_MAP_TYPE_LRU_HASH,4096);
+static __u64 (*socket_id)(void*)=(void*)BPF_FUNC_get_socket_cookie;
+static __u64 (*current_group)(void)=(void*)BPF_FUNC_get_current_cgroup_id;
+static __u64 (*socket_ns)(void*)=(void*)BPF_FUNC_get_netns_cookie;
+SEC("cgroup/sock_create") int remember_ns(struct bpf_sock *sk){
+ __u64 g=current_group();if(get(&container_ids,&g)){__u64 id=socket_id(sk),ns=socket_ns(sk);if(id && ns)put(&socket_namespaces,&id,&ns,BPF_ANY);}return 1;
+}
+INLINE __u64 known_ns(struct __sk_buff *skb){__u64 g=groupid(skb);if(!get(&container_ids,&g))return 0;__u64 id=socket_id(skb),*ns=get(&socket_namespaces,&id);return ns?*ns:0;}
+SEC("cgroup_skb/ingress") int path_in(struct __sk_buff *skb){return socket_count(skb,1,known_ns(skb));}
+SEC("cgroup_skb/egress") int path_out(struct __sk_buff *skb){return socket_count(skb,0,known_ns(skb));}
+SEC("cgroup_skb/ingress") int host_path_in(struct __sk_buff *skb){return socket_count(skb,1,socket_ns(skb));}
+SEC("cgroup_skb/egress") int host_path_out(struct __sk_buff *skb){return socket_count(skb,0,socket_ns(skb));}
 struct ns_common{__u32 inum;}CORE;
 struct net{struct ns_common ns;}CORE;
 struct net_device{int ifindex;struct {struct net *net;} nd_net;}CORE;

@@ -52,6 +52,7 @@ func TestContainerPathsWithoutNamespacePrivileges(t *testing.T) {
 	summary := w.paths.read(at, w)
 	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	want := map[containerKey]Traffic{{a, "uplink", ""}: {TX: 828}, {a, "host_service", "nginx.service"}: {RX: 828}, {a, "container_peer", b}: {TX: 828}, {b, "container_peer", a}: {RX: 828}}
+	want[containerKey{b, "uplink", ""}] = Traffic{TX: 828}
 	expectedState := "healthy"
 	if os.Getenv("KOMARI_PATH_VARIANTS") == "1" {
 		want[containerKey{a, "vpn", ""}] = Traffic{TX: 828}

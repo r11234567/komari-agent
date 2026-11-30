@@ -27,3 +27,23 @@ func TestJournalIsMetadataOnly(t *testing.T) {
 		t.Fatal("accepted wrong source")
 	}
 }
+
+func TestBinaryAndUnavailableJournalMessage(t *testing.T) {
+	r := map[string]any{"_SYSTEMD_UNIT": "qemu-guest-agent.service", "_COMM": "qemu-ga", "__CURSOR": "c", "_BOOT_ID": "98aff39cd04a47bb9c01279a862cbd71", "__REALTIME_TIMESTAMP": "1000000"}
+	var binary []int
+	for _, b := range []byte("guest-exec called: private") {
+		binary = append(binary, int(b))
+	}
+	binary = append(binary, 7)
+	for _, tc := range []struct {
+		message any
+		want    string
+	}{{binary, "exec_requested"}, {nil, "coverage_limited"}, {[]int{256}, "coverage_limited"}, {"guest-ping called", ""}} {
+		r["MESSAGE"] = tc.message
+		b, _ := json.Marshal(r)
+		ev, _ := Decode(b)
+		if ev.Operation != tc.want {
+			t.Fatal(ev, tc.want)
+		}
+	}
+}

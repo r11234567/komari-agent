@@ -38,7 +38,7 @@ func OpenSessionAs(cols, rows int, username, shell, directory string) (*Session,
 	// Keep the authorization requirement tied to the policy used at creation:
 	// an existing PTY cannot be switched back to no_new_privs from here.
 	allowed := func() (bool, string) {
-		if ok, reason := capability.WebSSHAllowed(); !ok || !rootAllowed {
+		if ok, reason := capability.WebSSHAccountAllowed(username); !ok || !rootAllowed {
 			return ok, reason
 		}
 		return capability.RootExecutionAllowed()
@@ -66,6 +66,8 @@ func OpenSessionAs(cols, rows int, username, shell, directory string) (*Session,
 	}()
 	return session, nil
 }
+
+func (s *Session) Allowed() (bool, string) { return s.allowed() }
 
 func (s *Session) Read(buffer []byte) (int, error) { return s.term.Read(buffer) }
 func (s *Session) Write(data []byte) (int, error) {

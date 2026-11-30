@@ -5,16 +5,21 @@ import (
 	"connectrpc.com/connect"
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/google/uuid"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/internal/qgaaudit"
 	v1 "github.com/r11234567/komari-proto/gen/go/komari/agent/v1"
 	report "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"io"
 	"log"
 	"net"
 	"os"
 	"time"
 )
+
+var errQGAPanel = errors.New("QGA panel submission failed")
 
 func (c *Client) qgaConsented() bool {
 	return c.hostManifest != nil && c.hostTrust != nil && qgaaudit.Consented(c.hostManifest.ServiceName, c.hostTrust.AgentID)
@@ -38,7 +43,7 @@ func (c *Client) runQGAAudit(ctx context.Context) {
 	defer tick.Stop()
 	var cancel context.CancelFunc
 	var done chan error
-	var next, enabledSince time.Time
+	var next, enabledSince, lastHealth time.Time
 	defer func() {
 		if cancel != nil {
 			cancel()
@@ -55,7 +60,12 @@ func (c *Client) runQGAAudit(ctx context.Context) {
 			done = nil
 			next = time.Now().Add(30 * time.Second)
 			if err != nil && ctx.Err() == nil {
-				log.Printf("QGA audit helper unavailable: %v", err)
+				log.Printf("QGA audit stream interrupted: %v", err)
+				if !errors.Is(err, errQGAPanel) && c.qgaAllowed() && time.Since(lastHealth) >= 15*time.Minute {
+					if e := c.publishQGA(ctx, qgaaudit.Event{ID: uuid.NewString(), Operation: "helper_unavailable", At: time.Now().UTC()}); e == nil {
+						lastHealth = time.Now()
+					}
+				}
 			}
 		case <-tick.C:
 			if !c.qgaAllowed() {
@@ -99,14 +109,22 @@ func (c *Client) readQGAEvents(ctx context.Context, since time.Time) error {
 		if v.At.Before(since) {
 			continue
 		}
-		req := connect.NewRequest(&v1.PublishEventRequest{Event: &v1.AgentEvent{AgentId: c.agentIDValue(), EventId: v.ID, OccurredAt: timestamppb.New(v.At), Type: v1.AgentEventType_AGENT_EVENT_TYPE_QGA_OPERATION, Message: v.Operation}})
-		c.authorize(req.Header())
-		send, end := context.WithTimeout(ctx, requestDeadline)
-		_, err := c.events.PublishEvent(send, req)
-		end()
+		err := c.publishQGA(ctx, v)
 		if err != nil {
-			return err
+			return errors.Join(errQGAPanel, err)
 		}
 	}
-	return s.Err()
+	if err := s.Err(); err != nil {
+		return err
+	}
+	return io.EOF
+}
+
+func (c *Client) publishQGA(ctx context.Context, v qgaaudit.Event) error {
+	req := connect.NewRequest(&v1.PublishEventRequest{Event: &v1.AgentEvent{AgentId: c.agentIDValue(), EventId: v.ID, OccurredAt: timestamppb.New(v.At), Type: v1.AgentEventType_AGENT_EVENT_TYPE_QGA_OPERATION, Message: v.Operation}})
+	c.authorize(req.Header())
+	send, end := context.WithTimeout(ctx, requestDeadline)
+	_, err := c.events.PublishEvent(send, req)
+	end()
+	return err
 }

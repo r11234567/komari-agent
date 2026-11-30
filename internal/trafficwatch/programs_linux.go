@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -76,13 +78,41 @@ func ambiguousWorkload(s string) bool {
 	return s == "root-cgroup" || strings.HasPrefix(s, "cgroup-") || strings.HasPrefix(s, "session-") || strings.HasSuffix(s, ".slice")
 }
 
+// AT_CLKTCK is the kernel ABI used by /proc/PID/stat, including on 32-bit hosts.
+var procTicks = sync.OnceValue(func() uint64 {
+	raw, err := os.ReadFile("/proc/self/auxv")
+	if err != nil {
+		return 0
+	}
+	size := strconv.IntSize / 8
+	word := func(b []byte) uint64 {
+		if size == 4 {
+			return uint64(binary.NativeEndian.Uint32(b))
+		}
+		return binary.NativeEndian.Uint64(b)
+	}
+	for len(raw) >= 2*size {
+		if word(raw) == 17 {
+			return word(raw[size:])
+		}
+		raw = raw[2*size:]
+	}
+	return 0
+})
+
 // Keep comm when the short-lived method is gone or PID reuse cannot be ruled
 // out. /proc stat starttime is USER_HZ (100 on supported Linux targets).
-func liveAPTMethod(pid, observed uint32, comm string) bool {
+func liveAPTMethod(pid uint32, observed uint64, comm string) bool {
 	if comm != "http" && comm != "https" {
 		return false
 	}
-	dir := fmt.Sprintf("/proc/%d", pid)
+	// Hold an open proc directory so stat and exe cannot refer to different PIDs.
+	fd, err := unix.Open(fmt.Sprintf("/proc/%d", pid), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	dir := fmt.Sprintf("/proc/self/fd/%d", fd)
 	exe, err := os.Readlink(dir + "/exe")
 	if err != nil || (exe != "/usr/lib/apt/methods/http" && exe != "/usr/lib/apt/methods/https") {
 		return false
@@ -100,7 +130,16 @@ func liveAPTMethod(pid, observed uint32, comm string) bool {
 		return false
 	}
 	start, err := strconv.ParseUint(fields[19], 10, 64)
-	return err == nil && start < 100*uint64(observed)
+	return err == nil && priorProcessTick(start, observed, procTicks())
+}
+
+func priorProcessTick(start, bootNS, hz uint64) bool {
+	if hz == 0 || hz > 1000000 {
+		return false
+	}
+	// Strict: same-tick PID reuse is indistinguishable, so retain the bare comm.
+	tick := bootNS/1e9*hz + bootNS%1e9*hz/1e9
+	return start < tick
 }
 
 func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Traffic) programSummary {
@@ -109,9 +148,10 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 	}
 	current := uint64(stamp.UnixNano() / int64(captureSlice))
 	type key struct {
-		Stamp, Group     uint64
-		Comm             [16]byte
-		PID, ObservedSec uint32
+		Stamp, Group   uint64
+		Comm           [16]byte
+		PID, Pad       uint32
+		ObservedBootNS uint64
 	}
 	var k key
 	var v Traffic
@@ -134,7 +174,7 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 			continue
 		}
 		proc := unsafeWorkloadName.ReplaceAllString(string(bytes.TrimRight(k.Comm[:], "\x00")), "_")
-		if k.PID != 0 && liveAPTMethod(k.PID, k.ObservedSec, proc) {
+		if k.PID != 0 && liveAPTMethod(k.PID, k.ObservedBootNS, proc) {
 			proc = "apt-" + proc
 		}
 		if proc == "" {

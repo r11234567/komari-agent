@@ -6,9 +6,17 @@ qga=$(realpath "$QGA_BIN")
 d=$(mktemp -d /run/komari-qga-native.XXXXXX)
 test "$(systemctl show -p LoadState --value qemu-guest-agent.service)" = not-found
 unit="komari-qga-lab-$$"
-bin=$(realpath "$HOST_BIN")
-systemd-run --quiet --collect --unit="$unit" --socket-property="ListenStream=$d/helper" --socket-property=SocketMode=0600 -p DynamicUser=yes -p SupplementaryGroups=systemd-journal -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p ProtectSystem=strict -p ProtectHome=yes -p ProtectProc=invisible -p PrivateDevices=yes -p PrivateTmp=yes -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX -p MemoryMax=64M -p TasksMax=12 "$bin" qga-audit-serve
-trap 'journalctl -u "$unit.service" -n 8 -o cat --no-pager; systemctl stop "$unit.socket" "$unit.service" qemu-guest-agent.service 2>/dev/null || true; rm -rf -- "$d"' EXIT
+bin="$d/komari-host"
+chmod 0755 "$d"
+install -m 0755 "$(realpath "$HOST_BIN")" "$bin"
+# Exercise the shipped sandbox rather than a copy of its flags.
+src=$(CDPATH= cd -- "$(dirname "$0")/../../packaging/qga" && pwd)
+test ! -e "/run/systemd/system/$unit.service"
+trap 'journalctl -u "$unit.service" -n 8 -o cat --no-pager; systemctl stop "$unit.socket" "$unit.service" qemu-guest-agent.service 2>/dev/null || true; rm -f -- "/run/systemd/system/$unit.socket" "/run/systemd/system/$unit.service"; systemctl daemon-reload; rm -rf -- "$d"' EXIT
+sed -e "s/komari-system-helper.socket/$unit.socket/g" -e "s|^ExecStart=.*|ExecStart=$bin qga-audit-serve|" "$src/komari-system-helper.service" > "/run/systemd/system/$unit.service"
+sed "s|^ListenStream=.*|ListenStream=$d/helper|" "$src/komari-system-helper.socket" > "/run/systemd/system/$unit.socket"
+systemctl daemon-reload
+systemctl start "$unit.socket"
 systemd-run --quiet --collect --unit=qemu-guest-agent.service "$qga" -m unix-listen -p "$d/channel" -t "$d" -f "$d/pid"
 python3 - "$d" <<'PY'
 import sys,socket,json,time,datetime

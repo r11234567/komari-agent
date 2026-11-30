@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/google/uuid"
 	"io"
 	"net"
 	"os"
@@ -61,6 +62,7 @@ func follow(parent context.Context, c net.Conn) error {
 	// ReadLine discards, rather than retaining, oversized journal entries.
 	r := bufio.NewReaderSize(out, 64<<10)
 	enc := json.NewEncoder(c)
+	var lastHealth time.Time
 	for {
 		line, more, err := r.ReadLine()
 		if err != nil {
@@ -72,13 +74,23 @@ func follow(parent context.Context, c net.Conn) error {
 			}
 			return err
 		}
+		var event Event
+		var ok bool
 		if more {
 			for more && err == nil {
 				_, more, err = r.ReadLine()
 			}
-			continue
+			event, ok = Event{uuid.NewString(), "coverage_limited", time.Now().UTC()}, true
+		} else {
+			event, ok = Decode(line)
 		}
-		if event, ok := Decode(line); ok {
+		if ok && event.Operation == "coverage_limited" {
+			if time.Since(lastHealth) < 15*time.Minute {
+				continue
+			}
+			lastHealth = time.Now()
+		}
+		if ok {
 			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := enc.Encode(event); err != nil {
 				return nil
