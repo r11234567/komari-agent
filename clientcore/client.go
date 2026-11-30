@@ -470,6 +470,7 @@ func (c *Client) Run(ctx context.Context) error {
 		start(c.runHostInitialization)
 	}
 	start(c.runAgentEvents)
+	start(c.runQGAAudit)
 	start(c.runConfigUpdates)
 	start(c.runReceiptOutbox)
 	if c.privilegedStore != nil {
@@ -1362,6 +1363,7 @@ func (c *Client) SubmitReport(parent context.Context) error {
 	report := monitoring.CollectReport().Proto(c.agentIDValue(), c.sequence.Add(1))
 	report.Metadata.Installation = installation.Observe(c.cfg, c.startupID, report.Metadata.GetCapabilities().GetPrivilegeMode())
 	if report.Metadata.Capabilities != nil {
+		report.Metadata.Capabilities.QgaAuditAuthorized = c.qgaConsented()
 		report.Metadata.Capabilities.TrafficMonitoring = c.trafficMonitoringStatus()
 	}
 	req := connect.NewRequest(&reportv1.SubmitReportRequest{Report: report})

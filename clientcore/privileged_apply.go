@@ -99,6 +99,9 @@ func (c *Client) recordPrivilegedRevision(ctx context.Context, r *configv1.Privi
 	if c.cfg != nil && c.cfg.DisableRemoteControl && r.Privileged.GetRemoteControlEnabled() {
 		return c.failPrivileged(ctx, r, errors.New("approved settings blocked by explicit local remote-control deny"))
 	}
+	if r.Privileged.GetQgaAuditEnabled() && !c.qgaConsented() {
+		return c.failPrivileged(ctx, r, errors.New("local QGA audit consent missing; run komari-host setup-qga-audit from SSH before approval"))
+	}
 	if !runtimeconfig.PolicyAllows(privileged.SettingsFromProto(r.Privileged), policy) {
 		return c.failPrivileged(ctx, r, errors.New("approved settings exceed protected local policy"))
 	}

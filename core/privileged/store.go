@@ -47,6 +47,7 @@ type Settings struct {
 	ExecutionEnabled         bool                   `json:"execution_enabled"`
 	RootExecutionAllowed     bool                   `json:"root_execution_allowed"`
 	TrafficMonitoringEnabled bool                   `json:"traffic_monitoring_enabled,omitempty"`
+	QgaAuditEnabled          bool                   `json:"qga_audit_enabled,omitempty"`
 	EnableGPU                bool                   `json:"enable_gpu"`
 	RescueHelperEnabled      bool                   `json:"rescue_helper_enabled"`
 }
@@ -255,6 +256,7 @@ func settingsFromProto(value *configv1.PrivilegedConfig) Settings {
 		ExecutionEnabled:         value.GetExecutionEnabled(),
 		RootExecutionAllowed:     value.GetRootExecutionAllowed(),
 		TrafficMonitoringEnabled: value.GetTrafficMonitoringEnabled(),
+		QgaAuditEnabled:          value.GetQgaAuditEnabled(),
 		EnableGPU:                value.GetEnableGpu(),
 		RescueHelperEnabled:      value.GetRescueHelperEnabled(),
 	}
