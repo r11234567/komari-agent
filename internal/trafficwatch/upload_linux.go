@@ -111,6 +111,13 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 		if h.Segment != "" {
 			body.SocketProgramState = h.Programs.State
 			body.LocalTcpState = h.Exchanges.TCP
+			body.ContainerPathState = h.Containers.State
+			if h.Containers.Other != (Traffic{}) {
+				body.OtherContainerPaths = evidenceBytes(h.Containers.Other)
+			}
+			for _, r := range h.Containers.Rows {
+				body.ContainerPaths = append(body.ContainerPaths, &metrics.TrafficContainerPath{ContainerId: r.ID, DisplayName: r.Name, Path: r.Path, PeerWorkload: r.Peer, Bytes: evidenceBytes(r.Bytes)})
+			}
 			body.LocalUnixState = h.Exchanges.Unix
 			body.OtherLocalExchangeBytes = h.Exchanges.Other
 			for _, r := range h.Exchanges.Rows {

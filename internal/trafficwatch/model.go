@@ -99,6 +99,7 @@ func (s *snapshot) shift(delta time.Duration) {
 }
 
 type evidence struct {
+	containers         containerSummary
 	exchanges          exchangeSummary
 	programs           programSummary
 	xray               proxyTraffic

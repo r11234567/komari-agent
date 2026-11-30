@@ -322,6 +322,7 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 }
 
 type hourSummary struct {
+	Containers  containerSummary   `json:"container_paths,omitzero"`
 	Exchanges   exchangeSummary    `json:"local_exchanges,omitzero"`
 	Programs    programSummary     `json:"socket_programs,omitzero"`
 	Hour        time.Time          `json:"hour_utc"`
@@ -499,6 +500,7 @@ func (p *processor) addHour(o observation, startedAt time.Time) error {
 		p.hour.Workloads = addWorkloadCounts(p.hour.Workloads, o.workloads)
 		p.hour.Programs.merge(o.programs)
 		p.hour.Exchanges.merge(o.exchanges)
+		p.hour.Containers.merge(o.containers)
 		if !p.publishedThrough.IsZero() && o.End.Sub(p.publishedThrough) < time.Minute && !o.End.Equal(hour.Add(time.Hour)) {
 			return nil
 		}

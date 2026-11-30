@@ -67,9 +67,11 @@ jobs:
         if: matrix.image == 'native' && matrix.sampler == 'ebpf'
         run: |
           sudo apt-get update
-          sudo apt-get install -y nftables
+          sudo apt-get install -y nftables nginx
           bash scripts/ci/run-audit-check.sh traffic-creator-setpriv sudo bash scripts/ci/test-traffic-creator.sh "$RUNNER_TEMP/traffic-watch.test"
           bash scripts/ci/run-audit-check.sh traffic-exchanges-setpriv sudo bash scripts/ci/test-traffic-exchanges.sh "$RUNNER_TEMP/traffic-watch.test"
+          bash scripts/ci/run-audit-check.sh traffic-containers-setpriv sudo env KOMARI_PATH_VARIANTS=1 KOMARI_REAL_PULL=1 bash scripts/ci/test-traffic-containers.sh "$RUNNER_TEMP/traffic-watch.test"
+          bash scripts/ci/run-audit-check.sh traffic-real-proxy-setpriv sudo bash scripts/ci/test-traffic-real-proxy.sh "$RUNNER_TEMP/traffic-watch.test" "$RUNNER_TEMP/traffic-e2e/xray"
           bash scripts/ci/run-audit-check.sh traffic-workloads sudo env KOMARI_TEST_WORKLOAD=1 "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback$' -test.v
           bash scripts/ci/run-audit-check.sh traffic-workloads-address sudo env KOMARI_TEST_WORKLOAD=1 KOMARI_FORCE_ADDRESS_MATCH=1 KOMARI_EXPECT_WORKLOAD_BACKEND=address "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback$' -test.v
       - name: Build the actual Linux Agent
