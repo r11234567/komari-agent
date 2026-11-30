@@ -184,6 +184,7 @@ func (m *managedSampler) Next() ([]sample, error) {
 	data := evidence{workloadState: "unavailable"}
 	data.programs.State = "unavailable"
 	data.exchanges = exchangeSummary{TCP: "unavailable", Unix: "unavailable"}
+	data.containers.State = "unavailable"
 	for _, issue := range []string{m.peerIssue, m.workloadIssue} {
 		if issue != "" {
 			data.collectorIssues = append(data.collectorIssues, issue)
@@ -201,6 +202,9 @@ func (m *managedSampler) Next() ([]sample, error) {
 		data.workloads, data.workloadState, lost = m.workloads.read(from)
 		data.programs = m.workloads.readPrograms(from, data.workloads)
 		data.exchanges = m.workloads.readExchanges(from)
+		if m.workloads.paths != nil {
+			data.containers = m.workloads.paths.read(from, m.workloads)
+		}
 		data.workloadCompat = m.workloads.compat
 		if m.workloads.compat && (!m.workloadAddressOK || from.Before(m.workloadAddressSince)) {
 			data.workloadState = "partial"

@@ -37,6 +37,8 @@ type workloadsCollector struct {
 	seen                map[uint64]time.Time
 	programs            *programCollector
 	tcpEdges, unixEdges *programCollector
+	paths               *containerPaths
+	containerTopology   bool
 	refreshed           time.Time
 	config              workloadConfig
 	compat              bool
@@ -128,6 +130,14 @@ func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool)
 	if err != nil {
 		log.Printf("Local Unix exchange accounting unavailable: %v", err)
 	}
+	w.paths, err = openContainerPaths(w)
+	if err != nil {
+		log.Printf("Optional container path accounting unavailable: %v", err)
+	} else {
+		if err = w.refreshNames(time.Now(), nil); err != nil {
+			log.Printf("Container topology discovery: %v", err)
+		}
+	}
 	return w, nil
 }
 
@@ -199,6 +209,9 @@ func (w *workloadsCollector) Close() {
 	w.programs.Close()
 	w.tcpEdges.Close()
 	w.unixEdges.Close()
+	if w.paths != nil {
+		w.paths.Close()
+	}
 	for _, l := range w.links {
 		_ = l.Close()
 	}
@@ -241,7 +254,11 @@ func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool)
 		rel, _ := filepath.Rel(cgroupRoot, path)
 		parts := strings.Split(rel, string(filepath.Separator))
 		label := ""
-		for _, part := range parts {
+		for i, part := range parts {
+			if i > 0 && parts[i-1] == "docker" && containerID.MatchString(part) {
+				label = "docker-" + part + ".scope"
+				break
+			}
 			if strings.HasSuffix(part, ".service") || strings.HasSuffix(part, ".scope") || (label == "" && strings.HasSuffix(part, ".slice")) {
 				label = part
 			}
@@ -273,6 +290,9 @@ func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool)
 			}
 		}
 		w.names, w.seen = names, seen
+		if w.paths != nil {
+			w.containerTopology = w.paths.refresh(names)
+		}
 	}
 	return err
 }
