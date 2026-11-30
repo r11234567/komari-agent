@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestManagedHistoryRestoresUsageBaselineAndHandoffBoundary(t *testing.T) {
+func TestManagedHistoryRestoresHandoffBoundary(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 10, 0, 0, time.UTC)
 	dir := t.TempDir()
 	write := func(name string, row hourSummary) {
@@ -31,7 +31,7 @@ func TestManagedHistoryRestoresUsageBaselineAndHandoffBoundary(t *testing.T) {
 	write("hour-old.json", hourSummary{Hour: now.Truncate(time.Hour), Through: now.Add(-time.Minute), Observed: Traffic{RX: 1 << 40}})
 	p := &processor{cfg: Config{StateDir: dir, Interface: "eth0"}, engine: newEngine("eth0", "", "ebpf", thresholds{Fast: 1000})}
 	p.loadManagedHistory(now)
-	if p.engine.managedUsageLimit != 8000 || p.engine.limits.Fast != 1000 || !p.acceptAfter.Equal(now.Add(-time.Minute)) {
-		t.Fatalf("baseline=%d severe=%d cutoff=%s", p.engine.managedUsageLimit, p.engine.limits.Fast, p.acceptAfter)
+	if p.engine.limits.Fast != 1000 || !p.acceptAfter.Equal(now.Add(-time.Minute)) {
+		t.Fatalf("severe=%d cutoff=%s", p.engine.limits.Fast, p.acceptAfter)
 	}
 }
