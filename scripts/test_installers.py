@@ -31,6 +31,13 @@ def ps_function(name):
 
 
 class UnixInstallerTests(unittest.TestCase):
+    def test_qga_setup_rejects_non_enrolling_modes_before_host_changes(self):
+        for mode in ("--install-metrics-only", "--install-register-only", "--uninstall"):
+            result = subprocess.run([BASH, "install.sh", mode, "--install-qga-audit"], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn("--install-qga-audit requires", result.stdout)
+
     def test_release_resolution_uses_one_signed_release_for_required_components(self):
         resolver = "resolve_release_version() {" + between(SH, "resolve_release_version() {", "# Default values")
         manifest = "komari-agent-linux-amd64.release.json"
