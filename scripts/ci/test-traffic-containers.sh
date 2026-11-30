@@ -2,27 +2,29 @@
 set -euo pipefail
 # Fixture setup is privileged. Only the production capability set reaches the
 # process that loads the probes; fixture traffic runs in separate processes.
-if [[ ${1:-} != --inner ]]; then exec unshare --mount --net --propagation private -- bash "$0" --inner "$1"; fi
-binary=$2
-groups=$(mktemp -d /sys/fs/cgroup/komari-paths.XXXXXX)
-tmp=$(mktemp -d)
+if [[ ${1:-} != --inner ]]; then
+ # dockerd spawns containerd and may create nested mounts. Waiting for shell
+ # jobs doesn't own that whole tree. Let the kernel reap every fixture PID
+ # and drop its private mounts before removing the host-side empty dirs.
+ tmp=$(mktemp -d)
+ groups=$(mktemp -d /sys/fs/cgroup/komari-paths.XXXXXX) || { rmdir "$tmp"; exit 1; }
+ cleanup(){
+   local rc=$?
+   find "$groups" -depth -type d -exec rmdir -- {} + || rc=1
+   rmdir -- "$tmp" || rc=1
+   exit "$rc"
+ }
+ trap cleanup EXIT
+ unshare --mount --net --pid --fork --kill-child --mount-proc --propagation private \
+   -- bash "$0" --inner "$1" "$groups" "$tmp"
+ exit 0
+fi
+binary=$2 groups=$3 tmp=$4
+mount -t tmpfs -o size=192m tmpfs "$tmp"
 a=$(printf 'a%.0s' {1..64}); b=$(printf 'b%.0s' {1..64})
 mkdir "$groups/docker-$a.scope" "$groups/docker-$b.scope" "$groups/nginx.service" "$groups/docker.service"
 mkdir -p /run/netns
 mount -t tmpfs tmpfs /run/netns
-cleanup(){
- if mountpoint -q "$tmp/runtime"; then
-   if [[ -s $tmp/runtime/daemon.pid ]];then kill "$(cat "$tmp/runtime/daemon.pid")" 2>/dev/null || true;fi
- fi
- for pid in $(jobs -pr); do kill "$pid" 2>/dev/null || true; done
- wait || true
- if mountpoint -q "$tmp/runtime"; then umount "$tmp/runtime";rmdir "$tmp/runtime";fi
- for ns in ca cb upstream;do ip netns del "$ns" 2>/dev/null || true;done
- rmdir "$groups/docker-$a.scope" "$groups/docker-$b.scope" "$groups/nginx.service" "$groups/docker.service" "$groups"
- rm -f -- "$tmp/ready" "$tmp/done" "$tmp/helper.log" "$tmp/ca" "$tmp/cb" "$tmp/upstream"
- rmdir "$tmp"
-}
-trap cleanup EXIT
 ip link set lo up
 ip link add br0 type bridge
 ip addr add 10.63.0.1/24 dev br0; ip link set br0 up
@@ -49,7 +51,7 @@ table ip testnat {
 NFT
 run_group(){ local group=$1;shift; (echo "$BASHPID" > "$groups/$group/cgroup.procs"; exec "$@"); }
 if [[ ${KOMARI_REAL_PULL:-0} == 1 ]]; then
- mkdir "$tmp/runtime";mount -t tmpfs -o size=192m tmpfs "$tmp/runtime"
+ mkdir "$tmp/runtime"
  echo '{}' >"$tmp/runtime/daemon.json"
  ip netns exec upstream python3 "$(dirname "$0")/traffic-registry-fixture.py" >"$tmp/runtime/registry.log" 2>&1 &
  run_group docker.service dockerd --config-file="$tmp/runtime/daemon.json" --storage-driver=vfs --bridge=none --iptables=false --ip6tables=false --ip-masq=false \
