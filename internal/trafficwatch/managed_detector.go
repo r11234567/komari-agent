@@ -34,11 +34,11 @@ func (s managedSignal) decide(limit uint64) (string, uint8) {
 		return "ingress_firewall_drop", peerIngress
 	}
 	if s.normalBidirectional() {
-		return "usage_high", peerNone
+		return "", peerNone
 	}
 	if rx >= limit && tx <= rx/4 {
 		if s.reliable && s.socket.RX >= rx/4 {
-			return "usage_high", peerNone
+			return "", peerNone
 		}
 		if s.reliable && s.localDelivery && s.socket.RX < rx/4 {
 			return "ingress_delivery_suspected", peerIngress
@@ -49,14 +49,14 @@ func (s managedSignal) decide(limit uint64) (string, uint8) {
 	}
 	if tx >= limit && rx <= tx/4 {
 		if s.reliable && s.socket.TX >= tx/4 {
-			return "usage_high", peerNone
+			return "", peerNone
 		}
 		if tx/4 >= limit && rx <= tx/16 {
 			return "egress_unexplained", peerEgress
 		}
 	}
 	// Missing attribution or a split route cannot establish an incident.
-	return "usage_high", peerNone
+	return "", peerNone
 }
 
 func (s managedSignal) normalBidirectional() bool {
@@ -136,8 +136,7 @@ func (e *engine) addManaged(o observation) (snapshot, error) {
 	reason, scope := signal.decide(e.limits.Fast)
 	trigger := recent
 	// A normal adjacent slice can mask direction imbalance in the full
-	// window. Check the remaining slices separately, without changing the
-	// amount used for a usage reminder.
+	// window. Check the remaining slices separately.
 	if scope == peerNone {
 		var suspect []observation
 		for _, item := range recent {
@@ -152,21 +151,14 @@ func (e *engine) addManaged(o observation) (snapshot, error) {
 			}
 		}
 	}
-	limit := e.limits.Fast
-	if scope == peerNone {
-		limit = max(limit, e.managedUsageLimit)
-		if max(signal.observed.RX, signal.observed.TX) < limit {
-			return snapshot{}, nil
-		}
-	}
-	if reason == "" || (scope == peerNone && o.End.Before(e.usageCooldown)) ||
-		(scope != peerNone && o.End.Before(e.cooldownUntil)) {
+	// Ordinary usage is evaluated independently over fifteen minutes.
+	if reason == "" || scope == peerNone || o.End.Before(e.cooldownUntil) {
 		return snapshot{}, nil
 	}
+	limit := e.limits.Fast
 	if reason == "ingress_unexplained" || reason == "egress_unexplained" {
 		limit *= 4
 	}
-	usePeers := scope != peerNone
 	e.active = &incident{
 		snapshot: snapshot{ID: uuid.NewString(), Reason: reason, Interface: e.iface, Sampler: e.backend,
 			TriggeredAt: o.End, PeerScope: scope, TriggerStart: trigger[0].Start, TriggerObserved: signal.observed,
@@ -175,14 +167,6 @@ func (e *engine) addManaged(o observation) (snapshot, error) {
 	}
 	for _, item := range recent {
 		e.active.addManagedSlice(item)
-	}
-	if !usePeers {
-		e.active.Complete = true
-		event := e.active.record()
-		e.active = nil
-		// A usage reminder must not suppress a later incident in the other class.
-		e.usageCooldown = o.End.Add(evidenceWindow)
-		return event, nil
 	}
 	e.cooldownUntil = o.End.Add(evidenceWindow)
 	return e.active.record(), nil

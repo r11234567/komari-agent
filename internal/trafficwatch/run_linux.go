@@ -291,15 +291,13 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 			if event.ID != p.eventID {
 				p.eventID, p.eventShift = event.ID, wallShift
 			}
-			event.shift(p.eventShift)
-			data, err := json.Marshal(event)
-			if err != nil {
+			if err := p.saveSnapshot(event, p.eventShift); err != nil {
 				return err
 			}
-			if len(data)+1 > maxSnapshotBytes {
-				return errors.New("traffic snapshot exceeded the byte limit")
-			}
-			if err := p.saveRecord("event-"+event.ID+".json", append(data, '\n')); err != nil {
+		}
+		// A usage crossing can coincide with any security incident or follow-up.
+		if usage := p.engine.usage.observe(o.sample, p.engine.iface, p.engine.backend); usage.ID != "" {
+			if err := p.saveSnapshot(usage, wallShift); err != nil {
 				return err
 			}
 		}
@@ -319,6 +317,18 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 		return pruneArchive(p.cfg.StateDir, now)
 	}
 	return nil
+}
+
+func (p *processor) saveSnapshot(event snapshot, shift time.Duration) error {
+	event.shift(shift)
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	if len(data)+1 > maxSnapshotBytes {
+		return errors.New("traffic snapshot exceeded the byte limit")
+	}
+	return p.saveRecord("event-"+event.ID+".json", append(data, '\n'))
 }
 
 type hourSummary struct {

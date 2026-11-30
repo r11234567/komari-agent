@@ -81,8 +81,7 @@ type engine struct {
 	baseline             map[int][]aggregate
 	active               *incident
 	cooldownUntil        time.Time
-	usageCooldown        time.Time
-	managedUsageLimit    uint64
+	usage                usageWindow
 	previousSlow         time.Time
 	previousExcess       Traffic
 	last                 time.Time

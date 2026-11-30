@@ -24,9 +24,8 @@ func TestManagedTrafficPeerRetentionBoundary(t *testing.T) {
 		return got
 	}
 	usage := add(8000, 7900, client, "healthy", Traffic{7600, 7300}, 0)
-	if usage.Reason != "usage_high" || usage.PeerScope != peerNone || !usage.Complete ||
-		len(usage.Sources)+len(usage.Destinations) != 0 || usage.Other != (Traffic{}) || usage.Observed.RX != 8000 {
-		t.Fatalf("usage event leaked peers or counts: %+v", usage)
+	if usage.ID != "" {
+		t.Fatalf("normal traffic caused a security incident: %+v", usage)
 	}
 	got := add(40000, 0, flood, "unavailable", Traffic{}, 0)
 	if got.Reason != "ingress_unexplained" || got.PeerScope != peerIngress ||
@@ -69,15 +68,13 @@ func TestManagedNormalDownloadsAndPartialRoutesDoNotRetainPeers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEngine("edge0", "", "classic_tc", thresholds{Fast: 1000})
-			e.managedUsageLimit = 5000
 			o := observation{sample: sample{Start: base, End: base.Add(captureSlice),
 				InterfaceTotals: &tc.total, RX: map[netip.Addr]uint64{peer: tc.total.RX}, TX: map[netip.Addr]uint64{peer: tc.total.TX},
 				FirstPacket: base, LastPacket: base.Add(time.Second)},
 				evidence: evidence{workloadState: tc.state, workloads: map[string]Traffic{"job.service": tc.workload}}}
 			got, err := e.addManaged(o)
-			if err != nil || got.Reason != "usage_high" || got.PeerScope != peerNone || got.TriggerLimit != 5000 ||
-				len(got.Sources)+len(got.Destinations) != 0 || !got.FirstPacket.IsZero() || !got.LastPacket.IsZero() {
-				t.Fatalf("usage event retained evidence: %+v, %v", got, err)
+			if err != nil || got.ID != "" {
+				t.Fatalf("ordinary traffic triggered security evidence: %+v, %v", got, err)
 			}
 		})
 	}
@@ -86,7 +83,6 @@ func TestManagedNormalDownloadsAndPartialRoutesDoNotRetainPeers(t *testing.T) {
 func TestManagedDeliverySignalAccumulatesAcrossSlices(t *testing.T) {
 	start := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
 	e := newEngine("edge0", "", "classic_tc", thresholds{Fast: 1000})
-	e.managedUsageLimit = 5000
 	source := netip.MustParseAddr("198.51.100.1")
 	for i, received := range []uint64{120, 130, 360, 390} {
 		totals := Traffic{RX: received}
