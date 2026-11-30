@@ -48,7 +48,9 @@ func setupQGA(args []string, out io.Writer) error {
 		return e
 	}
 	defer unlock()
-	if _, e = os.Lstat(filepath.Join(journalDir(m), "transaction.json")); !errors.Is(e, os.ErrNotExist) {
+	// A pending transaction must not prevent the operator from withdrawing
+	// consent. The installation rollback never restores a missing consent.
+	if _, e = os.Lstat(filepath.Join(journalDir(m), "transaction.json")); !*revoke && !errors.Is(e, os.ErrNotExist) {
 		return errors.New("resolve the pending host transaction before changing QGA consent")
 	}
 	return configureQGA(m, t, *revoke, out)
