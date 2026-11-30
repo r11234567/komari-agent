@@ -30,6 +30,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/runtimeconfig"
+	"github.com/komari-monitor/komari-agent/internal/qgaaudit"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	configconnect "github.com/r11234567/komari-proto/gen/go/komari/config/v1/configv1connect"
 	hostv1 "github.com/r11234567/komari-proto/gen/go/komari/host/v1"
@@ -930,10 +931,11 @@ func TestHostSystemdTransactionAcceptance(t *testing.T) {
 	}
 	rootSettings := privileged.SettingsFromProto(panel.current.Privileged)
 	rootSettings.RootExecutionAllowed = true
+	rootSettings.QgaAuditEnabled = true
 	panel.current.Privileged = rootSettings.Proto()
 	panel.current.ConfigHash = privileged.Hash(rootSettings)
 	panel.current.Authorization.ConfigHash = panel.current.ConfigHash
-	panel.current.Authorization.Actions = []hostv1.HostAction{hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION}
+	panel.current.Authorization.Actions = []hostv1.HostAction{hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT}
 	panel.mu.Unlock()
 	if !hasRootAction {
 		t.Fatal("Agent did not discover installed Host support for local root approval")
@@ -947,12 +949,18 @@ func TestHostSystemdTransactionAcceptance(t *testing.T) {
 	if rootClaimed {
 		t.Fatal("same-identity remote root task was claimed without PAM")
 	}
+	if _, err := os.Lstat(qgaaudit.ConsentPath); !os.IsNotExist(err) {
+		t.Fatal("QGA consent exists before successful PAM")
+	}
 	if err = run(password, "apply", "--manifest", m.ManifestPath, "--revision", "14"); err != nil {
 		t.Fatal(err)
 	}
 	store, err = privileged.Open(m.PrivilegedStateFile)
-	if err != nil || store.State().AppliedRevision != 14 || !store.Effective().RootExecutionAllowed {
+	if err != nil || store.State().AppliedRevision != 14 || !store.Effective().RootExecutionAllowed || !store.Effective().QgaAuditEnabled || !qgaaudit.Consented(service, "stage6-node") {
 		t.Fatalf("real Agent did not adopt locally approved root execution: %v", err)
+	}
+	if _, err = systemctl("is-active", "--quiet", "komari-system-helper.socket"); err != nil {
+		t.Fatal(err)
 	}
 	legacyFile, err = os.Open(legacyArtifact)
 	if err != nil {

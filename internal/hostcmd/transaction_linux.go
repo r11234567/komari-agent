@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/statelock"
+	"github.com/komari-monitor/komari-agent/internal/qgaaudit"
 	"github.com/komari-monitor/komari-agent/rescue"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	hostv1 "github.com/r11234567/komari-proto/gen/go/komari/host/v1"
@@ -61,6 +63,7 @@ type hostJournal struct {
 	PreviousMode               int32        `json:"previous_mode"`
 	PreviousUID                int          `json:"previous_uid"`
 	PreviousHelper             bool         `json:"previous_helper"`
+	QGAInstalling              bool         `json:"qga_installing,omitempty"`
 	FenceStage                 string       `json:"fence_stage,omitempty"`
 	LegacyRemoteControlConsent bool         `json:"legacy_remote_control_consent,omitempty"`
 	dir                        string
@@ -359,6 +362,9 @@ func validateActions(m *hostops.Manifest, p *hostops.Policy, t *hostops.Trust, r
 		return errors.New("identity action does not match actual source/target diff")
 	}
 	settings := privileged.SettingsFromProto(r.Privileged)
+	if seen[hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT] && (!settings.QgaAuditEnabled || target != 1) {
+		return errors.New("QGA installation requires a signed enabled QGA target and Linux root Agent")
+	}
 	if seen[hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION] &&
 		(!settings.RootExecutionAllowed || a.TargetPrivilegeMode != reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_ROOT) {
 		return errors.New("root execution approval requires the Linux root Agent identity and an explicit root execution target")
@@ -501,7 +507,8 @@ func apply(args []string, out io.Writer) error {
 	if (*artifact == "") != (*release == "") || !installRescue && (*artifact != "" || *release != "") {
 		return errors.New("--helper-artifact and --release-manifest must be supplied together for a rescue install")
 	}
-	requiresSSH := p.PrivilegeMode == 2 && r.Authorization.TargetPrivilegeMode == 1 || installRescue || reviewLegacyRemoteControl || enableRootExecution
+	installQGA := slices.Contains(r.Authorization.Actions, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT)
+	requiresSSH := p.PrivilegeMode == 2 && r.Authorization.TargetPrivilegeMode == 1 || installRescue || reviewLegacyRemoteControl || enableRootExecution || installQGA
 	account, err := authenticationAccount(requiresSSH)
 	if err != nil {
 		return err
@@ -518,6 +525,9 @@ func apply(args []string, out io.Writer) error {
 		if err = confirmLegacyRemoteControl(m.ServiceName, r.Revision); err != nil {
 			return err
 		}
+	}
+	if installQGA {
+		fmt.Fprintln(out, "This approval installs the bundled komari-system-helper socket and authorizes QGA journal metadata reporting for this node.")
 	}
 	operator, err := authenticateAccount(account)
 	if err != nil {
@@ -663,6 +673,16 @@ func executeTransaction(ctx context.Context, m *hostops.Manifest, p *hostops.Pol
 	}
 	if op.Phase != 2 {
 		return errors.New("host operation is not applying")
+	}
+	if slices.Contains(r.Authorization.Actions, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT) && !qgaaudit.Consented(m.ServiceName, t.AgentID) {
+		if err := installQGATransaction(m, t, j); err != nil {
+			return err
+		}
+	}
+	if slices.Contains(r.Authorization.Actions, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT) {
+		if _, err := systemctl("is-active", "--quiet", "komari-system-helper.socket"); err != nil {
+			return err
+		}
 	}
 	if j.LegacyRemoteControlConsent {
 		preview, permitted := legacyRemoteControlReview(p, r)
@@ -849,6 +869,11 @@ func restoreTransaction(m *hostops.Manifest, j *hostJournal) error {
 	if err != nil {
 		return err
 	}
+	if j.QGAInstalling {
+		if err := stopInstalledQGA(m, t); err != nil {
+			return err
+		}
+	}
 	u, err := user.Lookup(t.ServiceUser)
 	if err != nil {
 		return err
@@ -860,21 +885,8 @@ func restoreTransaction(m *hostops.Manifest, j *hostJournal) error {
 	if err = j.fenceStateDirectories(dirs, owner, true); err != nil {
 		return err
 	}
-	for i := len(j.Backups) - 1; i >= 0; i-- {
-		b := j.Backups[i]
-		if !b.Exists {
-			if err := os.Remove(b.Path); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			continue
-		}
-		data, err := os.ReadFile(b.Backup)
-		if err != nil {
-			return err
-		}
-		if err = hostops.AtomicWriteOwned(b.Path, data, os.FileMode(b.Mode), b.UID, b.GID); err != nil {
-			return err
-		}
+	if err := j.restoreFiles(); err != nil {
+		return err
 	}
 	if err := restoreStateOwnership(j, dirs); err != nil {
 		return err
@@ -905,6 +917,26 @@ func restoreTransaction(m *hostops.Manifest, j *hostJournal) error {
 	}
 	j.Phase = "restored"
 	return j.save()
+}
+
+func (j *hostJournal) restoreFiles() error {
+	for i := len(j.Backups) - 1; i >= 0; i-- {
+		b := j.Backups[i]
+		if !b.Exists {
+			if err := os.Remove(b.Path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			continue
+		}
+		data, err := os.ReadFile(b.Backup)
+		if err != nil {
+			return err
+		}
+		if err = hostops.AtomicWriteOwned(b.Path, data, os.FileMode(b.Mode), b.UID, b.GID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func restoreStateOwnership(j *hostJournal, dirs []string) error {

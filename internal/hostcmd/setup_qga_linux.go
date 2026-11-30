@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -47,6 +48,14 @@ func setupQGA(args []string, out io.Writer) error {
 		return e
 	}
 	defer unlock()
+	if _, e = os.Lstat(filepath.Join(journalDir(m), "transaction.json")); !errors.Is(e, os.ErrNotExist) {
+		return errors.New("resolve the pending host transaction before changing QGA consent")
+	}
+	return configureQGA(m, t, *revoke, out)
+}
+
+func configureQGA(m *hostops.Manifest, t *hostops.Trust, revoke bool, out io.Writer) error {
+	var e error
 	const dir = "/etc/systemd/system/"
 	if !regexp.MustCompile(`^/([A-Za-z0-9_.-]+/)*komari-host$`).MatchString(m.HostTool) {
 		return errors.New("unsupported host executable path")
@@ -70,7 +79,7 @@ func setupQGA(args []string, out io.Writer) error {
 	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	if *revoke {
+	if revoke {
 		if e = os.Remove(qgaaudit.ConsentPath); e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
 		}

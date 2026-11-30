@@ -29,7 +29,7 @@ func Run(args []string, out io.Writer) error {
 		}
 		return qgaServe()
 	case "version":
-		_, err := fmt.Fprintf(out, "komari-host release=%s protocol=2; host actions require Linux systemd, protected trust and fresh PAM authentication; %s\n", ReleaseVersion, hostops.RootExecutionApprovalFeature)
+		_, err := fmt.Fprintf(out, "komari-host release=%s protocol=2; host actions require Linux systemd, protected trust and fresh PAM authentication; %s %s\n", ReleaseVersion, hostops.RootExecutionApprovalFeature, hostops.QGAInstallFeature)
 		return err
 	case "apply":
 		return apply(args[1:], out)

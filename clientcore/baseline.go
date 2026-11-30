@@ -44,7 +44,8 @@ func (c *Client) initializeHost(parent context.Context) error {
 	var actions []hostv1.HostAction
 	if c.hostTrust != nil && hostops.HostActionsReady(c.hostManifest) {
 		actions = []hostv1.HostAction{hostv1.HostAction_HOST_ACTION_SET_SERVICE_IDENTITY}
-		if hostops.HostSupportsRootExecutionApproval(c.hostManifest) {
+		root, qga := hostops.HostApprovalFeatures(c.hostManifest)
+		if root {
 			actions = append(actions, hostv1.HostAction_HOST_ACTION_ENABLE_ROOT_EXECUTION)
 		}
 		if !c.hostPolicy.ForceDenyRescueHelper && len(c.hostTrust.ReleaseKeys) > 0 {
@@ -53,11 +54,23 @@ func (c *Client) initializeHost(parent context.Context) error {
 		if c.hostPolicy.HelperInstalled {
 			actions = append(actions, hostv1.HostAction_HOST_ACTION_REMOVE_RESCUE_HELPER)
 		}
+		if qga {
+			actions = append(actions, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT)
+		}
 	}
 	req := connect.NewRequest(&hostv1.NegotiateHostProtocolRequest{AgentId: c.agentIDValue(), ProtocolVersion: 2, ServiceId: c.hostManifest.ServiceName, StartupId: c.startupID, PrivilegeMode: actual, SupportedActions: actions, HostToolVersion: "4-linux-systemd-pam-on-demand-rescue", SupportedRuntimeFields: []uint32{1, 3, 4, 5, 6, 7, 8, 19}})
 	c.authorize(req.Header())
 	if _, err := c.host.NegotiateHostProtocol(ctx, req); err != nil {
-		return err
+		// Older panels reject unknown actions. Preserve their existing host
+		// protocol, without advertising the installation operation to them.
+		var ce *connect.Error
+		if !errors.As(err, &ce) || ce.Code() != connect.CodeFailedPrecondition || ce.Message() != "unsupported host action" || len(actions) == 0 || actions[len(actions)-1] != hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT {
+			return err
+		}
+		req.Msg.SupportedActions = actions[:len(actions)-1]
+		if _, err = c.host.NegotiateHostProtocol(ctx, req); err != nil {
+			return err
+		}
 	}
 	path := filepath.Join(filepath.Dir(c.privilegedStore.Path()), "bootstrap-request.pb")
 	var proposal configv1.InitializeNodeConfigRequest
