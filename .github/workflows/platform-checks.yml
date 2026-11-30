@@ -160,6 +160,16 @@ jobs:
           sudo chown komari-workspace-ci:komari-workspace-ci /home/komari-workspace-ci/.bash_profile
           chmod 755 /tmp/komari-workspace-terminal.test
           bash scripts/ci/run-audit-check.sh real-pty sudo env KOMARI_TERMINAL_TEST_USER=komari-workspace-ci /tmp/komari-workspace-terminal.test -test.v -test.run '^TestSelectedAccountInteractiveLoginPTY$'
+      - name: Real PTY sudo permission and revocation
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          rule=/etc/sudoers.d/komari-webssh-ci
+          trap 'sudo rm -f -- "$rule"' EXIT
+          sudo install -m 0440 /dev/null "$rule"
+          printf '%s\n' 'komari-workspace-ci ALL=(root) NOPASSWD: /usr/bin/id -u' | sudo tee "$rule" >/dev/null
+          sudo visudo -cf "$rule"
+          bash scripts/ci/run-audit-check.sh webssh-sudo sudo env KOMARI_TERMINAL_TEST_USER=komari-workspace-ci /tmp/komari-workspace-terminal.test -test.v -test.run '^TestWebSSHSudoFollowsRootApproval$'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
