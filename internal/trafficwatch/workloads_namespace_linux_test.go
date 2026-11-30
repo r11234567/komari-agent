@@ -8,11 +8,61 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/statelock"
 )
+
+// Put the traffic generator in its own cgroup before it opens any sockets.
+// The selected interface can also carry kernel traffic from other cgroups.
+func workloadFixtureGroup(t *testing.T) (*os.File, uint64) {
+	t.Helper()
+	path, err := os.MkdirTemp(cgroupRoot, "komari-workload-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	})
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, info.Sys().(*syscall.Stat_t).Ino
+}
+
+func runWorkloadGenerator(t *testing.T, group *os.File, code string) {
+	t.Helper()
+	cmd := exec.Command("python3", "-c", code)
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("traffic generator: %v: %s", err, out)
+	}
+}
+
+func workloadFixtureTotals(t *testing.T, w *workloadsCollector) map[uint64]Traffic {
+	t.Helper()
+	totals := make(map[uint64]Traffic)
+	var key struct{ Stamp, Group uint64 }
+	var count Traffic
+	it := w.collection.Maps["workload_bytes"].Iterate()
+	for it.Next(&key, &count) {
+		totals[key.Group] = totals[key.Group].add(count)
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return totals
+}
 
 func TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback(t *testing.T) {
 	if os.Getenv("KOMARI_TEST_WORKLOAD_INNER") == "1" {
@@ -85,19 +135,17 @@ frame=bytes.fromhex("02000000000102000000000286dd")+struct.pack("!IHBB",6<<28,le
 for _ in range(8): raw.send(frame)
 for _ in range(8): assert len(listener6.recv(2048))==1000
 `
+		group, id := workloadFixtureGroup(t)
+		control, controlID := workloadFixtureGroup(t)
+		runWorkloadGenerator(t, control, `import socket
+socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b'x'*44,("192.0.2.2",29124))`)
 		before := time.Now().UTC().Truncate(captureSlice)
-		if out, err := exec.Command("python3", "-c", code).CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		var key struct{ Stamp, Group uint64 }
-		var count, sum Traffic
-		it := w.collection.Maps["workload_bytes"].Iterate()
-		for it.Next(&key, &count) {
-			sum = sum.add(count)
-		}
+		runWorkloadGenerator(t, group, code)
+		totals := workloadFixtureTotals(t, w)
+		sum := totals[id]
 		const expected = 8 * (1028 + 1048)
-		if it.Err() != nil || sum.TX != expected || sum.RX != expected {
-			t.Fatalf("selected-interface/loopback socket totals: %+v (error %v)", sum, it.Err())
+		if sum != (Traffic{RX: expected, TX: expected}) || totals[controlID] != (Traffic{TX: 44 + 28}) {
+			t.Fatalf("selected-interface/loopback socket totals: fixture=%d control=%d totals=%+v", id, controlID, totals)
 		}
 		after := time.Now().UTC().Truncate(captureSlice)
 		dropped, err := d.read(before)
@@ -118,16 +166,11 @@ for _ in range(8): assert len(listener6.recv(2048))==1000
 			if err := w.setAddresses([]netip.Addr{netip.MustParseAddr("2001:db8::1")}); err != nil {
 				t.Fatal(err)
 			}
-			if out, err := exec.Command("python3", "-c", code).CombinedOutput(); err != nil {
-				t.Fatalf("%v: %s", err, out)
-			}
-			got := Traffic{}
-			it = w.collection.Maps["workload_bytes"].Iterate()
-			for it.Next(&key, &count) {
-				got = got.add(count)
-			}
-			if it.Err() != nil || got.TX-sum.TX != 8*1048 || got.RX-sum.RX != 8*1048 {
-				t.Fatalf("address change retained stale IPv4 counts: before %+v, after %+v, error %v", sum, got, it.Err())
+			runWorkloadGenerator(t, group, code)
+			after := workloadFixtureTotals(t, w)
+			got := after[id]
+			if got.TX-sum.TX != 8*1048 || got.RX-sum.RX != 8*1048 || after[controlID] != totals[controlID] {
+				t.Fatalf("address change: fixture=%d control=%d before=%+v after=%+v", id, controlID, totals, after)
 			}
 		}
 		state := t.TempDir()
@@ -160,8 +203,8 @@ for _ in range(8): assert len(listener6.recv(2048))==1000
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A veth pair with one end in a sibling namespace makes the remote
-	// address nonlocal to the sender's routing table.
+	// Both veth ends live in this namespace. The peer addresses stay
+	// unassigned; fixture0 injects the inbound frames.
 	cmd := exec.Command("unshare", "--net", "--", "bash", "-ceu", `
 ip link set lo up
 ip link add dummy0 type veth peer name fixture0
