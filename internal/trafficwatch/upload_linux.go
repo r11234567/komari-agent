@@ -109,6 +109,18 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 			Coverage: coverage, AttributedServices: attributed, SegmentId: h.Segment,
 		}
 		if h.Segment != "" {
+			body.SocketProgramState = h.Programs.State
+			other := h.Programs.Other
+			for _, row := range h.Programs.Rows {
+				if _, ok := h.Workloads[row.Workload]; !ok {
+					other = other.add(row.Bytes)
+					continue
+				}
+				body.SocketPrograms = append(body.SocketPrograms, &metrics.TrafficSocketProgram{Workload: row.Workload, Comm: row.Comm, Bytes: evidenceBytes(row.Bytes)})
+			}
+			if other != (Traffic{}) {
+				body.OtherSocketPrograms = evidenceBytes(other)
+			}
 			body.Workloads = make(map[string]*metrics.TrafficEvidenceBytes, len(h.Workloads))
 			for key, count := range h.Workloads {
 				body.Workloads[key] = evidenceBytes(count)
