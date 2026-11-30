@@ -99,6 +99,7 @@ func (s *snapshot) shift(delta time.Duration) {
 }
 
 type evidence struct {
+	exchanges          exchangeSummary
 	programs           programSummary
 	xray               proxyTraffic
 	services           map[string]Traffic // Service bytes eligible for public-interface attribution.

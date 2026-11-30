@@ -110,6 +110,12 @@ func ReadUpload(root *os.Root, name string, enrolled, now time.Time) (*metrics.S
 		}
 		if h.Segment != "" {
 			body.SocketProgramState = h.Programs.State
+			body.LocalTcpState = h.Exchanges.TCP
+			body.LocalUnixState = h.Exchanges.Unix
+			body.OtherLocalExchangeBytes = h.Exchanges.Other
+			for _, r := range h.Exchanges.Rows {
+				body.LocalExchanges = append(body.LocalExchanges, &metrics.TrafficLocalExchange{SourceWorkload: r.From, TargetWorkload: r.To, Transport: r.Transport, Bytes: r.Bytes})
+			}
 			other := h.Programs.Other
 			for _, row := range h.Programs.Rows {
 				if _, ok := h.Workloads[row.Workload]; !ok {

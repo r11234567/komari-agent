@@ -69,6 +69,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nftables
           bash scripts/ci/run-audit-check.sh traffic-creator-setpriv sudo bash scripts/ci/test-traffic-creator.sh "$RUNNER_TEMP/traffic-watch.test"
+          bash scripts/ci/run-audit-check.sh traffic-exchanges-setpriv sudo bash scripts/ci/test-traffic-exchanges.sh "$RUNNER_TEMP/traffic-watch.test"
           bash scripts/ci/run-audit-check.sh traffic-workloads sudo env KOMARI_TEST_WORKLOAD=1 "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback$' -test.v
           bash scripts/ci/run-audit-check.sh traffic-workloads-address sudo env KOMARI_TEST_WORKLOAD=1 KOMARI_FORCE_ADDRESS_MATCH=1 KOMARI_EXPECT_WORKLOAD_BACKEND=address "$RUNNER_TEMP/traffic-watch.test" -test.run='^TestWorkloadHooksCountSelectedInterfaceAndExcludeLoopback$' -test.v
       - name: Build the actual Linux Agent
