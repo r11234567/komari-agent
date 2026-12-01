@@ -61,7 +61,7 @@ def ready_file(file, child, predicate, timeout):
     raise AssertionError(f"fixture readiness timed out: {file.name}")
 
 
-def main(binary, inbox):
+def main(binary, inbox, upload_uid):
     suffix = uuid.uuid4().hex[:8]
     monitored, peer = f"usage-mon-{suffix}", f"usage-peer-{suffix}"
     with tempfile.TemporaryDirectory(prefix="komari-usage-e2e-") as tmp, contextlib.ExitStack() as cleanup:
@@ -120,10 +120,14 @@ def main(binary, inbox):
                         assert any(p["ip"] == "192.0.2.2" and p["bytes"] > 2_500_000_000 for p in event[key]), event
                     if inbox:
                         fd, temp = tempfile.mkstemp(prefix=".usage-", dir=inbox)
-                        with os.fdopen(fd, "wb") as stream:
-                            stream.write(file.read_bytes())
-                        os.chmod(temp, 0o640)
-                        os.replace(temp, inbox / file.name)
+                        try:
+                            with os.fdopen(fd, "wb") as stream:
+                                stream.write(file.read_bytes())
+                                # Keep mkstemp's owner-only mode; only the test uploader needs access.
+                                os.fchown(stream.fileno(), upload_uid, -1)
+                            os.replace(temp, inbox / file.name)
+                        finally:
+                            Path(temp).unlink(missing_ok=True)
                     print(f"PASS: real managed 6 GB alert with both peer directions: {event['observed']}", flush=True)
                     return
                 time.sleep(.25)
@@ -137,5 +141,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("inbox", type=Path, nargs="?")
+    parser.add_argument("--upload-uid", type=int, help="UID of the test Agent reading the inbox")
     args = parser.parse_args()
-    main(args.binary.resolve(), args.inbox)
+    if args.inbox is not None and (args.upload_uid is None or args.upload_uid < 0 or args.upload_uid >= 2**32 - 1):
+        parser.error("inbox requires a valid --upload-uid")
+    main(args.binary.resolve(), args.inbox, args.upload_uid)

@@ -51,8 +51,27 @@ jobs:
       - name: Install Ubuntu flow tools
         if: matrix.sampler == 'nfpcapd'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y nfdump iproute2
+          # Try independent HTTPS mirrors while retaining Ubuntu archive signature checks.
+          sources=$(mktemp --suffix=.sources)
+          trap 'rm -f "$sources"' EXIT
+          apt_options=(-o "Dir::Etc::sourcelist=$sources" -o 'Dir::Etc::sourceparts=-'
+            -o Acquire::Retries=2 -o Acquire::https::Timeout=20)
+          installed=false
+          for mirror in https://mirrors.edge.kernel.org/ubuntu/ https://mirror.math.princeton.edu/pub/ubuntu/; do
+            cat > "$sources" <<SOURCES
+          Types: deb
+          URIs: $mirror
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+            if sudo apt-get "${apt_options[@]}" update --error-on=any &&
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends nfdump iproute2; then
+              installed=true
+              break
+            fi
+          done
+          [[ "$installed" == true ]]
           sudo systemctl stop nfdump
       - name: Test policy, counters and incident retention
         if: matrix.image == 'native' && matrix.sampler == 'ebpf'
