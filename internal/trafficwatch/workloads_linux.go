@@ -268,6 +268,9 @@ func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool)
 		}
 		if label == "" {
 			label = "cgroup-" + fmt.Sprint(st.Ino)
+			if leaf := filepath.Base(rel); leaf != "" && leaf != "." {
+				label += ":" + leaf
+			}
 		}
 		label = unsafeWorkloadName.ReplaceAllString(label, "_")
 		if label[0] == '_' || strings.ContainsRune(".@:-", rune(label[0])) {
@@ -353,7 +356,7 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, 
 			state = "partial"
 		}
 	}
-	return addWorkloadCounts(nil, result), state, dropped
+	return result, state, dropped
 }
 
 func addWorkloadCounts(dst, src map[string]Traffic) map[string]Traffic {

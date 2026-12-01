@@ -4,16 +4,17 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/binary"
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 	"log"
 	"net/netip"
 	"os"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed ebpf/containers_bpfel.o
@@ -232,6 +233,27 @@ type pathWitness struct {
 }
 type routePair struct{ in, out uint32 }
 
+func vpnLink(kind string) bool {
+	switch kind {
+	case "wireguard", "tun", "tuntap", "xfrm", "ppp":
+		return true
+	}
+	return false
+}
+
+func (c *containerPaths) hostPath(k pathSocket) string {
+	if k.Cookie == 0 || k.Cookie != c.hostCookie || k.Idx == 0 {
+		return "unknown"
+	}
+	if vpnLink(c.kinds[k.Idx]) {
+		return "vpn"
+	}
+	if k.Idx == c.selected {
+		return "uplink"
+	}
+	return "unknown"
+}
+
 func (c *containerPaths) read(at time.Time, w *workloadsCollector) containerSummary {
 	s := containerSummary{State: "healthy"}
 	if c.limited || !w.containerTopology {
@@ -318,14 +340,14 @@ func (c *containerPaths) read(at time.Time, w *workloadsCollector) containerSumm
 		own := peers[endpoint{k.F, k.In}]
 		if idx != 0 && c.bridges[bridgeSide] != "" && !own.ambiguous {
 			switch {
-			case kind == "wireguard" || kind == "tun" || kind == "tuntap" || kind == "xfrm" || kind == "ppp":
+			case vpnLink(kind):
 				path = "vpn"
 			case idx == c.selected:
 				path = "uplink"
 			}
 		}
-		if path == "unknown" && !own.ambiguous && k.Cookie != 0 && k.Cookie == c.hostCookie && k.Idx == c.selected {
-			path = "uplink"
+		if path == "unknown" && !own.ambiguous {
+			path = c.hostPath(k)
 		}
 		if path == "unknown" && !own.ambiguous {
 			candidate := peers[endpoint{k.F, k.In ^ 1}]

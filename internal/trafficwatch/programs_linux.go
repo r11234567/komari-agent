@@ -5,15 +5,16 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/link"
-	"golang.org/x/sys/unix"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed ebpf/programs_bpfel.o
@@ -160,7 +161,7 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 	var consumed []key
 	totals := map[programKey]Traffic{}
 	seen := map[string]Traffic{}
-	s := programSummary{State: "healthy"}
+	s := programSummary{State: "healthy", Coverage: &programCoverage{}}
 	for it.Next(&k, &v) {
 		if k.Stamp > current {
 			continue
@@ -184,6 +185,7 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 		pair := programKey{name, proc}
 		totals[pair] = totals[pair].add(v)
 		seen[name] = seen[name].add(v)
+		s.Coverage.Identified = s.Coverage.Identified.add(v)
 	}
 	if it.Err() != nil {
 		s.State = "partial"
@@ -193,16 +195,43 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 			s.State = "partial"
 		}
 	}
-	for name, total := range parents {
-		if ambiguousWorkload(name) && total != seen[name] {
-			s.State = "partial"
+	s.Coverage.Unidentified, _ = programCoverageGap(parents, seen)
+	if s.Coverage.Unidentified != (Traffic{}) {
+		s.State = "partial"
+	}
+	_, mismatch := programCoverageGap(seen, parents)
+	if mismatch { // Independent maps can disagree when a probe misses a packet.
+		s.State = "partial"
+	}
+	var loss []struct{ Stamp, Packets uint64 }
+	if err := w.programs.col.Maps["program_lost"].Lookup(uint32(current%32), &loss); err != nil {
+		s.State = "partial"
+	}
+	for _, cpu := range loss {
+		if cpu.Stamp == current {
+			s.Coverage.LostPackets += cpu.Packets
 		}
+	}
+	if s.Coverage.LostPackets != 0 {
+		s.State = "partial"
 	}
 	for pair, count := range totals {
 		s.Rows = append(s.Rows, programRow{pair.Workload, pair.Comm, count})
 	}
 	s.limit()
 	return s
+}
+
+func programCoverageGap(total, accounted map[string]Traffic) (gap Traffic, any bool) {
+	for name, all := range total {
+		if !ambiguousWorkload(name) {
+			continue
+		}
+		have := accounted[name]
+		gap.RX += all.RX - min(all.RX, have.RX)
+		gap.TX += all.TX - min(all.TX, have.TX)
+	}
+	return gap, gap != (Traffic{})
 }
 func (s *programSummary) limit() {
 	slices.SortFunc(s.Rows, func(a, b programRow) int {
@@ -232,6 +261,14 @@ func (s *programSummary) merge(v programSummary) {
 		s.State = "partial"
 	}
 	s.Other = s.Other.add(v.Other)
+	if v.Coverage != nil {
+		if s.Coverage == nil {
+			s.Coverage = &programCoverage{}
+		}
+		s.Coverage.Identified = s.Coverage.Identified.add(v.Coverage.Identified)
+		s.Coverage.Unidentified = s.Coverage.Unidentified.add(v.Coverage.Unidentified)
+		s.Coverage.LostPackets += v.Coverage.LostPackets
+	}
 	rows := map[programKey]Traffic{}
 	for _, r := range append(s.Rows, v.Rows...) {
 		k := programKey{r.Workload, r.Comm}
