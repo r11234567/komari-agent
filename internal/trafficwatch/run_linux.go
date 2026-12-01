@@ -296,7 +296,7 @@ func (p *processor) tick(ctx context.Context, now time.Time) error {
 			}
 		}
 		// A usage crossing can coincide with any security incident or follow-up.
-		if usage := p.engine.usage.observe(o.sample, p.engine.iface, p.engine.backend); usage.ID != "" {
+		if usage := p.engine.usage.observe(p.engine.ring, p.engine.iface, p.engine.backend); usage.ID != "" {
 			if err := p.saveSnapshot(usage, wallShift); err != nil {
 				return err
 			}
