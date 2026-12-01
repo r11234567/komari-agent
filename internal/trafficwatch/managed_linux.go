@@ -201,6 +201,7 @@ func (m *managedSampler) Next() ([]sample, error) {
 		var lost uint64
 		data.workloads, data.workloadState, lost = m.workloads.read(from)
 		data.programs = m.workloads.readPrograms(from, data.workloads)
+		data.workloads = addWorkloadCounts(nil, data.workloads)
 		data.exchanges = m.workloads.readExchanges(from)
 		if m.workloads.paths != nil {
 			data.containers = m.workloads.paths.read(from, m.workloads)

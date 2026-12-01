@@ -12,6 +12,12 @@ struct {
     T(key, struct prog_key);
     T(value, struct counts);
 } program_bytes SEC(".maps");
+struct {
+    U(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    U(max_entries, 32);
+    T(key, __u32);
+    T(value, struct lost_row);
+} program_lost SEC(".maps");
 static void *(*storage)(void *, void *, void *, __u64) = (void *)BPF_FUNC_sk_storage_get;
 static __u64 (*boot_time_ns)(void) = (void *)BPF_FUNC_ktime_get_boot_ns;
 static long (*comm)(void *, __u32) = (void *)BPF_FUNC_get_current_comm;
@@ -49,6 +55,16 @@ INLINE int record_program(struct __sk_buff *skb, struct bucket_key *bucket, int 
     if (row) {
         if (ingress) __sync_fetch_and_add(&row->rx, skb->len);
         else __sync_fetch_and_add(&row->tx, skb->len);
+    } else {
+        __u32 slot = bucket->stamp % 32;
+        struct lost_row *lost = lookup(&program_lost, &slot);
+        if (lost) {
+            if (lost->stamp != bucket->stamp) {
+                lost->stamp = bucket->stamp;
+                lost->packets = 0;
+            }
+            lost->packets++;
+        }
     }
     return 1;
 }

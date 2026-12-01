@@ -1,12 +1,18 @@
 package trafficwatch
 
 import (
+	"encoding/json"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestSocketCreatorReducedPrivileges(t *testing.T) {
@@ -30,6 +36,12 @@ func TestSocketCreatorReducedPrivileges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	peer := &net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 12345}
+	old, err := net.DialUDP("udp4", nil, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
 	w, err := openWorkloads(iface.Index, time.Now().UnixNano()-mono, interfaceAddresses(iface), true)
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +49,9 @@ func TestSocketCreatorReducedPrivileges(t *testing.T) {
 	defer w.Close()
 	if w.programs == nil {
 		t.Fatal("socket creator hooks unavailable")
+	}
+	if _, err := old.Write(make([]byte, 200)); err != nil {
+		t.Fatal(err)
 	}
 	if out, err := exec.Command("python3", "-c", `import socket
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
@@ -51,14 +66,57 @@ for i in range(8): s.sendto(b'K'*1000,('192.0.2.2',12345))`).CombinedOutput(); e
 	}
 	var c Traffic
 	var total uint64
+	stamps := map[uint64]bool{}
 	it := w.programs.col.Maps["program_bytes"].Iterate()
 	for it.Next(&k, &c) {
+		stamps[k.Stamp] = true
 		if strings.TrimRight(string(k.Comm[:]), "\x00") == "python3" {
 			total += c.TX
 		}
 	}
 	if it.Err() != nil || total != 8*1028 {
 		t.Fatalf("python3 sent %d bytes, want %d: %v", total, 8*1028, it.Err())
+	}
+	var summary programSummary
+	var workloads map[string]Traffic
+	var stamp time.Time
+	for _, slot := range slices.Sorted(maps.Keys(stamps)) {
+		stamp = time.Unix(0, int64(slot)*int64(captureSlice)).UTC()
+		parent, state, lost := w.read(stamp)
+		if state != "healthy" || lost != 0 {
+			t.Fatalf("workload scan: %s, lost %d", state, lost)
+		}
+		summary.merge(w.readPrograms(stamp, parent))
+		workloads = addWorkloadCounts(workloads, parent)
+	}
+	if summary.Coverage == nil || summary.Coverage.Identified.TX != 8*1028 || summary.Coverage.Unidentified.TX != 228 || summary.Coverage.LostPackets != 0 || summary.State != "partial" {
+		t.Fatalf("unexpected process coverage: %+v (%+v)", summary, summary.Coverage)
+	}
+	hour := stamp.Truncate(time.Hour)
+	segment := uuid.NewString()
+	value := hourSummary{Hour: hour, Through: stamp.Add(time.Second), Segment: segment, Programs: summary, Workloads: workloads}
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	file := "segment-" + hour.Format("20060102T15") + "-" + segment + ".json"
+	if err := os.WriteFile(filepath.Join(dir, file), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	req, err := ReadUpload(root, file, hour, stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := req.GetSegment()
+	if len(record.GetSocketPrograms()) != 1 || record.SocketPrograms[0].Comm != "python3" ||
+		record.GetSocketProgramCoverage().GetUnidentified().GetTxBytes() != 228 {
+		t.Fatalf("unexpected wire record: %v", record)
 	}
 }
 func TestBoundSocketPrograms(t *testing.T) {

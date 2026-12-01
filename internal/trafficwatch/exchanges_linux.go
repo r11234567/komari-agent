@@ -112,11 +112,25 @@ func edgeMapComplete(p *programCollector, slice uint64) bool {
 func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 	slice := uint64(at.UnixNano() / int64(captureSlice))
 	s := exchangeSummary{TCP: "unavailable", Unix: "unavailable"}
+	if w == nil {
+		return s
+	}
 	counts := map[exchangeKey]uint64{}
+	type observedEdge struct {
+		from, to uint64
+		kind     string
+		n        uint64
+	}
+	var edges []observedEdge
+	wanted := make(map[uint64]bool)
 	add := func(from, to uint64, kind string, n uint64) {
-		a, b := w.groupName(from), w.groupName(to)
-		if a != b && n > 0 {
-			counts[exchangeKey{a, b, kind}] += n
+		if from != to && n > 0 {
+			edges = append(edges, observedEdge{from, to, kind, n})
+			for _, id := range []uint64{from, to} {
+				if w.names[id] == "" && len(wanted) < 4096 {
+					wanted[id] = true
+				}
+			}
 		}
 	}
 	if p := w.unixEdges; p != nil {
@@ -172,6 +186,22 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 		}
 		if !ok || !edgeMapComplete(p, slice) {
 			s.TCP = "partial"
+		}
+	}
+	if len(wanted) > 0 && time.Since(w.refreshed) >= 10*time.Second {
+		_ = w.refreshNames(time.Now(), wanted)
+	}
+	if s.TCP != "unavailable" || s.Unix != "unavailable" {
+		s.System = &systemExchangeTotals{Incomplete: s.TCP != "healthy" || s.Unix != "healthy"}
+	}
+	for _, edge := range edges {
+		a, b := w.groupName(edge.from), w.groupName(edge.to)
+		if a != b {
+			counts[exchangeKey{a, b, edge.kind}] += edge.n
+			s.System.add(a, b, edge.n)
+		}
+		if w.names[edge.from] == "" || w.names[edge.to] == "" {
+			s.System.Incomplete = true
 		}
 	}
 	for k, n := range counts {

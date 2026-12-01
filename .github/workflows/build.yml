@@ -85,7 +85,13 @@ jobs:
           go-version-file: .go-version
       - name: Run transport and runtime contract tests
         if: matrix.goos == 'linux'
-        run: bash scripts/ci/run-go-tests.sh ./core/... ./clientcore ./server ./monitoring/unit ./terminal ./cmd
+        run: bash scripts/ci/run-go-tests.sh ./core/... ./clientcore ./server ./monitoring/unit ./terminal ./cmd ./internal/qgaaudit ./internal/trafficwatch
+      - name: Verify live traffic detail under production capabilities
+        if: matrix.goos == 'linux'
+        run: |
+          go test -c -o "$RUNNER_TEMP/traffic-watch.test" ./internal/trafficwatch
+          bash scripts/ci/run-audit-check.sh traffic-creator-release sudo bash scripts/ci/test-traffic-creator.sh "$RUNNER_TEMP/traffic-watch.test"
+          bash scripts/ci/run-audit-check.sh traffic-exchanges-release sudo bash scripts/ci/test-traffic-exchanges.sh "$RUNNER_TEMP/traffic-watch.test"
       - name: Build all architectures for this OS
         env:
           GOOS: ${{ matrix.goos }}

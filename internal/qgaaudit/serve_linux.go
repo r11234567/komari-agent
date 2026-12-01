@@ -50,6 +50,7 @@ func follow(parent context.Context, c net.Conn) error {
 	defer cancel()
 	// The client never sends any instructions. EOF cancels the journal reader.
 	go func() { var b [1]byte; c.Read(b[:]); cancel() }()
+	openedAt := time.Now()
 	cmd := exec.CommandContext(ctx, "/usr/bin/journalctl", "--no-pager", "--no-tail", "--follow", "--since=-5min", "--output=json", "--output-fields=MESSAGE,_SYSTEMD_UNIT,_COMM,_BOOT_ID", "_SYSTEMD_UNIT=qemu-guest-agent.service", "_COMM=qemu-ga")
 	out, e := cmd.StdoutPipe()
 	if e != nil {
@@ -62,7 +63,7 @@ func follow(parent context.Context, c net.Conn) error {
 	// ReadLine discards, rather than retaining, oversized journal entries.
 	r := bufio.NewReaderSize(out, 64<<10)
 	enc := json.NewEncoder(c)
-	var lastHealth time.Time
+	var health healthRateLimit
 	for {
 		line, more, err := r.ReadLine()
 		if err != nil {
@@ -84,11 +85,8 @@ func follow(parent context.Context, c net.Conn) error {
 		} else {
 			event, ok = Decode(line)
 		}
-		if ok && event.Operation == "coverage_limited" {
-			if time.Since(lastHealth) < 15*time.Minute {
-				continue
-			}
-			lastHealth = time.Now()
+		if ok && event.Operation == "coverage_limited" && !health.allow(openedAt, event.At, time.Now()) {
+			continue
 		}
 		if ok {
 			c.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -97,4 +95,18 @@ func follow(parent context.Context, c net.Conn) error {
 			}
 		}
 	}
+}
+
+type healthRateLimit struct{ lastReplay, lastLive time.Time }
+
+func (h *healthRateLimit) allow(openedAt, observedAt, now time.Time) bool {
+	last := &h.lastLive
+	if observedAt.Before(openedAt) {
+		last = &h.lastReplay
+	}
+	if now.Sub(*last) < 15*time.Minute {
+		return false
+	}
+	*last = now
+	return true
 }

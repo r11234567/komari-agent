@@ -27,7 +27,7 @@ RUN curl -fsSL https://codeload.github.com/phaag/nfdump/tar.gz/refs/tags/v1.7.6 
     && make -j2 && make DESTDIR=/stage install
 
 FROM alpine:3.22 AS alpine322-ebpf
-RUN apk add --no-cache iproute2 python3 curl util-linux
+RUN apk add --no-cache iproute2 python3 curl util-linux setpriv
 
 FROM alpine322-ebpf AS alpine322
 COPY --from=alpine-capture-build /stage/usr/local/ /usr/local/
