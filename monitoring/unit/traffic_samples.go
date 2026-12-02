@@ -55,6 +55,11 @@ func CollectTrafficSample() (*TrafficCounterSample, error) {
 	}
 	ids := make(map[string]string, len(interfaces))
 	for _, nic := range interfaces {
+		// Windows names its loopback adapter "Loopback Pseudo-Interface …";
+		// the OS flag also works for aliases that do not start with "lo".
+		if nic.Flags&net.FlagLoopback != 0 {
+			continue
+		}
 		if len(nic.HardwareAddr) != 0 {
 			ids[nic.Name] = nic.Name + "/" + nic.HardwareAddr.String()
 		} else {
@@ -82,12 +87,23 @@ func CollectTrafficSample() (*TrafficCounterSample, error) {
 		}
 	}
 	for _, nic := range counters {
-		if id := ids[nic.Name]; id != "" && shouldInclude(nic.Name, include, exclude) {
+		if id := ids[nic.Name]; id != "" && shouldInclude(nic.Name, include, exclude) &&
+			usableTrafficCounters(runtime.GOOS, nic.BytesSent, nic.BytesRecv) {
 			sample.Interfaces = append(sample.Interfaces, TrafficInterface{ID: id, SentBytes: nic.BytesSent, ReceivedBytes: nic.BytesRecv})
 		}
+	}
+	if runtime.GOOS == "windows" && len(sample.Interfaces) == 0 {
+		return nil, fmt.Errorf("no selected Windows interface returned usable traffic counters")
 	}
 	if len(sample.Interfaces) > 64 {
 		return nil, fmt.Errorf("traffic sampling supports 64 selected interfaces")
 	}
 	return sample, nil
+}
+
+func usableTrafficCounters(platform string, sent, received uint64) bool {
+	// Windows can return zero octet counters while an adapter wakes up.
+	// Omit that adapter until it provides a baseline, without dropping valid
+	// readings from other adapters or a legitimate zero in one direction.
+	return platform != "windows" || sent != 0 || received != 0
 }

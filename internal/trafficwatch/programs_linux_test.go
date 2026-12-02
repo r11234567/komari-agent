@@ -89,7 +89,7 @@ for i in range(8): s.sendto(b'K'*1000,('192.0.2.2',12345))`).CombinedOutput(); e
 		summary.merge(w.readPrograms(stamp, parent))
 		workloads = addWorkloadCounts(workloads, parent)
 	}
-	if summary.Coverage == nil || summary.Coverage.Identified.TX != 8*1028 || summary.Coverage.Unidentified.TX != 228 || summary.Coverage.LostPackets != 0 || summary.State != "partial" {
+	if summary.Coverage == nil || summary.Coverage.Identified.TX != 8*1028 || summary.Coverage.Unidentified.TX != 228 || summary.Coverage.LostPackets != 0 || summary.State != "healthy" {
 		t.Fatalf("unexpected process coverage: %+v (%+v)", summary, summary.Coverage)
 	}
 	hour := stamp.Truncate(time.Hour)
@@ -117,6 +117,21 @@ for i in range(8): s.sendto(b'K'*1000,('192.0.2.2',12345))`).CombinedOutput(); e
 	if len(record.GetSocketPrograms()) != 1 || record.SocketPrograms[0].Comm != "python3" ||
 		record.GetSocketProgramCoverage().GetUnidentified().GetTxBytes() != 228 {
 		t.Fatalf("unexpected wire record: %v", record)
+	}
+}
+
+func TestProgramCoverageChecksBytesPerWorkloadAndDirection(t *testing.T) {
+	parents := map[string]Traffic{
+		"root-cgroup": {RX: 12, TX: 8}, "session-1.scope": {RX: 6}, "nginx.service": {TX: 9},
+	}
+	if !programCoverageMatches(parents, map[string]Traffic{"root-cgroup": {RX: 12, TX: 8}, "session-1.scope": {RX: 6}}) {
+		t.Fatal("background traffic with no socket identity still belongs to the counted bytes")
+	}
+	if programCoverageMatches(parents, map[string]Traffic{"root-cgroup": {RX: 13, TX: 8}, "session-1.scope": {RX: 5}}) {
+		t.Fatal("netting out dropped and excess bytes concealed a per-workload discrepancy")
+	}
+	if programCoverageMatches(parents, map[string]Traffic{"root-cgroup": {RX: 12, TX: 8}, "session-1.scope": {RX: 6}, "cgroup-123": {TX: 1}}) {
+		t.Fatal("a byte with no parent was not detected")
 	}
 }
 func TestBoundSocketPrograms(t *testing.T) {
