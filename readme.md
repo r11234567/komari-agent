@@ -10,7 +10,7 @@
 
 # Komari Agent
 
-[本库文档](docs/README.md) · [运行权限](docs/guides/privileges.md) · [Host 更新](docs/guides/host-updates.md)
+[本库文档](docs/README.md) · [运行权限](docs/guides/privileges.md) · [Host 更新](docs/guides/host-updates.md) · [更新日志](CHANGELOG.md)
 
 [最新正式版](https://github.com/r11234567/komari-agent/releases/latest)包含签名的各平台二进制；Linux、macOS 和 Windows 请使用本库文档中的对应安装方式。正式版绑定已发布的 Proto 标签和提交，见[发布与校验](docs/development/release.md)。
 

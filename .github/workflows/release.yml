@@ -57,6 +57,7 @@ jobs:
             [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
             tag="$INPUT_TAG"
             [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+            bash scripts/ci/read-changelog.sh "$tag" > /dev/null
             gate=third_party/komari-proto/scripts/ci/stable-release.cjs
             [[ -f "$gate" ]] || { echo 'Pin the published stable Proto gitlink before releasing Agent.' >&2; exit 1; }
             node "$gate" new-version komari-agent "$tag"
@@ -275,8 +276,9 @@ jobs:
               test -s "release-assets/$component-$target.release.json"
             done
           done
+          bash scripts/ci/read-changelog.sh "$TAG" > notes.md
           gh release create "$TAG" release-assets/* docs/release-signing-key.json release-pins.json \
-            --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+            --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
           node "$gate" draft komari-agent "$GITHUB_SHA" "$TAG" release-assets/* docs/release-signing-key.json release-pins.json
           bash third_party/komari-proto/scripts/ci/publish-stable-image.sh "$TAG" "ghcr.io/$GITHUB_REPOSITORY" "$DIGEST"
           test "$(node "$gate" latest komari-agent "$GITHUB_SHA" release-signing-key.json release-pins.json)" = "$TAG"
