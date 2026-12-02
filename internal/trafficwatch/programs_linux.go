@@ -174,17 +174,18 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 		if !ambiguousWorkload(name) {
 			continue
 		}
+		// An unnamed entry still proves the program probe counted the bytes.
+		seen[name] = seen[name].add(v)
 		proc := unsafeWorkloadName.ReplaceAllString(string(bytes.TrimRight(k.Comm[:], "\x00")), "_")
 		if k.PID != 0 && liveAPTMethod(k.PID, k.ObservedBootNS, proc) {
 			proc = "apt-" + proc
 		}
 		if proc == "" {
-			s.State = "partial"
+			s.Coverage.Unidentified = s.Coverage.Unidentified.add(v)
 			continue
 		}
 		pair := programKey{name, proc}
 		totals[pair] = totals[pair].add(v)
-		seen[name] = seen[name].add(v)
 		s.Coverage.Identified = s.Coverage.Identified.add(v)
 	}
 	if it.Err() != nil {
@@ -195,12 +196,7 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 			s.State = "partial"
 		}
 	}
-	s.Coverage.Unidentified, _ = programCoverageGap(parents, seen)
-	if s.Coverage.Unidentified != (Traffic{}) {
-		s.State = "partial"
-	}
-	_, mismatch := programCoverageGap(seen, parents)
-	if mismatch { // Independent maps can disagree when a probe misses a packet.
+	if !programCoverageMatches(parents, seen) {
 		s.State = "partial"
 	}
 	var loss []struct{ Stamp, Packets uint64 }
@@ -222,16 +218,20 @@ func (w *workloadsCollector) readPrograms(stamp time.Time, parents map[string]Tr
 	return s
 }
 
-func programCoverageGap(total, accounted map[string]Traffic) (gap Traffic, any bool) {
-	for name, all := range total {
-		if !ambiguousWorkload(name) {
-			continue
+func programCoverageMatches(parents, counted map[string]Traffic) bool {
+	// Compare both directions per workload. Independent hooks can miss packets
+	// and an excess in one workload must not cancel a deficit in another.
+	for name, all := range parents {
+		if ambiguousWorkload(name) && counted[name] != all {
+			return false
 		}
-		have := accounted[name]
-		gap.RX += all.RX - min(all.RX, have.RX)
-		gap.TX += all.TX - min(all.TX, have.TX)
 	}
-	return gap, gap != (Traffic{})
+	for name, all := range counted {
+		if parents[name] != all {
+			return false
+		}
+	}
+	return true
 }
 func (s *programSummary) limit() {
 	slices.SortFunc(s.Rows, func(a, b programRow) int {
