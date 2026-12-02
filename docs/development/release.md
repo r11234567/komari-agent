@@ -23,8 +23,8 @@ The important design split is:
 | --- | --- | --- | --- |
 | `build.yml` | Pull request, push to `main`, manual dispatch | CI build artifacts for the checked commit | Not a release workflow |
 | `snapshot.yml` | Push to `main`, manual dispatch | One snapshot prerelease plus `ghcr.io/...:snapshot` | Creates prereleases only |
-| `release.yml` | Published GitHub release | Release binary assets | Supports explicit dev prereleases; skips snapshots |
-| `release-docker.yml` | Published GitHub release, manual dispatch | Versioned Docker images; stable latest | Supports explicit dev prereleases without latest |
+| `release.yml` | Dispatch from main for stable; published explicit dev prerelease | Signed binaries and stable image | Dev uploads assets only; skips snapshots |
+| `release-docker.yml` | Published explicit dev prerelease | Versioned development image | Never moves latest |
 | `generate-release-notes.yml` | Published GitHub release, manual dispatch | Generated release notes | Skips prerelease release events |
 
 ## Common Build Conventions
@@ -196,21 +196,11 @@ the latest `Snapshot-*` GitHub prerelease.
 
 ## `release.yml`
 
-Purpose: attach stable release binaries to a published GitHub release.
-
-Trigger:
-
-- Runs when a GitHub release is published.
-
-Prerelease guard:
-
-```yaml
-if: ${{ !github.event.release.prerelease }}
-```
-
-This guard is important. Snapshot releases are GitHub prereleases, and this
-workflow must not attach stable-release assets or perform stable-release behavior
-for a snapshot.
+Dispatch on `main` with a new stable tag and the full reviewed source SHA.
+The stable path verifies the published Proto tag and gitlink; it publishes
+GitHub `latest` and the two-platform image only after all targets sign and the
+complete release is staged. A published explicit dev prerelease still receives
+its binary assets. Snapshot events do not enter either path.
 
 Jobs:
 
@@ -235,31 +225,8 @@ Jobs:
 
 ## `release-docker.yml`
 
-Purpose: publish stable Docker images.
-
-Trigger:
-
-- Runs when a GitHub release is published.
-- Can be run manually with `workflow_dispatch`.
-
-Prerelease guard:
-
-```yaml
-if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
-```
-
-This means prerelease release events do not publish stable Docker tags. Manual
-runs are still allowed, subject to the same exact-commit main CI gate.
-
-Jobs:
-
-- Builds Linux `amd64` and `arm64` binaries for the Docker build context.
-- Builds and pushes a multi-arch image.
-- On release events, publishes:
-  - the release tag, such as `v1.2.3`
-  - `latest`
-
-Do not let snapshot prereleases publish `latest`.
+Publishes versioned Linux amd64 and arm64 images for explicit dev prereleases.
+Stable image publication belongs to `release.yml`.
 
 ## `generate-release-notes.yml`
 
@@ -284,14 +251,11 @@ dispatch. Notes are generated only for an empty release body.
 
 ## Stable release procedure
 
-Wait for the actual main-push CI (including privileged delivery) and CodeQL
-runs to succeed before publishing a stable GitHub release. The release event is
-already public when these workflows start: the gate prevents asset and stable
-Docker publication, but cannot undo a manually published release record. Keep
-the release in draft while waiting for CI. Use a tag pointing at that exact tested
-commit. Mark it latest only after Release Binaries and Publish Docker Image also
-succeed. Editing a release does not necessarily trigger a new `published` event;
-to rebuild a corrected tag, return the release to draft and publish it again.
+Follow the [four-repository release order](https://github.com/r11234567/komari/blob/main/docs/development/release.md).
+Once the reviewed commit has passed main-push CI and CodeQL, dispatch
+`release.yml`. The workflow owns draft creation and publication: do not create
+the release tag manually or move an existing tag. Use `release-pins.json` to
+verify the source SHA, protocol release and image digest.
 
 ## Agent upgrades
 
