@@ -23,7 +23,7 @@ The important design split is:
 | --- | --- | --- | --- |
 | `build.yml` | Pull request, push to `main`, manual dispatch | CI build artifacts for the checked commit | Not a release workflow |
 | `snapshot.yml` | Push to `main`, manual dispatch | One snapshot prerelease plus `ghcr.io/...:snapshot` | Creates prereleases only |
-| `release.yml` | Dispatch from main for stable; published explicit dev prerelease | Signed binaries and stable image | Dev uploads assets only; skips snapshots |
+| `release.yml` | Successful main-push checks for a release commit; published explicit dev prerelease | Signed binaries and stable image | Dev uploads assets only; skips snapshots |
 | `release-docker.yml` | Published explicit dev prerelease | Versioned development image | Never moves latest |
 | `generate-release-notes.yml` | Published GitHub release, manual dispatch | Generated release notes | Skips prerelease release events |
 
@@ -196,7 +196,8 @@ the latest `Snapshot-*` GitHub prerelease.
 
 ## `release.yml`
 
-Dispatch on `main` with a new stable tag and the full reviewed source SHA.
+Merge a `chore(release): <version>` commit to `main`. The successful CI and
+CodeQL completion events supply the checked source SHA.
 The stable path verifies the published Proto tag and gitlink; it publishes
 GitHub `latest` and the two-platform image only after all targets sign and the
 complete release is staged. A published explicit dev prerelease still receives
@@ -208,7 +209,7 @@ Jobs:
   and `codeql.yml` main-push runs for the exact checked-out
   release SHA. Missing or unfinished checks fail closed; the latest run/attempt
   must succeed. PR checks and checks for an older SHA do not qualify. The same
-  gate runs before stable Docker publishing, including manual dispatches.
+  gate runs before stable Docker publishing.
 - Revalidates the protocol submodule and the actual local Go module resolution.
 - Checks `KOMARI_RELEASE_SIGNING_KEY` (Actions Secret) and
   `KOMARI_RELEASE_SIGNING_KEY_ID` (Actions Variable) against the reviewed
@@ -252,10 +253,13 @@ dispatch. Notes are generated only for an empty release body.
 ## Stable release procedure
 
 Follow the [four-repository release order](https://github.com/r11234567/komari/blob/main/docs/development/release.md).
-Once the reviewed commit has passed main-push CI and CodeQL, dispatch
-`release.yml`. The workflow owns draft creation and publication: do not create
-the release tag manually or move an existing tag. Use `release-pins.json` to
-verify the source SHA, protocol release and image digest.
+Add `## <version>` to the root changelog, and squash merge with the subject
+`chore(release): <version>`. GitHub's optional `(#123)` suffix is accepted.
+CI and CodeQL must pass on the same commit pushed to `main`. The completion
+events start the release automatically while that commit is still the tip.
+Rerun a failed check for transient errors. The workflow owns draft creation
+and publication; do not create or move a release tag manually. Use
+`release-pins.json` to verify the source SHA, protocol release and image digest.
 
 ## Agent upgrades
 

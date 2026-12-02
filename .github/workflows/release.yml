@@ -3,19 +3,13 @@ name: Release / Release Binaries
 on:
   release:
     types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: New stable tag (MAJOR.MINOR.PATCH)
-        required: true
-        type: string
-      source_sha:
-        description: Reviewed main commit (full SHA)
-        required: true
-        type: string
+  workflow_run:
+    workflows: ["CI","Security / CodeQL"]
+    branches: [main]
+    types: [completed]
 
 concurrency:
-  group: stable-agent-release
+  group: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.head_commit.message, 'chore(release):'))) && 'stable-agent-release' || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -24,17 +18,40 @@ permissions:
   packages: write
 
 jobs:
+  release-intent:
+    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && startsWith(github.event.workflow_run.head_commit.message, 'chore(release):') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.intent.outputs.tag }}
+      sha: ${{ steps.intent.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select the checked release commit
+        id: intent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/release-intent.cjs
+
   signing-preflight:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.release.prerelease && contains(github.event.release.tag_name, '-dev.')) }}
+    needs: release-intent
+    if: ${{ !cancelled() && (needs.release-intent.outputs.tag != '' || (github.event.release.prerelease && contains(github.event.release.tag_name, '-dev.'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
       matrix: ${{ steps.targets.outputs.individual }}
       version: ${{ steps.release.outputs.version }}
       proto_tag: ${{ steps.release.outputs.proto_tag }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.release-intent.outputs.sha || github.sha }}
           submodules: recursive
       - uses: actions/setup-node@v5
         with:
@@ -46,23 +63,24 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ needs.release-intent.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-intent.outputs.sha || github.sha }}
           DEV_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           proto_tag=""
           tag="$DEV_TAG"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Dispatch stable releases from main.' >&2; exit 1; }
-            tag="$INPUT_TAG"
-            [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            tag="$RELEASE_TAG"
+            [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            bash scripts/ci/read-changelog.sh "$tag" > /dev/null
             gate=third_party/komari-proto/scripts/ci/stable-release.cjs
             [[ -f "$gate" ]] || { echo 'Pin the published stable Proto gitlink before releasing Agent.' >&2; exit 1; }
             node "$gate" new-version komari-agent "$tag"
             proto_tag=$(node "$gate" latest komari-proto "$(git rev-parse HEAD:third_party/komari-proto)" contracts.tar.gz SHA256SUMS)
           fi
-          printf 'version=%s\nproto_tag=%s\n' "$tag" "$proto_tag" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\nproto_tag=%s\nsource_sha=%s\n' "$tag" "$proto_tag" "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
       - name: Require successful CI for the exact release commit
         uses: actions/github-script@v9
         with:
@@ -117,6 +135,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.signing-preflight.outputs.source_sha }}
           submodules: recursive
 
       - name: Set up Go
@@ -177,7 +196,7 @@ jobs:
           retention-days: 30
 
   stage-stable-image:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_run'
     needs: [signing-preflight, build-and-attach]
     runs-on: ubuntu-latest
     outputs:
@@ -185,6 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.signing-preflight.outputs.source_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -216,12 +236,13 @@ jobs:
           done
 
   publish:
-    if: ${{ !cancelled() && needs.build-and-attach.result == 'success' && (github.event_name != 'workflow_dispatch' || needs.stage-stable-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.build-and-attach.result == 'success' && (github.event_name == 'release' || needs.stage-stable-image.result == 'success') }}
     needs: [signing-preflight, build-and-attach, stage-stable-image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.signing-preflight.outputs.source_sha }}
           submodules: recursive
       - uses: actions/download-artifact@v4
         with:
@@ -238,36 +259,37 @@ jobs:
           set -euo pipefail
           mkdir -p ci-artifacts
           trap 'echo "$?" > ci-artifacts/publish-exit.txt' EXIT
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             gh release upload "$RELEASE_TAG" release-assets/* docs/release-signing-key.json --repo "$RELEASE_REPOSITORY" --clobber 2>&1 | tee ci-artifacts/publish.log
           fi
       - uses: actions/setup-node@v5
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_run'
         with:
           node-version-file: .node-version
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_run'
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_run'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Publish stable release and promote the tested image
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.signing-preflight.outputs.version }}
+          SOURCE_SHA: ${{ needs.signing-preflight.outputs.source_sha }}
           PROTO_TAG: ${{ needs.signing-preflight.outputs.proto_tag }}
           DIGEST: ${{ needs.stage-stable-image.outputs.digest }}
         run: |
           set -euo pipefail
           gate=third_party/komari-proto/scripts/ci/stable-release.cjs
           proto=$(git rev-parse HEAD:third_party/komari-proto)
-          node "$gate" main komari-agent "$GITHUB_SHA" build.yml codeql.yml
+          node "$gate" main komari-agent "$SOURCE_SHA" build.yml codeql.yml
           node "$gate" new-version komari-agent "$TAG"
           [[ "$(node "$gate" latest komari-proto "$proto" contracts.tar.gz SHA256SUMS)" == "$PROTO_TAG" ]]
-          jq -n --arg source "$GITHUB_SHA" --arg tag "$TAG" --arg proto "$proto" --arg proto_tag "$PROTO_TAG" --arg image "$DIGEST" \
+          jq -n --arg source "$SOURCE_SHA" --arg tag "$TAG" --arg proto "$proto" --arg proto_tag "$PROTO_TAG" --arg image "$DIGEST" \
             '{source_sha:$source,tag:$tag,dependencies:{proto:{sha:$proto,tag:$proto_tag}},features:{qga:true},image_digest:$image}' > release-pins.json
           for target in $(node scripts/ci/build-matrix.cjs | sed -n 's/^individual=//p' | jq -r '.[] | "\(.goos)-\(.goarch)\(if .goos == "windows" then ".exe" else "" end)"'); do
             for component in komari-agent komari-agent-rescue komari-host; do
@@ -275,11 +297,13 @@ jobs:
               test -s "release-assets/$component-$target.release.json"
             done
           done
+          bash scripts/ci/read-changelog.sh "$TAG" > notes.md
           gh release create "$TAG" release-assets/* docs/release-signing-key.json release-pins.json \
-            --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
-          node "$gate" draft komari-agent "$GITHUB_SHA" "$TAG" release-assets/* docs/release-signing-key.json release-pins.json
+            --draft --target "$SOURCE_SHA" --title "$TAG" --notes-file notes.md
+          node "$gate" main komari-agent "$SOURCE_SHA" build.yml codeql.yml
+          node "$gate" draft komari-agent "$SOURCE_SHA" "$TAG" release-assets/* docs/release-signing-key.json release-pins.json
           bash third_party/komari-proto/scripts/ci/publish-stable-image.sh "$TAG" "ghcr.io/$GITHUB_REPOSITORY" "$DIGEST"
-          test "$(node "$gate" latest komari-agent "$GITHUB_SHA" release-signing-key.json release-pins.json)" = "$TAG"
+          test "$(node "$gate" latest komari-agent "$SOURCE_SHA" release-signing-key.json release-pins.json)" = "$TAG"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
