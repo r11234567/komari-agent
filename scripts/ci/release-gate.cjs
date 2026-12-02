@@ -52,7 +52,8 @@ async function releaseGate({ github, context, core, artifactDir = 'ci-artifacts'
   mkdirSync(artifactDir, { recursive: true });
   try {
     sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-    if (sha !== context.sha) throw new Error(`checkout ${sha} differs from event ${context.sha}`);
+    const eventSHA = context.eventName === 'workflow_run' ? context.payload?.workflow_run?.head_sha : context.sha;
+    if (sha !== eventSHA) throw new Error(`checkout ${sha} differs from event ${eventSHA}`);
     for (const workflow of REQUIRED) {
       const runs = await discoverRuns(github, context.repo, sha, workflow, observations, dev);
       const run = requireSuccessfulRun(runs, sha, workflow, dev);

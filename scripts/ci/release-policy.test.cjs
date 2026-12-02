@@ -42,6 +42,27 @@ test('dev policy accepts only exact successful PR or main runs and fails closed'
   assert.throws(() => requireSuccessfulRun([{ ...pr, conclusion: 'failure' }], 'exact-sha', 'build.yml', true), error => error.retryable === false);
 });
 
+test('an automatic stable release verifies the triggering SHA, not the workflow SHA', async () => {
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const artifactDir = mkdtempSync(join(tmpdir(), 'komari-stable-release-'));
+  const summary = { addHeading() { return this; }, addRaw() { return this; }, async write() {} };
+  const options = {
+    artifactDir, core: { info() {}, summary },
+    github: { rest: { actions: { async listWorkflowRuns() {
+      return { data: { workflow_runs: [{ ...success, head_sha: sha }] } };
+    } } } },
+    context: {
+      sha: 'b'.repeat(40), eventName: 'workflow_run', repo: { owner: 'example', repo: 'agent' },
+      payload: { workflow_run: { head_sha: sha } },
+    },
+  };
+  try {
+    await releaseGate(options);
+    options.context.payload.workflow_run.head_sha = options.context.sha;
+    await assert.rejects(releaseGate(options), /checkout .* differs from event/);
+  } finally { rmSync(artifactDir, { recursive: true, force: true }); }
+});
+
 test('only a dev-tagged prerelease event enables exact PR CI evidence', async () => {
   const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const artifactDir = mkdtempSync(join(tmpdir(), 'komari-dev-release-'));
