@@ -12,6 +12,8 @@
 
 [本库文档](docs/README.md) · [运行权限](docs/guides/privileges.md) · [Host 更新](docs/guides/host-updates.md)
 
+[最新正式版](https://github.com/r11234567/komari-agent/releases/latest)包含签名的各平台二进制；Linux、macOS 和 Windows 请使用本库文档中的对应安装方式。正式版绑定已发布的 Proto 标签和提交，见[发布与校验](docs/development/release.md)。
+
 Komari Agent 是面向现代跨平台基础设施的监控与远程运维探针，支持 Linux、macOS、Windows 与 Docker。探针基于 **Connect-RPC / Protobuf / HTTP/2** 构建主干通信，具备零信任安全注册、双向流式指标上报、三级分级配置治理与严格的内核级特权控制体系。
 
 ---
@@ -29,6 +31,8 @@ Komari Agent 是面向现代跨平台基础设施的监控与远程运维探针�
 ### 2. Windows 管理员 PowerShell 安装
 
 以管理员身份打开 PowerShell，运行[安装器下载与校验](docs/guides/service-startup.md#安装器下载与校验)中的 Windows 命令。
+
+Windows 作为普通监测节点使用，暂不支持面板下发特权配置。
 
 ### 3. macOS 安装
 
