@@ -16,6 +16,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"golang.org/x/sys/unix"
 )
 
 const bwrap = "/usr/bin/bwrap"
@@ -36,17 +37,15 @@ func HostTrust(m *hostops.Manifest) (*hostops.Trust, error) {
 		m.InitSystem != "systemd" || !hostops.ValidService(m.ServiceName) {
 		return nil, errors.New("plugin tasks require a root Linux systemd Agent")
 	}
+	if err := hostops.TrustedPath(m.ManifestPath); err != nil {
+		return nil, err
+	}
 	if _, err := hostops.ReadPolicy(m); err != nil {
 		return nil, err
 	}
-	trust, err := hostops.ReadTrust(m)
-	if err != nil {
-		return nil, err
-	}
-	if trust.ServiceUser != "root" {
-		return nil, errors.New("plugin task trust requires the root Agent service identity")
-	}
-	return trust, nil
+	// The pinned ServiceUser records the non-root account used for demotion.
+	// The running identity and the trusted manifest establish root eligibility.
+	return hostops.ReadTrust(m)
 }
 
 func ReadLocalPolicy(m *hostops.Manifest, trust *hostops.Trust) (LocalPolicy, error) {
@@ -129,18 +128,21 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string) (*limit
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return nil, errors.New("trusted plugin probe is missing")
 	}
+	filter, err := sandboxFilter()
+	if err != nil {
+		return nil, err
+	}
+	defer filter.Close()
 	args := []string{
 		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
-		"--disable-userns", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
+		"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
 		"--uid", "65534", "--gid", "65534", "--chdir", "/",
-		"--ro-bind", m.HostTool, "/probe",
+		"--ro-bind", m.HostTool, "/probe", "--ro-bind", "/proc/stat", "/stat",
+		"--remount-ro", "/", "--", "/probe", action,
 	}
-	if action == ProbeCommand {
-		args = append(args, "--ro-bind", "/proc/stat", "/stat")
-	}
-	args = append(args, "--remount-ro", "/", "--", "/probe", action)
 	cmd := exec.CommandContext(ctx, bwrap, args...)
 	cmd.Env = []string{"LC_ALL=C"}
+	cmd.ExtraFiles = []*os.File{filter}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
 	}
@@ -174,10 +176,6 @@ func SandboxProbe(out io.Writer, action string) error {
 	if os.Getuid() != 65534 || os.Geteuid() != 65534 || os.Getgid() != 65534 || os.Getegid() != 65534 {
 		return errors.New("sandbox probe requires the isolated user and group")
 	}
-	if action == CheckCommand {
-		_, err := io.WriteString(out, "sandbox-ready\n")
-		return err
-	}
 	f, err := os.Open("/stat")
 	if err != nil {
 		return err
@@ -185,6 +183,16 @@ func SandboxProbe(out io.Writer, action string) error {
 	defer f.Close()
 	result, err := ReadCPU(f)
 	if err != nil {
+		return err
+	}
+	if action == CheckCommand {
+		if _, err := os.Stat("/proc"); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("sandbox unexpectedly exposes /proc")
+		}
+		if err := unix.Unshare(unix.CLONE_NEWUSER); !errors.Is(err, unix.EPERM) {
+			return errors.New("sandbox does not prohibit nested user namespaces")
+		}
+		_, err := io.WriteString(out, "sandbox-ready\n")
 		return err
 	}
 	return json.NewEncoder(out).Encode(result)
