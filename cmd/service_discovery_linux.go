@@ -22,7 +22,7 @@ func diagnoseMissingManifest(executable string) error {
 			}
 		}
 	}
-	if strings.HasPrefix(executable, "/opt/komari/") || strings.HasPrefix(executable, "/usr/lib/komari/") {
+	if strings.HasPrefix(executable, "/opt/komari/") || strings.HasPrefix(executable, "/usr/lib/komari/") || strings.HasPrefix(executable, "/usr/libexec/komari/") {
 		return fmt.Errorf("installation at %s requires a trusted service manifest; run komari-host migrate", executable)
 	}
 	return nil
