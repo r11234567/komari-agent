@@ -14,10 +14,11 @@ import (
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"google.golang.org/protobuf/proto"
 )
 
-const pluginLeaseLimit = 20 * time.Second
+const pluginLeaseClockSkew = 5 * time.Second
 
 func (c *Client) runPluginJobs(ctx context.Context) {
 	if _, ok := c.identity(); !ok || c.pluginJobs == nil {
@@ -35,7 +36,7 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 func (c *Client) pluginJobStream(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
-	availability, trust, grants := pluginprobe.Availability(ctx, c.hostManifest)
+	availability, trust, grants, supported := pluginprobe.Availability(ctx, c.hostManifest)
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
 	}
@@ -43,7 +44,7 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 	challenge := make([]byte, 32)
 	rand.Read(challenge)
 	request := connect.NewRequest(&pluginjobv1.LeasePluginJobsRequest{
-		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge,
+		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge, SupportedTasks: supported,
 	})
 	for _, grant := range grants {
 		request.Msg.Grants = append(request.Msg.Grants, grant.Proto())
@@ -134,11 +135,12 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 
 func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *pluginjobv1.PluginLease) error {
 	remaining := time.Until(lease.GetDeadline().AsTime())
-	if lease.GetDeadline() == nil || lease.Deadline.CheckValid() != nil || remaining <= 0 || remaining > pluginLeaseLimit ||
+	task, known := pluginjob.ByID(lease.GetGrant().GetTask())
+	if !known || lease.GetDeadline() == nil || lease.Deadline.CheckValid() != nil ||
+		remaining <= 0 || remaining > task.Timeout+pluginLeaseClockSkew ||
 		lease.AgentId != request.AgentId || !bytes.Equal(lease.StreamChallenge, request.StreamChallenge) ||
 		len(lease.JobId) != 36 || len(lease.LeaseId) != 36 || lease.RuntimeGeneration == 0 ||
-		lease.GetGrant().GetTask() != pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE ||
-		lease.GetCpuStealSample() == nil || len(lease.GetCpuStealSample().ProtoReflect().GetUnknown()) != 0 ||
+		!task.HasParameters(lease) ||
 		len(lease.ProtoReflect().GetUnknown()) != 0 {
 		return errors.New("invalid plugin lease binding, duration or task")
 	}

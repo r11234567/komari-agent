@@ -9,7 +9,8 @@ import (
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"github.com/r11234567/komari-proto/pluginjob"
+	"google.golang.org/protobuf/proto"
 )
 
 func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lease *pluginjobv1.PluginLease) *pluginjobv1.ReportPluginJobRequest {
@@ -30,7 +31,8 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 		}
 		return false
 	}
-	if !approved() {
+	task, known := pluginjob.ByID(lease.GetGrant().GetTask())
+	if !known || !approved() {
 		return result
 	}
 
@@ -38,10 +40,10 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	defer cancel()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-	finished := make(chan cpuProbeResult, 1)
+	finished := make(chan sandboxResult, 1)
 	go func() {
-		counters, err := pluginprobe.RunCPU(runCtx, c.hostManifest)
-		finished <- cpuProbeResult{counters, err}
+		value, err := pluginprobe.RunTask(runCtx, c.hostManifest, lease)
+		finished <- sandboxResult{value, err}
 	}()
 	for {
 		select {
@@ -55,31 +57,26 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 				<-finished
 				return result
 			}
-		case sample := <-finished:
+		case probe := <-finished:
 			if !approved() {
 				return result
 			}
 			if ctx.Err() != nil {
 				return pluginJobContextResult(result, ctx.Err())
 			}
-			if sample.err != nil {
+			if probe.err != nil || !task.SetResult(result, probe.value) {
 				result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
 				return result
 			}
 			result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED
-			result.Result = &pluginjobv1.ReportPluginJobRequest_CpuStealSample{
-				CpuStealSample: &pluginjobv1.CpuStealSampleResult{
-					ObservedAt: timestamppb.Now(), TotalTicks: sample.counters.Total, StealTicks: sample.counters.Steal,
-				},
-			}
 			return result
 		}
 	}
 }
 
-type cpuProbeResult struct {
-	counters pluginprobe.CPUCounters
-	err      error
+type sandboxResult struct {
+	value proto.Message
+	err   error
 }
 
 func pluginJobContextResult(result *pluginjobv1.ReportPluginJobRequest, err error) *pluginjobv1.ReportPluginJobRequest {

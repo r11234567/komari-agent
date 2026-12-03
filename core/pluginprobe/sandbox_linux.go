@@ -16,7 +16,10 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const bwrap = "/usr/bin/bwrap"
@@ -71,57 +74,85 @@ func ReadLocalPolicy(m *hostops.Manifest, trust *hostops.Trust) (LocalPolicy, er
 }
 
 func CheckSandbox(parent context.Context, m *hostops.Manifest) error {
+	_, err := checkSandbox(parent, m)
+	return err
+}
+
+func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.HostTool, "version")
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	out, err := cmd.Output()
-	if err != nil || !slices.Contains(strings.Fields(string(out)), HostToolFeature) {
-		return errors.New("update the trusted komari-host tool before enabling plugin tasks")
+	features := strings.Fields(string(out))
+	if err != nil || !slices.Contains(features, HostToolFeature) {
+		return nil, errors.New("update the trusted komari-host tool before enabling plugin tasks")
 	}
-	p, err := runSandbox(ctx, m, CheckCommand)
+	p, err := runSandbox(ctx, m, CheckCommand, cpuMounts, nil, 4096)
+	if err != nil {
+		return nil, err
+	}
+	if p.buffer.String() != "sandbox-ready\n" {
+		return nil, errors.New("plugin sandbox self-check returned an invalid response")
+	}
+	return features, nil
+}
+
+func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjobv1.PluginTask) error {
+	features, err := checkSandbox(ctx, m)
 	if err != nil {
 		return err
 	}
-	if p.buffer.String() != "sandbox-ready\n" {
-		return errors.New("plugin sandbox self-check returned an invalid response")
+	spec, ok := sandboxSpecs[task]
+	if !ok || !slices.Contains(features, spec.feature) {
+		return errors.New("the trusted komari-host tool does not support this task")
 	}
 	return nil
 }
 
-func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant) {
+func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjobv1.PluginTask) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
-		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 	}
 	trust, err := HostTrust(m)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil, nil
 	}
 	policy, err := ReadLocalPolicy(m, trust)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil, nil
 	}
-	if err := CheckSandbox(ctx, m); err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, nil, nil
+	features, err := checkSandbox(ctx, m)
+	if err != nil {
+		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, nil, nil, nil
 	}
-	return pluginjobv1.Availability_AVAILABILITY_READY, trust, policy.Grants
+	var supported []pluginjobv1.PluginTask
+	for task := range runners {
+		if slices.Contains(features, sandboxSpecs[task].feature) {
+			supported = append(supported, task)
+		}
+	}
+	slices.Sort(supported)
+	grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool { return !slices.Contains(supported, grant.Task) })
+	return pluginjobv1.Availability_AVAILABILITY_READY, trust, grants, supported
 }
 
 type limitedBuffer struct {
 	buffer bytes.Buffer
+	limit  int
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) > 4096-b.buffer.Len() {
+	if len(p) > b.limit-b.buffer.Len() {
 		return 0, errors.New("sandbox output exceeds its limit")
 	}
 	return b.buffer.Write(p)
 }
 
-func runSandbox(ctx context.Context, m *hostops.Manifest, action string) (*limitedBuffer, error) {
+func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int) (*limitedBuffer, error) {
 	if err := hostops.TrustedPath(bwrap); err != nil {
 		return nil, errors.New("trusted bubblewrap executable is missing")
 	}
@@ -137,9 +168,10 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string) (*limit
 		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
 		"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
 		"--uid", "65534", "--gid", "65534", "--chdir", "/",
-		"--ro-bind", m.HostTool, "/probe", "--ro-bind", "/proc/stat", "/stat",
-		"--remount-ro", "/", "--", "/probe", action,
+		"--ro-bind", m.HostTool, "/probe",
 	}
+	args = append(args, mounts...)
+	args = append(args, "--remount-ro", "/", "--", "/probe", action)
 	cmd := exec.CommandContext(ctx, bwrap, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.ExtraFiles = []*os.File{filter}
@@ -147,7 +179,8 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string) (*limit
 		Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
 	}
 	cmd.WaitDelay = time.Second
-	var output limitedBuffer
+	output := limitedBuffer{limit: limit}
+	cmd.Stdin = input
 	cmd.Stdout = &output
 	if err := cmd.Run(); err != nil {
 		return nil, errors.New("plugin probe sandbox could not run")
@@ -155,37 +188,55 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string) (*limit
 	return &output, nil
 }
 
-func RunCPU(ctx context.Context, m *hostops.Manifest) (CPUCounters, error) {
-	output, err := runSandbox(ctx, m, ProbeCommand)
+var cpuMounts = []string{"--ro-bind", "/proc/stat", "/stat"}
+
+type taskRunner struct {
+	run   func(context.Context, *hostops.Manifest) (proto.Message, error)
+	probe func(io.Writer) error
+}
+
+var runners = map[pluginjobv1.PluginTask]taskRunner{
+	pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE:   {run: runCPU, probe: probeCPU},
+	pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT: {run: runIPQA, probe: probeIPQA},
+}
+
+func RunTask(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {
+	id := lease.GetGrant().GetTask()
+	task, registered := pluginjob.ByID(id)
+	runner, runnable := runners[id]
+	if !registered || !runnable || !task.HasParameters(lease) {
+		return nil, errors.New("unknown plugin task or mismatched parameters")
+	}
+	return runner.run(ctx, m)
+}
+
+func runCPU(ctx context.Context, m *hostops.Manifest) (proto.Message, error) {
+	output, err := runSandbox(ctx, m, ProbeCommand, cpuMounts, nil, 4096)
 	if err != nil {
-		return CPUCounters{}, err
+		return nil, err
 	}
 	var counters CPUCounters
 	decoder := json.NewDecoder(&output.buffer)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&counters); err != nil || counters.Total == 0 || counters.Steal > counters.Total {
-		return CPUCounters{}, errors.New("invalid sandbox probe result")
+		return nil, errors.New("invalid sandbox probe result")
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return CPUCounters{}, errors.New("sandbox probe returned trailing data")
+		return nil, errors.New("sandbox probe returned trailing data")
 	}
-	return counters, nil
+	return &pluginjobv1.CpuStealSampleResult{
+		ObservedAt: timestamppb.Now(), TotalTicks: counters.Total, StealTicks: counters.Steal,
+	}, nil
 }
 
 func SandboxProbe(out io.Writer, action string) error {
 	if os.Getuid() != 65534 || os.Geteuid() != 65534 || os.Getgid() != 65534 || os.Getegid() != 65534 {
 		return errors.New("sandbox probe requires the isolated user and group")
 	}
-	f, err := os.Open("/stat")
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	result, err := ReadCPU(f)
-	if err != nil {
-		return err
-	}
 	if action == CheckCommand {
+		if _, err := readSandboxCPU(); err != nil {
+			return err
+		}
 		if _, err := os.Stat("/proc"); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("sandbox unexpectedly exposes /proc")
 		}
@@ -195,5 +246,27 @@ func SandboxProbe(out io.Writer, action string) error {
 		_, err := io.WriteString(out, "sandbox-ready\n")
 		return err
 	}
+	for task, runner := range runners {
+		if sandboxSpecs[task].command == action {
+			return runner.probe(out)
+		}
+	}
+	return errors.New("unknown sandbox probe command")
+}
+
+func probeCPU(out io.Writer) error {
+	result, err := readSandboxCPU()
+	if err != nil {
+		return err
+	}
 	return json.NewEncoder(out).Encode(result)
+}
+
+func readSandboxCPU() (CPUCounters, error) {
+	f, err := os.Open("/stat")
+	if err != nil {
+		return CPUCounters{}, err
+	}
+	defer f.Close()
+	return ReadCPU(f)
 }

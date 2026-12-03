@@ -11,8 +11,8 @@ import (
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 )
 
-func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant) {
-	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil
+func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjobv1.PluginTask) {
+	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 }
 
 func SandboxProbe(io.Writer, string) error {

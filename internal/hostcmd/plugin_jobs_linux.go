@@ -16,7 +16,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
-	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 )
 
 func setupPluginSandbox(args []string, out io.Writer) error {
@@ -92,17 +92,18 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	path := flags.String("manifest", "", "protected systemd manifest")
 	pluginID := flags.String("plugin", "", "plugin short name")
 	digest := flags.String("sha256", "", "approved package SHA-256")
-	task := flags.String("task", "", "fixed task (cpuSteal.sample)")
+	taskName := flags.String("task", "", "registered task name")
 	revoke := flags.Bool("revoke", false, "revoke this package and task")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *path == "" || *task != "cpuSteal.sample" {
-		return errors.New("provide --manifest, --plugin, --sha256 and --task cpuSteal.sample from a direct SSH session")
+	task, ok := pluginjob.ByName(*taskName)
+	if flags.NArg() != 0 || *path == "" || !ok {
+		return errors.New("provide --manifest, --plugin, --sha256 and a registered --task from a direct SSH session")
 	}
 	var id [16]byte
 	rand.Read(id[:])
-	grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, Task: pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE, ID: hex.EncodeToString(id[:])}
+	grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, Task: task.ID, ID: hex.EncodeToString(id[:])}
 	if err := pluginprobe.ValidateGrant(grant); err != nil {
 		return err
 	}
@@ -114,7 +115,7 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · %s · revoke=%t\n", trust.AgentID, grant.PluginID, grant.SHA256, *task, *revoke); err != nil {
+	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · %s · revoke=%t\n", trust.AgentID, grant.PluginID, grant.SHA256, task.Name, *revoke); err != nil {
 		return err
 	}
 	if _, err := authenticate(true); err != nil {
@@ -141,7 +142,7 @@ func authorizePluginJob(args []string, out io.Writer) error {
 		if len(policy.Grants) >= pluginprobe.MaxGrants {
 			return errors.New("too many local plugin approvals")
 		}
-		if err := pluginprobe.CheckSandbox(context.Background(), m); err != nil {
+		if err := pluginprobe.CheckTaskSandbox(context.Background(), m, task.ID); err != nil {
 			return err
 		}
 		policy.Grants = append(policy.Grants, grant)
