@@ -1,0 +1,16 @@
+//go:build !linux
+
+package hostcmd
+
+import (
+	"errors"
+	"io"
+)
+
+func authorizePluginJob([]string, io.Writer) error {
+	return errors.New("plugin task approval requires a root Linux systemd Agent")
+}
+
+func setupPluginSandbox([]string, io.Writer) error {
+	return errors.New("plugin sandbox setup requires a root Linux systemd Agent")
+}

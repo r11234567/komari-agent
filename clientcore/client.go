@@ -47,6 +47,7 @@ import (
 	metricsv1connect "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
 	networkv1 "github.com/r11234567/komari-proto/gen/go/komari/network/v1"
 	networkv1connect "github.com/r11234567/komari-proto/gen/go/komari/network/v1/networkv1connect"
+	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	reportv1connect "github.com/r11234567/komari-proto/gen/go/komari/report/v1/reportv1connect"
 	websshv1 "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1"
@@ -82,6 +83,7 @@ type Client struct {
 	config         configv1connect.ConfigServiceClient
 	privileged     configv1connect.PrivilegedDeliveryServiceClient
 	events         agentv1connect.AgentEventServiceClient
+	pluginJobs     pluginjobv1connect.PluginJobServiceClient
 	report         reportv1connect.AgentReportServiceClient
 	metrics        metricsv1connect.MetricsServiceClient
 	network        networkv1connect.NetworkProbeServiceClient
@@ -363,6 +365,7 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 	c.config = configv1connect.NewConfigServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.privileged = configv1connect.NewPrivilegedDeliveryServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.events = agentv1connect.NewAgentEventServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
+	newPluginJobClient(c, wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.report = reportv1connect.NewAgentReportServiceClient(wrapWithDPoP(httpClient, c), baseURL)
 	c.metrics = metricsv1connect.NewMetricsServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.network = networkv1connect.NewNetworkProbeServiceClient(wrapWithDPoP(networkHTTPClient, c), baseURL)
@@ -470,6 +473,7 @@ func (c *Client) Run(ctx context.Context) error {
 		start(c.runHostInitialization)
 	}
 	start(c.runAgentEvents)
+	start(c.runPluginJobs)
 	start(c.runQGAAudit)
 	start(c.runConfigUpdates)
 	start(c.runReceiptOutbox)

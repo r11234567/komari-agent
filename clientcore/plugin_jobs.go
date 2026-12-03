@@ -1,0 +1,187 @@
+package clientcore
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/komari-monitor/komari-agent/core/pluginprobe"
+	"github.com/komari-monitor/komari-agent/core/signing"
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+const pluginLeaseLimit = 20 * time.Second
+
+func (c *Client) runPluginJobs(ctx context.Context) {
+	if _, ok := c.identity(); !ok || c.pluginJobs == nil {
+		return
+	}
+	var retry retryPolicy
+	for ctx.Err() == nil {
+		err := c.pluginJobStream(ctx)
+		if isUnsupported(err) || !retry.Wait(ctx, err) {
+			return
+		}
+	}
+}
+
+func (c *Client) pluginJobStream(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	defer cancel()
+	availability, trust, grants := pluginprobe.Availability(ctx, c.hostManifest)
+	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
+		return errors.New("plugin stream identity differs from protected host trust")
+	}
+
+	challenge := make([]byte, 32)
+	rand.Read(challenge)
+	request := connect.NewRequest(&pluginjobv1.LeasePluginJobsRequest{
+		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge,
+	})
+	for _, grant := range grants {
+		request.Msg.Grants = append(request.Msg.Grants, grant.Proto())
+	}
+	c.authorize(request.Header())
+	stream, err := c.pluginJobs.LeasePluginJobs(ctx, request)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	return c.receivePluginJobs(ctx, stream, request.Msg, trust)
+}
+
+type pluginJobReceiver interface {
+	Receive() bool
+	Msg() *pluginjobv1.LeasePluginJobsResponse
+	Err() error
+}
+
+func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust) error {
+	var active *pluginjobv1.PluginLease
+	var stop context.CancelFunc
+	var done <-chan struct{}
+	defer func() {
+		if stop != nil {
+			stop()
+			<-done
+		}
+	}()
+	for stream.Receive() {
+		select {
+		case <-done:
+			active, stop, done = nil, nil, nil
+		default:
+		}
+		frame := stream.Msg()
+		if frame.GetHeartbeat() {
+			continue
+		}
+		if trust == nil || request.Availability != pluginjobv1.Availability_AVAILABILITY_READY {
+			return errors.New("plugin assignment received while sandbox is unavailable")
+		}
+		if wire := frame.GetCancellation(); wire != nil {
+			cancellation := wire.GetCancellation()
+			if active == nil || cancellation == nil || !proto.Equal(active, cancellation.Lease) {
+				continue
+			}
+			if err := verifyPluginFrame(trust, wire.GetEnvelope(), cancellation, "plugin-cancel:"+active.LeaseId, active.Deadline.AsTime()); err != nil {
+				return err
+			}
+			stop()
+			continue
+		}
+		wire := frame.GetLease()
+		lease := wire.GetLease()
+		if active != nil || lease == nil {
+			return errors.New("unexpected plugin lease frame")
+		}
+		if err := validPluginLease(request, lease); err != nil {
+			return err
+		}
+		if err := verifyPluginFrame(trust, wire.GetEnvelope(), lease, "plugin-job:"+lease.JobId, lease.Deadline.AsTime()); err != nil {
+			return err
+		}
+		if c.replayGuard == nil {
+			return errors.New("plugin replay protection is unavailable")
+		}
+		if err := c.replayGuard.Consume("plugin-job:"+lease.JobId, lease.Deadline.AsTime()); err != nil {
+			return err
+		}
+		runCtx, runStop := context.WithDeadline(ctx, lease.Deadline.AsTime())
+		finished := make(chan struct{})
+		active, stop, done = lease, runStop, finished
+		go func() {
+			defer close(finished)
+			defer runStop()
+			report := c.executePluginJob(runCtx, trust, lease)
+			report.AgentId, report.StreamChallenge = request.AgentId, request.StreamChallenge
+			report.JobId, report.LeaseId = lease.JobId, lease.LeaseId
+			c.reportPluginJob(ctx, report)
+		}()
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	return stream.Err()
+}
+
+func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *pluginjobv1.PluginLease) error {
+	remaining := time.Until(lease.GetDeadline().AsTime())
+	if lease.GetDeadline() == nil || lease.Deadline.CheckValid() != nil || remaining <= 0 || remaining > pluginLeaseLimit ||
+		lease.AgentId != request.AgentId || !bytes.Equal(lease.StreamChallenge, request.StreamChallenge) ||
+		len(lease.JobId) != 36 || len(lease.LeaseId) != 36 || lease.RuntimeGeneration == 0 ||
+		lease.GetGrant().GetTask() != pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE ||
+		lease.GetCpuStealSample() == nil || len(lease.GetCpuStealSample().ProtoReflect().GetUnknown()) != 0 ||
+		len(lease.ProtoReflect().GetUnknown()) != 0 {
+		return errors.New("invalid plugin lease binding, duration or task")
+	}
+	for _, grant := range request.Grants {
+		if proto.Equal(grant, lease.Grant) {
+			return nil
+		}
+	}
+	return errors.New("plugin lease does not match an advertised local approval")
+}
+
+func verifyPluginFrame(trust *hostops.Trust, envelope *securityv1.SignedEnvelope, expected proto.Message, nonce string, deadline time.Time) error {
+	instruction, err := signing.New(trust.Identity(), nil).Verify(envelope)
+	if err != nil {
+		return err
+	}
+	if instruction.InstructionType != string(expected.ProtoReflect().Descriptor().FullName()) ||
+		instruction.Nonce != nonce || !deadline.Equal(instruction.ExpiresAt) ||
+		!instruction.ExpiresAt.After(instruction.IssuedAt) || !time.Now().Before(deadline) {
+		return errors.New("invalid signed plugin purpose or deadline")
+	}
+	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(expected)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(body, instruction.Body) {
+		return errors.New("plugin frame does not match its signed body")
+	}
+	return nil
+}
+
+func (c *Client) reportPluginJob(ctx context.Context, report *pluginjobv1.ReportPluginJobRequest) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for range 2 {
+		req := connect.NewRequest(report)
+		c.authorize(req.Header())
+		if _, err := c.pluginJobs.ReportPluginJob(ctx, req); err == nil || connect.CodeOf(err) != connect.CodeUnavailable {
+			return
+		}
+	}
+}
+
+func newPluginJobClient(c *Client, httpClient connect.HTTPClient, baseURL string) {
+	c.pluginJobs = pluginjobv1connect.NewPluginJobServiceClient(httpClient, baseURL, connect.WithReadMaxBytes(128<<10))
+}

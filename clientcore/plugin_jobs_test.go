@@ -1,0 +1,103 @@
+package clientcore
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/komari-monitor/komari-agent/core/credentials"
+	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/komari-monitor/komari-agent/core/signing"
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestPluginLeaseRequiresExactLocalGrantAndTarget(t *testing.T) {
+	grant := &pluginjobv1.PluginGrant{PluginId: "cpu-monitor", PackageSha256: strings.Repeat("a", 64),
+		GrantId: strings.Repeat("b", 32), Task: pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE}
+	request := &pluginjobv1.LeasePluginJobsRequest{AgentId: "node-a", StreamChallenge: bytes.Repeat([]byte{8}, 32), Grants: []*pluginjobv1.PluginGrant{grant}}
+	lease := &pluginjobv1.PluginLease{AgentId: request.AgentId, StreamChallenge: request.StreamChallenge,
+		JobId: uuid.NewString(), LeaseId: uuid.NewString(), Grant: grant, RuntimeGeneration: 1,
+		Deadline:   timestamppb.New(time.Now().Add(3 * time.Second)),
+		Parameters: &pluginjobv1.PluginLease_CpuStealSample{CpuStealSample: &pluginjobv1.CpuStealSampleRequest{}},
+	}
+	if err := validPluginLease(request, lease); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*pluginjobv1.PluginLease){
+		"other node":            func(l *pluginjobv1.PluginLease) { l.AgentId = "node-b" },
+		"other stream":          func(l *pluginjobv1.PluginLease) { l.StreamChallenge[0]++ },
+		"other package":         func(l *pluginjobv1.PluginLease) { l.Grant.PackageSha256 = strings.Repeat("c", 64) },
+		"replaced approval":     func(l *pluginjobv1.PluginLease) { l.Grant.GrantId = strings.Repeat("c", 32) },
+		"other task":            func(l *pluginjobv1.PluginLease) { l.Grant.Task = 2 },
+		"no runtime generation": func(l *pluginjobv1.PluginLease) { l.RuntimeGeneration = 0 },
+		"expired":               func(l *pluginjobv1.PluginLease) { l.Deadline = timestamppb.New(time.Now().Add(-time.Second)) },
+		"lease too long":        func(l *pluginjobv1.PluginLease) { l.Deadline = timestamppb.New(time.Now().Add(time.Minute)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy := proto.CloneOf(lease)
+			mutate(copy)
+			if err := validPluginLease(request, copy); err == nil {
+				t.Fatal("accepted mismatched lease")
+			}
+		})
+	}
+	request.Grants = nil
+	if err := validPluginLease(request, lease); err == nil {
+		t.Fatal("accepted lease without local approval")
+	}
+}
+
+func TestPluginLeaseSignaturePurposeAndPersistentReplayProtection(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := &hostops.Trust{AgentID: "node-a", PanelKeys: []credentials.PinnedKey{
+		{Algorithm: 1, KeyID: "panel", Value: base64.StdEncoding.EncodeToString(public)},
+	}}
+	lease := &pluginjobv1.PluginLease{AgentId: trust.AgentID, JobId: uuid.NewString(), Deadline: timestamppb.New(time.Now().Add(time.Minute))}
+	marshal := func(message proto.Message) []byte {
+		t.Helper()
+		data, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	nonce := "plugin-job:" + lease.JobId
+	payload := marshal(&securityv1.SignedInstruction{
+		AgentId: trust.AgentID, Nonce: nonce, IssuedAt: timestamppb.Now(), ExpiresAt: lease.Deadline,
+		InstructionType: string(lease.ProtoReflect().Descriptor().FullName()), Body: marshal(lease),
+	})
+	envelope := &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{
+		Algorithm: securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519, KeyId: "panel", Value: ed25519.Sign(private, payload),
+	}}}
+	deadline := lease.Deadline.AsTime()
+	if err := verifyPluginFrame(trust, envelope, lease, nonce, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPluginFrame(trust, envelope, lease, "plugin-cancel:"+lease.JobId, deadline); err == nil {
+		t.Fatal("lease signature accepted for cancellation")
+	}
+	changed := proto.CloneOf(lease)
+	changed.RuntimeGeneration++
+	if err := verifyPluginFrame(trust, envelope, changed, nonce, deadline); err == nil {
+		t.Fatal("lease signature accepted for altered job data")
+	}
+	path := filepath.Join(t.TempDir(), "nonces.json")
+	if err := signing.NewReplayGuard(path).Consume(nonce, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.NewReplayGuard(path).Consume(nonce, deadline); err == nil {
+		t.Fatal("accepted plugin lease replay after restart")
+	}
+}
