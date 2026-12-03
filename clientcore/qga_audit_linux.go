@@ -103,13 +103,20 @@ func (c *Client) readQGAEvents(ctx context.Context, since time.Time) error {
 	s.Buffer(make([]byte, 512), 1024)
 	for s.Scan() {
 		var v qgaaudit.Event
-		if json.Unmarshal(s.Bytes(), &v) != nil || !c.qgaAllowed() {
+		if !c.qgaAllowed() {
 			return nil
+		}
+		if json.Unmarshal(s.Bytes(), &v) != nil {
+			return errors.New("invalid QGA helper event")
 		}
 		if v.At.Before(since) {
 			continue
 		}
 		err := c.publishQGA(ctx, v)
+		if v.Operation == "exec_status_requested" && connect.CodeOf(err) == connect.CodeFailedPrecondition {
+			// Older panels do not accept this optional observation.
+			continue
+		}
 		if err != nil {
 			return errors.Join(errQGAPanel, err)
 		}

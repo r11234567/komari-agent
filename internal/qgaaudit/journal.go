@@ -56,6 +56,8 @@ func Decode(line []byte) (Event, bool) {
 		switch {
 		case strings.HasPrefix(msg, "guest-exec called: "):
 			op = "exec_requested"
+		case strings.HasPrefix(msg, "guest-exec-status called, pid: "):
+			op = "exec_status_requested"
 		case strings.HasPrefix(msg, "guest-file-open called, filepath: "):
 			op = "file_open_requested"
 		default:
