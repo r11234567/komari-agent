@@ -418,7 +418,14 @@ if [ "$init_system" = systemd ]; then
     if [ "$install_mode" != fresh ] && [ "$runtime_identity_explicit" = true ]; then
         log_error "An update preserves service identity; change it through an approved host action"; exit 64
     fi
-    if [ "$install_dir_explicit" = false ]; then target_dir="/usr/lib/komari/$service_name"; fi
+    if [ "$install_dir_explicit" = false ]; then
+        target_dir="/usr/lib/komari/$service_name"
+        # SELinux treats /usr/lib as library data. A third-party daemon in
+        # /usr/libexec inherits the executable type from the system policy.
+        if [ "$install_mode" = fresh ] && [ -e /sys/fs/selinux/enforce ]; then
+            target_dir="/usr/libexec/komari/$service_name"
+        fi
+    fi
 fi
 
 case "$runtime_identity" in
@@ -568,9 +575,10 @@ if [ "$init_system" = systemd ]; then
             ensure_root_dir "$path"
             chmod 755 "$path" || exit 1
         done
-        if [ "$binary_dir" = "/usr/lib/komari/$service_name" ]; then
-            chmod 755 /usr/lib/komari || exit 1
-        fi
+        case "$binary_dir" in
+            "/usr/lib/komari/$service_name"|"/usr/libexec/komari/$service_name")
+                chmod 755 "$(dirname "$binary_dir")" || exit 1 ;;
+        esac
         chmod 755 "$binary_dir" || exit 1
     }
     prepare_state_parent() {
@@ -811,7 +819,13 @@ if [ "$init_system" = systemd ]; then
             done
             for component in komari-agent komari-host; do
                 destination="${target_dir}/${component}"
-                mv -fT -- "$staging/$component" "$destination" || exit 1
+                # Create the executable in its destination directory so it
+                # inherits the local file type instead of the download cache's.
+                binary_stage=$(mktemp "${target_dir}/.${component}.XXXXXXXX") || exit 1
+                if ! install -m 755 "$staging/$component" "$binary_stage" || ! mv -fT -- "$binary_stage" "$destination"; then
+                    rm -f -- "$binary_stage"
+                    exit 1
+                fi
             done
             "${target_dir}/komari-host" install --service "$service_name" --user "$service_user" --binary-dir "$target_dir" -- "${komari_argv[@]}" || exit 1
             agent_path="${target_dir}/komari-agent"

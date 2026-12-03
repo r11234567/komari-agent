@@ -30,6 +30,10 @@
 
 ## 前台正常、服务退出
 
+SELinux 已启用时，systemd 的新安装默认把 Agent 和 Host 放在 `/usr/libexec/komari/SERVICE`，使用系统的可执行文件标签。已有安装升级时沿用受保护清单中的路径。Rocky Linux 9 的 `pamtester` 由 EPEL 9 提供，需先启用该仓库或装好软件包。
+
+Rocky Linux 9 的 `qemu-guest-agent` 默认允许列表不包含执行、执行状态查询和打开文件。这些操作在默认配置下不会成功执行，也没有对应的 QGA 操作日志供 Komari 采集。启用 Komari 审计只安装日志采集组件，来宾的 QGA 允许列表由系统管理员管理。
+
 先比较两处路径：`login` 输出的 `Credentials stored at ...`，以及服务参数的 `--credentials-file`。它们必须指向同一个文件，并且运行服务的账号必须能读取、更新它和它的父目录。
 
 例如登录保存到 `/home/alice/.config/komari-agent/credentials.json`，systemd 却读取 `/opt/komari/credentials.json`：这是两套独立的状态。前台进程可以使用前者正常启动，服务仍然缺少身份而退出。`Start request repeated too quickly` 是连续退出触发的 systemd 限流，应查看它前面的 Agent 错误。
