@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -110,6 +111,9 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjobv1
 	if !ok || !slices.Contains(features, spec.feature) {
 		return errors.New("the trusted komari-host tool does not support this task")
 	}
+	if task == pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE {
+		return checkMediaUnlock(ctx, m)
+	}
 	return nil
 }
 
@@ -132,6 +136,9 @@ func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availab
 	var supported []pluginjobv1.PluginTask
 	for task := range runners {
 		if slices.Contains(features, sandboxSpecs[task].feature) {
+			if task == pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE && checkMediaUnlock(ctx, m) != nil {
+				continue
+			}
 			supported = append(supported, task)
 		}
 	}
@@ -153,6 +160,10 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int) (*limitedBuffer, error) {
+	return runSandboxWithFiles(ctx, m, action, mounts, input, limit, nil)
+}
+
+func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int, files []*os.File) (*limitedBuffer, error) {
 	if err := hostops.TrustedPath(bwrap); err != nil {
 		return nil, errors.New("trusted bubblewrap executable is missing")
 	}
@@ -174,16 +185,22 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts 
 	args = append(args, "--remount-ro", "/", "--", "/probe", action)
 	cmd := exec.CommandContext(ctx, bwrap, args...)
 	cmd.Env = []string{"LC_ALL=C"}
-	cmd.ExtraFiles = []*os.File{filter}
+	cmd.ExtraFiles = append([]*os.File{filter}, files...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
 	}
 	cmd.WaitDelay = time.Second
 	output := limitedBuffer{limit: limit}
+	stderr := limitedBuffer{limit: 1024}
 	cmd.Stdin = input
 	cmd.Stdout = &output
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, errors.New("plugin probe sandbox could not run")
+		diagnostic := strings.TrimSpace(stderr.buffer.String())
+		if strings.HasPrefix(diagnostic, "bwrap:") || strings.HasPrefix(diagnostic, "komari-host:") {
+			return nil, fmt.Errorf("plugin probe sandbox could not run: %s", diagnostic)
+		}
+		return nil, fmt.Errorf("plugin probe sandbox could not run: %w", err)
 	}
 	return &output, nil
 }
@@ -191,13 +208,18 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts 
 var cpuMounts = []string{"--ro-bind", "/proc/stat", "/stat"}
 
 type taskRunner struct {
-	run   func(context.Context, *hostops.Manifest) (proto.Message, error)
+	run   func(context.Context, *hostops.Manifest, *pluginjobv1.PluginLease) (proto.Message, error)
 	probe func(io.Writer) error
 }
 
 var runners = map[pluginjobv1.PluginTask]taskRunner{
-	pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE:   {run: runCPU, probe: probeCPU},
-	pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT: {run: runIPQA, probe: probeIPQA},
+	pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
+		return runCPU(ctx, m)
+	}, probe: probeCPU},
+	pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
+		return runIPQA(ctx, m)
+	}, probe: probeIPQA},
+	pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE: {run: runMediaUnlock, probe: probeMediaUnlock},
 }
 
 func RunTask(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {
@@ -207,7 +229,7 @@ func RunTask(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.Plugin
 	if !registered || !runnable || !task.HasParameters(lease) {
 		return nil, errors.New("unknown plugin task or mismatched parameters")
 	}
-	return runner.run(ctx, m)
+	return runner.run(ctx, m, lease)
 }
 
 func runCPU(ctx context.Context, m *hostops.Manifest) (proto.Message, error) {

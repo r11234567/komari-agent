@@ -18,3 +18,30 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 ```
 
 撤销时重复相同命令并加 `--revoke`。撤销在本机立刻生效，活动任务被取消。面板状态在新的插件流建立后更新。更换插件包需要按新摘要选择目标并重新本机授权。关闭或卸载插件、取消节点选择与撤销包审批会停止对应运行实例的任务。V1 与 V2 都走这套流程。
+
+## 解锁检测
+
+在每个运行 `mediaUnlock.probe` 的节点预置 MediaUnlockTest 发布版 `v1.9.10-1788951725` 的 Linux 可执行文件。根据该服务清单的 `host_tool` 字段找到 `komari-host` 所在目录，在同一目录将已验证的文件安装为 `media-unlock-test`，由 `root` 拥有，模式为 `0755`。文件及其上级路径必须通过本机受信路径检查。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
+
+| Agent 架构 | 可执行文件 SHA-256 |
+| --- | --- |
+| `386` | `416ca063810f7d106362b70a329aa077ecd65173803d9acaaca3cb0b83cff8f1` |
+| `amd64` | `10926e3499781f5648486bd30aab04dd679db6d1a81c9f4eaf064da15aeb43b6` |
+| `arm64` | `16bd9d56b448ff690918ab485eb812a40d09e701a7407a8eb3146deac5433ca3` |
+| `loong64` | `2e8066f72487b843497629b839f8d03b6c76f41b58a451ae8839c5d89c4cbec9` |
+
+在服务清单的 `host_policy_file` 所在目录创建 `<服务名>.media-unlock.json`，由 root 拥有，模式为 `0600`。例如，仅允许下面几个 AI 探测目的地。
+
+```json
+{"hosts":["unlock.icmp.ing","chatgpt.com","claude.ai","copilot.microsoft.com","gemini.google.com","grok.com"]}
+```
+
+按需要检测的服务添加完整的小写域名，包括探测实际使用的跳转目的地。节点的出站代理只连接列表内域名解析出的公网地址，并且只放行 TCP 80 和 443。目标未列出、节点缺少对应的 IPv4 或 IPv6 出口、上游超时均可能显示为探测错误。工具或配置缺失、版本不符、沙箱自检失败时，该任务不可用。
+
+原版 `unlock-test` 26.1024.1 的授权示例。
+
+```sh
+sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-agent.json \
+  --plugin unlock-test --sha256 56b225062068118f33ac7ba711e8298b2ef7ef2227706b68678baa5bbcc54c24 \
+  --task mediaUnlock.probe
+```

@@ -14,9 +14,11 @@ import (
 const MaxGrants = 128
 const HostToolFeature = "plugin-probe-cpu=v1"
 const IPQAHostToolFeature = "plugin-probe-ipqa=v1"
+const MediaUnlockHostToolFeature = "plugin-probe-media-unlock=v1"
 const ProbeCommand = "plugin-probe-cpu"
 const CheckCommand = "plugin-probe-check"
 const IPQAProbeCommand = "plugin-probe-ipqa"
+const MediaUnlockProbeCommand = "plugin-probe-media-unlock"
 
 var pluginIDPattern = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 
@@ -28,6 +30,7 @@ type sandboxSpec struct {
 var sandboxSpecs = map[pluginjobv1.PluginTask]sandboxSpec{
 	pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE:   {command: ProbeCommand, feature: HostToolFeature},
 	pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT: {command: IPQAProbeCommand, feature: IPQAHostToolFeature},
+	pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE: {command: MediaUnlockProbeCommand, feature: MediaUnlockHostToolFeature},
 }
 
 func IsSandboxCommand(command string) bool {
