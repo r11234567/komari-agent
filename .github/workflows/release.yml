@@ -53,7 +53,7 @@ jobs:
         with:
           ref: ${{ needs.release-intent.outputs.sha || github.sha }}
           submodules: recursive
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
       - name: Read the supported build targets
@@ -262,7 +262,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             gh release upload "$RELEASE_TAG" release-assets/* docs/release-signing-key.json --repo "$RELEASE_REPOSITORY" --clobber 2>&1 | tee ci-artifacts/publish.log
           fi
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         if: github.event_name == 'workflow_run'
         with:
           node-version-file: .node-version

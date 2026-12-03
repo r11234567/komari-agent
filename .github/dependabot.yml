@@ -4,10 +4,35 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+      day: tuesday
+      time: "10:00"
+      timezone: Asia/Singapore
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: tuesday
+      time: "10:00"
+      timezone: Asia/Singapore
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+      day: tuesday
+      time: "10:00"
+      timezone: Asia/Singapore
     open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
