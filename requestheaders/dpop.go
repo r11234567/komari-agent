@@ -17,6 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari-agent/core/credentials"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 const (
@@ -78,8 +80,8 @@ func validDPoPNonce(nonce string) bool {
 	return true
 }
 
-// DPoPTransport signs HTTP requests using EdDSA (Ed25519) RFC 9449 DPoP proof
-// JWTs and handles DPoP-Nonce challenges as well as 401 token refreshes.
+// DPoPTransport signs DPoP proof JWTs with the enrolled key algorithm and
+// handles DPoP-Nonce challenges and 401 token refreshes.
 type DPoPTransport struct {
 	Base           http.RoundTripper
 	Identity       func() (credentials.Identity, bool)
@@ -163,8 +165,10 @@ type dpopHeader struct {
 
 type dpopJWK struct {
 	Kty string `json:"kty"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
+	Crv string `json:"crv,omitempty"`
+	X   string `json:"x,omitempty"`
+	Alg string `json:"alg,omitempty"`
+	Pub string `json:"pub,omitempty"`
 }
 
 type dpopClaims struct {
@@ -200,16 +204,21 @@ func requestOriginAndHTU(target *http.Request) (origin string, htu string) {
 }
 
 func buildDPoPProofJWT(privKey ed25519.PrivateKey, method, htu, rawQuery, accessToken, nonce, bodyHash string, isStream bool) (string, error) {
-	pubKey := ed25519.PublicKey(privKey[ed25519.PrivateKeySize-ed25519.PublicKeySize:])
-	headerBytes, err := json.Marshal(dpopHeader{
-		Typ: DPoPTypHeader,
-		Alg: "EdDSA",
-		JWK: dpopJWK{
-			Kty: "OKP",
-			Crv: "Ed25519",
-			X:   base64.RawURLEncoding.EncodeToString(pubKey),
-		},
-	})
+	return buildAgentProofJWT(signatures.Ed25519, privKey, method, htu, rawQuery, accessToken, nonce, bodyHash, isStream)
+}
+
+func buildAgentProofJWT(algorithm securityv1.SignatureAlgorithm, privKey []byte, method, htu, rawQuery, accessToken, nonce, bodyHash string, isStream bool) (string, error) {
+	pubKey, err := signatures.Public(algorithm, privKey)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(pubKey)
+	header := dpopHeader{Typ: DPoPTypHeader, Alg: "EdDSA", JWK: dpopJWK{Kty: "OKP", Crv: "Ed25519", X: encoded}}
+	if algorithm == signatures.MLDSA65 {
+		header.Alg = "ML-DSA-65"
+		header.JWK = dpopJWK{Kty: "AKP", Alg: header.Alg, Pub: encoded}
+	}
+	headerBytes, err := json.Marshal(header)
 	if err != nil {
 		return "", err
 	}
@@ -235,7 +244,10 @@ func buildDPoPProofJWT(privKey ed25519.PrivateKey, method, htu, rawQuery, access
 		return "", err
 	}
 	signingInput := base64.RawURLEncoding.EncodeToString(headerBytes) + "." + base64.RawURLEncoding.EncodeToString(claimsBytes)
-	sig := ed25519.Sign(privKey, []byte(signingInput))
+	sig, err := signatures.Sign(algorithm, privKey, []byte(signingInput))
+	if err != nil {
+		return "", err
+	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
@@ -373,7 +385,7 @@ func (d *DPoPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	signRequest := func(target *http.Request, curToken, nonce string) error {
 		_, htu := requestOriginAndHTU(target)
-		proof, signErr := buildDPoPProofJWT(privKey, target.Method, htu, target.URL.RawQuery, curToken, nonce, bodyHash, isStream)
+		proof, signErr := buildAgentProofJWT(identity.Algorithm(), privKey, target.Method, htu, target.URL.RawQuery, curToken, nonce, bodyHash, isStream)
 		if signErr != nil {
 			return signErr
 		}

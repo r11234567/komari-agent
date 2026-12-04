@@ -34,6 +34,7 @@ import (
 	"github.com/komari-monitor/komari-agent/requestheaders"
 	"github.com/komari-monitor/komari-agent/server"
 	"github.com/komari-monitor/komari-agent/terminal"
+	"github.com/r11234567/komari-proto/agenttransport"
 	agentv1 "github.com/r11234567/komari-proto/gen/go/komari/agent/v1"
 	agentv1connect "github.com/r11234567/komari-proto/gen/go/komari/agent/v1/agentv1connect"
 	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
@@ -51,6 +52,7 @@ import (
 	reportv1connect "github.com/r11234567/komari-proto/gen/go/komari/report/v1/reportv1connect"
 	websshv1 "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1"
 	websshv1connect "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1/websshv1connect"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -113,9 +115,10 @@ type Client struct {
 	credentialStore *credentials.Store
 	// replayGuard remembers which instruction nonces were already carried out,
 	// persisted so a restart cannot reopen the window.
-	replayGuard *signing.ReplayGuard
-	cfg         *flags_pkg.Config
-	dpopNonces  *requestheaders.NonceStore
+	replayGuard       *signing.ReplayGuard
+	cfg               *flags_pkg.Config
+	dpopNonces        *requestheaders.NonceStore
+	transferTransport http.RoundTripper
 
 	probeCancelMu sync.Mutex
 	probeCancel   context.CancelFunc
@@ -146,7 +149,7 @@ func (c *Client) identity() (credentials.Identity, bool) {
 			return credentials.Identity{}, false
 		}
 		id.ControlPlaneKeys = c.hostTrust.PanelKeys
-		id.PolicyAlgorithms = []int32{1}
+		id.PolicyAlgorithms = c.hostTrust.Identity().PolicyAlgorithms
 		id.PolicyRequireAll = false
 		id.PolicyMinimumSignatures = 1
 	}
@@ -197,12 +200,12 @@ func (c *Client) refreshCredentials(ctx context.Context, oldToken string) (resul
 		return errors.New("no panel signing key is pinned; install the verified key with 'komari-agent trust refresh --public-key'")
 	}
 
-	endpoint := c.endpoint
-	if endpoint == "" {
-		endpoint = identity.Endpoint
-	}
 	refreshClient := dnsresolver.GetHTTPClientWithPreference(requestDeadline, flags_pkg.GlobalConfig.PreferIPVersion)
-	enrollClient, err := enrollment.New(endpoint, refreshClient)
+	refreshIdentity := identity
+	if identity.Algorithm() != signatures.MLDSA65 && c.endpoint != "" {
+		refreshIdentity.Endpoint = c.endpoint
+	}
+	enrollClient, err := enrollment.NewForIdentity(refreshIdentity, refreshClient)
 	if err != nil {
 		return fmt.Errorf("create enrollment client: %w", err)
 	}
@@ -269,8 +272,10 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 	}
 
 	var endpoint, token, agentID string
+	var identity credentials.Identity
 	if credentialStore != nil {
-		if identity, ok := credentialStore.Identity(); ok && identity.AgentID != "" && identity.AccessToken != "" {
+		if stored, ok := credentialStore.Identity(); ok && stored.AgentID != "" && stored.AccessToken != "" {
+			identity = stored
 			endpoint = strings.TrimSpace(identity.Endpoint)
 			token = strings.TrimSpace(identity.AccessToken)
 			agentID = strings.TrimSpace(identity.AgentID)
@@ -293,6 +298,9 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 			return nil, fmt.Errorf("%w; credentials file %s: %v", ErrUnconfigured, path, credentialErr)
 		}
 		return nil, fmt.Errorf("%w; no usable credentials at %s (login must use the same --credentials-file and service account)", ErrUnconfigured, path)
+	}
+	if os.Getenv(agenttransport.RootFileEnv) != "" && identity.Algorithm() != signatures.MLDSA65 {
+		return nil, errors.New("the configured Agent CA requires a post-quantum enrollment; use reauth --pq-endpoint")
 	}
 
 	config.Endpoint = endpoint
@@ -332,6 +340,15 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 	httpClient := dnsresolver.GetHTTPClientWithPreference(requestDeadline, config.PreferIPVersion)
 	networkHTTPClient := dnsresolver.GetHTTPClientWithPreference(35*time.Second, config.PreferIPVersion)
 	streamHTTPClient := dnsresolver.GetStreamingHTTPClientWithPreference(config.PreferIPVersion)
+	if identity.Algorithm() == signatures.MLDSA65 {
+		for _, client := range []**http.Client{&httpClient, &networkHTTPClient, &streamHTTPClient} {
+			*client, err = requestheaders.PanelHTTPClient(*client, baseURL, identity)
+			if err != nil {
+				return nil, err
+			}
+		}
+		c.transferTransport = streamHTTPClient.Transport
+	}
 
 	c.host = hostv1connect.NewHostServiceClient(wrapWithDPoP(httpClient, c), baseURL)
 	if config.ServiceManifestFile != "" {
@@ -348,8 +365,16 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 		if c.hostManifest != nil {
 			trust, trustErr := hostops.ReadTrust(c.hostManifest)
 			if trustErr == nil {
-				if trust.AgentID != agentID || trust.Endpoint != endpoint {
+				if trust.AgentID != agentID || trust.Endpoint != endpoint || trust.Identity().Algorithm() != identity.Algorithm() {
 					return nil, errors.New("enrollment identity differs from protected host trust")
+				}
+				if trust.AgentCAFile != "" {
+					if trust.AgentCAFile != requestheaders.AgentCAFile(identity) {
+						return nil, errors.New("configured Agent CA differs from protected host trust")
+					}
+					if err := hostops.TrustedPath(trust.AgentCAFile); err != nil {
+						return nil, err
+					}
 				}
 				c.hostTrust = trust
 				if err := c.validatePersistedPrivileged(); err != nil {

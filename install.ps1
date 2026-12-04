@@ -345,14 +345,26 @@ function Assert-AgentRelease([string]$Binary, [string]$Manifest, [string]$Versio
     Assert-NoReparsePoint $OpenSSL
     if ((Get-Item -LiteralPath $Manifest).Length -gt 16384) { throw "Agent release manifest exceeds 16 KiB." }
     $Signed = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-    if ($Signed.key_id -cne 'komari-release-8372cfc532b8f1bf') { throw "Unexpected Agent release publisher key." }
     $Payload = [Convert]::FromBase64String($Signed.payload)
     $Signature = [Convert]::FromBase64String($Signed.signature)
-    if ($Signature.Length -ne 64) { throw "Invalid Agent release signature length." }
+    $KeyId = 'komari-release-8372cfc532b8f1bf'
+    $SignatureSize = 64
+    $Key = [Convert]::FromBase64String('MCowBQYDK2VwAyEABii7plda32t+iJAWXT2zBoy3uOiUuLqZa8dLqwmBQ6o=')
+    if ($env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+        $Publisher = Get-Content -LiteralPath $env:KOMARI_RELEASE_PQ_PUBLIC_FILE -Raw | ConvertFrom-Json
+        if ($Publisher.algorithm -cne 'ML-DSA-65' -or -not $Publisher.key_id) { throw "Expected an independently installed ML-DSA-65 publisher key." }
+        $Public = [Convert]::FromBase64String($Publisher.public_key)
+        if ($Public.Length -ne 1952) { throw "Invalid ML-DSA-65 public key length." }
+        $KeyId = $Publisher.key_id
+        $SignatureSize = 3309
+        $Prefix = [byte[]]@(0x30,0x82,0x07,0xb2,0x30,0x0b,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x03,0x12,0x03,0x82,0x07,0xa1,0x00)
+        $Key = $Prefix + $Public
+    }
+    if ($Signed.key_id -cne $KeyId -or $Signature.Length -ne $SignatureSize) { throw "Invalid Agent release publisher key or signature." }
     $KeyFile = Join-Path $Stage 'publisher.der'
     $PayloadFile = Join-Path $Stage 'release.payload'
     $SignatureFile = Join-Path $Stage 'release.signature'
-    [IO.File]::WriteAllBytes($KeyFile, [Convert]::FromBase64String('MCowBQYDK2VwAyEABii7plda32t+iJAWXT2zBoy3uOiUuLqZa8dLqwmBQ6o='))
+    [IO.File]::WriteAllBytes($KeyFile, $Key)
     [IO.File]::WriteAllBytes($PayloadFile, $Payload)
     [IO.File]::WriteAllBytes($SignatureFile, $Signature)
     & $OpenSSL pkeyutl -verify -pubin -keyform DER -inkey $KeyFile -rawin -in $PayloadFile -sigfile $SignatureFile | Out-Null
@@ -408,6 +420,16 @@ $RuntimeStateDir = Join-Path $env:ProgramData "Komari"
 if ($ServiceName -ne "komari-agent") { $RuntimeStateDir = Join-Path $RuntimeStateDir $ServiceName }
 $RuntimeStatePath = Get-AgentOption "--runtime-state-file" (Join-Path $RuntimeStateDir "runtime-config.json")
 $CredentialsPath = Get-AgentOption "--credentials-file" (Join-Path $RuntimeStateDir "credentials.json")
+if (-not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+    $InstalledAlgorithm = $null
+    if (Test-Path -LiteralPath $CredentialsPath -PathType Leaf) {
+        Assert-NoReparsePoint $CredentialsPath
+        $InstalledAlgorithm = (Get-Content -LiteralPath $CredentialsPath -Raw | ConvertFrom-Json).key_algorithm
+    }
+    if ($env:KOMARI_AGENT_PQ_CA -or $InstalledAlgorithm -eq 6) {
+        throw "Post-quantum Agent installation requires KOMARI_RELEASE_PQ_PUBLIC_FILE."
+    }
+}
 $PrivilegedStatePath = Get-AgentOption "--privileged-state-file" (Join-Path $RuntimeStateDir "privileged.json")
 $ReplayStatePath = Get-AgentOption "--replay-state-file" (Join-Path $RuntimeStateDir "nonces.json")
 $ServiceConfigPath = Join-Path $InstallDir "service-config.json"

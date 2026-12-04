@@ -114,11 +114,11 @@ func New(config Config) (*Helper, error) {
 		if err != nil {
 			return nil, err
 		}
-		if identity.AgentID != trust.AgentID || identity.Endpoint != trust.Endpoint || config.CredentialsFile != manifest.CredentialsFile {
+		if identity.AgentID != trust.AgentID || identity.Endpoint != trust.Endpoint || identity.Algorithm() != trust.Identity().Algorithm() || config.CredentialsFile != manifest.CredentialsFile {
 			return nil, errors.New("helper enrollment does not match root-pinned host identity")
 		}
 		identity.ControlPlaneKeys = trust.PanelKeys
-		identity.PolicyAlgorithms = []int32{1}
+		identity.PolicyAlgorithms = trust.Identity().PolicyAlgorithms
 		identity.PolicyMinimumSignatures = 1
 		identity.PolicyRequireAll = false
 		config.Endpoint = trust.Endpoint
@@ -159,6 +159,14 @@ func New(config Config) (*Helper, error) {
 	guard := signing.NewReplayGuard(config.ReplayFile)
 
 	baseClient := &http.Client{Transport: transport}
+	if trust != nil {
+		baseClient, err = trust.PanelHTTPClient(baseClient)
+	} else {
+		baseClient, err = requestheaders.PanelHTTPClient(baseClient, baseURL, identity)
+	}
+	if err != nil {
+		return nil, err
+	}
 	var httpClient *http.Client
 	if identity.PrivateKey != "" {
 		httpClient = requestheaders.WrapWithStaticDPoP(baseClient, identity)

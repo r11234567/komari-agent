@@ -25,11 +25,11 @@ import (
 func readHostIdentity(m *hostops.Manifest, t *hostops.Trust) (credentials.Identity, bool) {
 	var id credentials.Identity
 	b, err := hostops.ReadCandidate(m.CredentialsFile)
-	if err != nil || json.Unmarshal(b, &id) != nil || id.AgentID != t.AgentID || id.Endpoint != t.Endpoint || id.AccessToken == "" {
+	if err != nil || json.Unmarshal(b, &id) != nil || id.AgentID != t.AgentID || id.Endpoint != t.Endpoint || id.Algorithm() != t.Identity().Algorithm() || id.AccessToken == "" {
 		return id, false
 	}
 	id.ControlPlaneKeys = t.PanelKeys
-	id.PolicyAlgorithms = []int32{1}
+	id.PolicyAlgorithms = t.Identity().PolicyAlgorithms
 	id.PolicyMinimumSignatures = 1
 	id.PolicyRequireAll = false
 	return id, true
@@ -48,7 +48,11 @@ func (h *Helper) checkAuthorization(parent context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
 	defer cancel()
-	client := requestheaders.WrapWithStaticDPoP(nil, id)
+	base, err := h.hostTrust.PanelHTTPClient(&http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	client := requestheaders.WrapWithStaticDPoP(base, id)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("helper redirects forbidden") }
 	rpc := configconnect.NewPrivilegedDeliveryServiceClient(client, h.hostTrust.Endpoint, connect.WithReadMaxBytes(1<<20))
 	req := connect.NewRequest(&configv1.GetPrivilegedDeliveryRequest{AgentId: id.AgentID})
@@ -87,7 +91,11 @@ var authorizationWatchTransport = func() *http.Transport {
 // A response stream has no HTTP total deadline: signed-heartbeat freshness
 // and the watch context bound its lifetime. Unary RPCs retain their timeout.
 func newAuthorizationWatchClient(id credentials.Identity, nonces *requestheaders.NonceStore) *http.Client {
-	client := requestheaders.WithNonceBootstrap(requestheaders.WrapWithDPoPAndNonces(&http.Client{Transport: authorizationWatchTransport}, func() (credentials.Identity, bool) {
+	return wrapAuthorizationWatchClient(&http.Client{Transport: authorizationWatchTransport}, id, nonces)
+}
+
+func wrapAuthorizationWatchClient(base *http.Client, id credentials.Identity, nonces *requestheaders.NonceStore) *http.Client {
+	client := requestheaders.WithNonceBootstrap(requestheaders.WrapWithDPoPAndNonces(base, func() (credentials.Identity, bool) {
 		return id, true
 	}, func() string { return id.AccessToken }, nil, nonces))
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("helper redirects forbidden") }
@@ -292,7 +300,12 @@ func (h *Helper) watchAuthorization(ctx context.Context) {
 				streamCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 				cancelStream = cancel
 				connectedToken = id.AccessToken
-				client := newAuthorizationWatchClient(id, nonces)
+				base, err := h.hostTrust.PanelHTTPClient(&http.Client{Transport: authorizationWatchTransport})
+				if err != nil {
+					disconnect(now, err)
+					continue
+				}
+				client := wrapAuthorizationWatchClient(base, id, nonces)
 				rpc := configconnect.NewPrivilegedDeliveryServiceClient(client, h.hostTrust.Endpoint, connect.WithReadMaxBytes(1<<20))
 				req := connect.NewRequest(&configv1.WatchPrivilegedDeliveryRequest{AgentId: id.AgentID, ProtocolVersion: 2})
 				h.authorize(req.Header())

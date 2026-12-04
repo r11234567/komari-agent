@@ -43,7 +43,7 @@ func TestVerifiedTrustRotationPersistsMonotonicRevision(t *testing.T) {
 	}
 	rotation := envelope(old, oldPrivate, &enrollmentv1.TrustKeyRotation{PreviousKeyId: old.KeyId, Revision: 2, Key: next})
 	challenge := bytes.Repeat([]byte{17}, 32)
-	current, err := trustKey(old)
+	current, err := trustKey(old, trustAlgorithm)
 	if err != nil {
 		t.Fatal(err)
 	}

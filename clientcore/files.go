@@ -26,6 +26,9 @@ func (c *Client) runFileOperations(ctx context.Context) {
 	executor := files.NewExecutor(ctx, files.ExecutorOptions{
 		AuthorizeTransfer: c.authorize,
 		WrapTransferClient: func(client *http.Client) *http.Client {
+			if c.transferTransport != nil {
+				client.Transport = c.transferTransport
+			}
 			return wrapWithDPoP(client, c)
 		},
 		RootAllowed: func() bool {

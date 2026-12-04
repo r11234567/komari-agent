@@ -2,7 +2,6 @@ package enrollment
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/signing"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -50,7 +50,12 @@ func signRefreshV2(identity credentials.Identity) (*securityv1.SignedEnvelope, e
 	if err != nil {
 		return nil, err
 	}
-	return &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{Algorithm: securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519, Value: ed25519.Sign(key, payload), KeyId: identity.KeyID}}}, nil
+	algorithm := identity.Algorithm()
+	signature, err := signatures.Sign(algorithm, key, payload)
+	if err != nil {
+		return nil, err
+	}
+	return &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{Algorithm: algorithm, Value: signature, KeyId: identity.KeyID}}}, nil
 }
 
 func verifyRefreshV2Response(envelope *securityv1.SignedEnvelope, identity credentials.Identity, issued *enrollmentv1.AgentCredentials) (uint64, error) {

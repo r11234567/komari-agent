@@ -26,9 +26,11 @@ import (
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/signing"
+	"github.com/komari-monitor/komari-agent/requestheaders"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1/enrollmentv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -47,8 +49,10 @@ const (
 // credentials, so nothing here requires authentication except the refresh
 // call, which authenticates with the refresh token itself.
 type Client struct {
-	service  enrollmentv1connect.EnrollmentServiceClient
-	endpoint string
+	service     enrollmentv1connect.EnrollmentServiceClient
+	endpoint    string
+	postQuantum bool
+	agentCAFile string
 }
 
 // Progress reports what the operator should do. It is a callback rather than
@@ -79,11 +83,36 @@ func New(endpoint string, httpClient connect.HTTPClient) (*Client, error) {
 	}, nil
 }
 
+func NewPostQuantum(endpoint string, base *http.Client) (*Client, error) {
+	return newPostQuantum(endpoint, base, credentials.Identity{KeyAlgorithm: signatures.MLDSA65})
+}
+
+func newPostQuantum(endpoint string, base *http.Client, identity credentials.Identity) (*Client, error) {
+	if base == nil {
+		base = &http.Client{Timeout: requestTimeout}
+	}
+	client, err := requestheaders.PanelHTTPClient(base, endpoint, identity)
+	if err != nil {
+		return nil, err
+	}
+	c, err := New(endpoint, client)
+	if err == nil {
+		c.postQuantum = true
+		c.agentCAFile = requestheaders.AgentCAFile(identity)
+	}
+	return c, err
+}
+
+func NewForIdentity(identity credentials.Identity, base *http.Client) (*Client, error) {
+	if identity.Algorithm() == signatures.MLDSA65 {
+		return newPostQuantum(identity.Endpoint, base, identity)
+	}
+	return New(identity.Endpoint, base)
+}
+
 // Endpoint reports the normalized control plane URL this client enrolls with.
 func (c *Client) Endpoint() string { return c.endpoint }
 
-// Enroll runs the whole grant and returns a complete identity.
-//
 // Enroll runs the whole grant and returns a complete identity.
 //
 // The keypair is generated here and the private half never leaves this
@@ -94,9 +123,8 @@ func (c *Client) Enroll(ctx context.Context, scopes []string, progress Progress)
 }
 
 // Reauth re-authenticates an already-registered agent whose refresh token has
-// expired. It reuses the existing keypair and agent ID so the panel presents
-// this as a re-authorization of a known machine rather than a brand-new
-// enrollment.
+// expired. It retains the Agent ID and keeps a keypair only if it meets the
+// security profile of the selected endpoint.
 func (c *Client) Reauth(ctx context.Context, identity credentials.Identity, progress Progress) (credentials.Identity, error) {
 	if identity.AgentID == "" {
 		return identity, errors.New("no agent ID is stored; run komari-agent login")
@@ -111,6 +139,9 @@ func (c *Client) Reauth(ctx context.Context, identity credentials.Identity, prog
 	// Reauth offered the existing public key, so returned credentials and the
 	// locally retained keypair have the same identity.
 
+	if c.postQuantum && identity.Algorithm() != signatures.MLDSA65 {
+		return next, nil
+	}
 	next.ControlPlaneKeys = identity.ControlPlaneKeys
 	next.TrustRevision = identity.TrustRevision
 	next.TrustSigningKeyID = identity.TrustSigningKeyID
@@ -121,18 +152,29 @@ func (c *Client) Reauth(ctx context.Context, identity credentials.Identity, prog
 }
 
 func (c *Client) enroll(ctx context.Context, scopes []string, existing *credentials.Identity, progress Progress) (credentials.Identity, error) {
-	publicKey, privateKey, keyID, err := credentials.GenerateKeypair()
+	algorithm := signatures.Ed25519
+	if c.postQuantum {
+		algorithm = signatures.MLDSA65
+	}
+	if existing != nil && existing.Algorithm() == signatures.MLDSA65 && !c.postQuantum {
+		return credentials.Identity{}, errors.New("post-quantum identity requires the post-quantum enrollment endpoint")
+	}
+	var pins credentials.Identity
+	if c.postQuantum && (existing == nil || existing.Algorithm() != algorithm) {
+		keys, algorithms, all, minimum, err := c.FetchTrustBundle(ctx, "")
+		if err != nil {
+			return credentials.Identity{}, fmt.Errorf("load the Agent endpoint trust bundle: %w", err)
+		}
+		pins.ControlPlaneKeys, pins.PolicyAlgorithms = keys, algorithms
+		pins.PolicyRequireAll, pins.PolicyMinimumSignatures = all, minimum
+	}
+	publicKey, privateKey, keyID, err := credentials.GenerateKeypairFor(algorithm)
 	if err != nil {
 		return credentials.Identity{}, err
 	}
-	if existing != nil {
-		private, err := existing.SigningKey()
-		if err != nil {
+	if existing != nil && existing.Algorithm() == algorithm {
+		if _, err := existing.SigningKey(); err != nil {
 			return credentials.Identity{}, err
-		}
-		expected, err := base64.StdEncoding.DecodeString(existing.PublicKey)
-		if err != nil || !bytes.Equal(private.Public().(ed25519.PublicKey), expected) {
-			return credentials.Identity{}, errors.New("stored enrollment keypair does not match")
 		}
 		publicKey, privateKey, keyID = existing.PublicKey, existing.PrivateKey, existing.KeyID
 	}
@@ -143,7 +185,7 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 
 	req := &enrollmentv1.BeginEnrollmentRequest{
 		AgentPublicKey: &securityv1.PublicKey{
-			Algorithm: securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519,
+			Algorithm: algorithm,
 			Value:     rawPublic,
 			KeyId:     keyID,
 		},
@@ -175,6 +217,18 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 	if strings.TrimSpace(deviceCode) == "" {
 		return credentials.Identity{}, errors.New("control plane did not issue a device code")
 	}
+	var keyProof []byte
+	if c.postQuantum {
+		private, err := base64.StdEncoding.DecodeString(privateKey)
+		if err != nil {
+			return credentials.Identity{}, err
+		}
+		keyProof, err = signatures.Sign(algorithm, private, signatures.EnrollmentPollMessage(deviceCode))
+		clear(private)
+		if err != nil {
+			return credentials.Identity{}, err
+		}
+	}
 
 	for {
 		// Waiting before the first poll is deliberate: the human has not had
@@ -188,8 +242,12 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 
 		poll, err := c.service.PollEnrollment(ctx, connect.NewRequest(&enrollmentv1.PollEnrollmentRequest{
 			DeviceCode: deviceCode,
+			KeyProof:   keyProof,
 		}))
 		if err != nil {
+			if c.postQuantum && (connect.CodeOf(err) == connect.CodeUnavailable || connect.CodeOf(err) == connect.CodeDeadlineExceeded) && ctx.Err() == nil {
+				continue
+			}
 			return credentials.Identity{}, fmt.Errorf("poll enrollment: %w", err)
 		}
 		if next := poll.Msg.GetPollInterval().AsDuration(); next > 0 {
@@ -209,19 +267,26 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 			if issued == nil {
 				return credentials.Identity{}, errors.New("control plane approved enrollment without issuing credentials")
 			}
-			return credentials.Identity{
-				Endpoint:              c.endpoint,
-				AgentID:               issued.GetAgentId(),
-				PrivateKey:            privateKey,
-				PublicKey:             publicKey,
-				KeyID:                 keyID,
-				AccessToken:           issued.GetAccessToken(),
-				AccessTokenExpiresAt:  timeOrZero(issued.GetAccessTokenExpiresAt()),
-				RefreshToken:          issued.GetRefreshToken(),
-				RefreshTokenExpiresAt: timeOrZero(issued.GetRefreshTokenExpiresAt()),
-				Scopes:                issued.GetScopes(),
-				EnrolledAt:            time.Now().UTC(),
-			}, nil
+			identity := credentials.Identity{
+				Endpoint:                c.endpoint,
+				AgentCAFile:             c.agentCAFile,
+				AgentID:                 issued.GetAgentId(),
+				PrivateKey:              privateKey,
+				PublicKey:               publicKey,
+				KeyID:                   keyID,
+				KeyAlgorithm:            algorithm,
+				AccessToken:             issued.GetAccessToken(),
+				AccessTokenExpiresAt:    timeOrZero(issued.GetAccessTokenExpiresAt()),
+				RefreshToken:            issued.GetRefreshToken(),
+				RefreshTokenExpiresAt:   timeOrZero(issued.GetRefreshTokenExpiresAt()),
+				Scopes:                  issued.GetScopes(),
+				EnrolledAt:              time.Now().UTC(),
+				ControlPlaneKeys:        pins.ControlPlaneKeys,
+				PolicyAlgorithms:        pins.PolicyAlgorithms,
+				PolicyRequireAll:        pins.PolicyRequireAll,
+				PolicyMinimumSignatures: pins.PolicyMinimumSignatures,
+			}
+			return identity, nil
 		case enrollmentv1.EnrollmentState_ENROLLMENT_STATE_DENIED:
 			return credentials.Identity{}, errors.New("enrollment was denied in the control plane")
 		case enrollmentv1.EnrollmentState_ENROLLMENT_STATE_EXPIRED:
@@ -241,6 +306,9 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 // made with the enrolled key, so a leaked refresh token cannot mint new
 // credentials on its own.
 func (c *Client) Refresh(ctx context.Context, identity credentials.Identity) (credentials.Identity, error) {
+	if (identity.Algorithm() == signatures.MLDSA65) != c.postQuantum {
+		return identity, errors.New("credential signing algorithm does not match the enrollment transport")
+	}
 	if strings.TrimSpace(identity.RefreshToken) == "" {
 		return identity, errors.New("no refresh token is stored; run komari-agent login")
 	}
@@ -308,6 +376,16 @@ func (c *Client) FetchTrustBundle(ctx context.Context, agentID string) ([]creden
 	algorithms := make([]int32, 0, len(policy.GetAcceptedAlgorithms()))
 	for _, algorithm := range policy.GetAcceptedAlgorithms() {
 		algorithms = append(algorithms, int32(algorithm))
+	}
+	if c.postQuantum {
+		if len(algorithms) != 1 || algorithms[0] != int32(signatures.MLDSA65) || policy.GetMinimumSignatures() != 1 || len(keys) == 0 {
+			return nil, nil, false, 0, errors.New("panel did not provide an ML-DSA-65 trust policy")
+		}
+		for _, key := range response.Msg.GetSigningKeys() {
+			if _, err := trustKey(key, signatures.MLDSA65); err != nil {
+				return nil, nil, false, 0, err
+			}
+		}
 	}
 	return keys, algorithms, policy.GetRequireAll(), policy.GetMinimumSignatures(), nil
 }

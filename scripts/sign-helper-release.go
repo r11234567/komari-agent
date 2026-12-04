@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 type publisherKey struct {
@@ -26,36 +27,42 @@ type publisherKey struct {
 
 // The private key is provisioned once, independently of release runs and node
 // enrollment. Check it against the reviewed publisher public key before signing.
-func loadSigningKey(encoded, id, publicPath string) (ed25519.PrivateKey, error) {
+func loadSigningKey(encoded, id, publicPath string) ([]byte, error) {
 	if encoded == "" {
 		return nil, fmt.Errorf("repository secret KOMARI_RELEASE_SIGNING_KEY is not configured")
 	}
 	key, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(key) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("KOMARI_RELEASE_SIGNING_KEY must contain a base64 Ed25519 private key (64 bytes)")
+	if err != nil {
+		return nil, fmt.Errorf("KOMARI_RELEASE_SIGNING_KEY must contain a base64 private key")
 	}
 	if id == "" {
 		return nil, fmt.Errorf("repository variable KOMARI_RELEASE_SIGNING_KEY_ID is not configured")
 	}
-	b, err := os.ReadFile(publicPath)
-	if err != nil {
-		return nil, fmt.Errorf("read publisher public key: %w", err)
+	b := []byte(os.Getenv("KOMARI_RELEASE_SIGNING_PUBLIC_JSON"))
+	if len(b) == 0 {
+		b, err = os.ReadFile(publicPath)
+		if err != nil {
+			return nil, fmt.Errorf("read publisher public key: %w", err)
+		}
 	}
 	var publisher publisherKey
 	if err := json.Unmarshal(b, &publisher); err != nil {
 		return nil, fmt.Errorf("decode publisher public key: %w", err)
 	}
 	public, err := base64.StdEncoding.DecodeString(publisher.PublicKey)
-	if err != nil || publisher.Algorithm != "Ed25519" || publisher.KeyID != id || len(public) != ed25519.PublicKeySize {
+	algorithm := signatures.PublicAlgorithm(public)
+	if err != nil || publisher.KeyID != id || algorithm == 0 ||
+		(algorithm == signatures.Ed25519 && publisher.Algorithm != "Ed25519") ||
+		(algorithm == signatures.MLDSA65 && publisher.Algorithm != "ML-DSA-65") {
 		return nil, fmt.Errorf("publisher public key metadata does not match the configured signing identity")
 	}
 	// Validate both halves, including keys with a correct public suffix but an
 	// unrelated seed. Such malformed keys would otherwise emit invalid signatures.
-	derived := ed25519.NewKeyFromSeed(key[:ed25519.SeedSize])
-	if !bytes.Equal(derived, key) || !bytes.Equal(derived[ed25519.SeedSize:], public) {
+	derived, err := signatures.Public(algorithm, key)
+	if err != nil || !bytes.Equal(derived, public) {
 		return nil, fmt.Errorf("release signing private key does not match the pinned publisher public key")
 	}
-	return ed25519.PrivateKey(key), nil
+	return key, nil
 }
 
 func main() {
@@ -70,10 +77,15 @@ func run() error {
 		return fmt.Errorf("usage: sign-helper-release.go --check | BINARY VERSION OS ARCH")
 	}
 	id := os.Getenv("KOMARI_RELEASE_SIGNING_KEY_ID")
-	key, err := loadSigningKey(os.Getenv("KOMARI_RELEASE_SIGNING_KEY"), id, "docs/release-signing-key.json")
+	publicPath := os.Getenv("KOMARI_RELEASE_SIGNING_PUBLIC_FILE")
+	if publicPath == "" {
+		publicPath = "docs/release-signing-key.json"
+	}
+	key, err := loadSigningKey(os.Getenv("KOMARI_RELEASE_SIGNING_KEY"), id, publicPath)
 	if err != nil {
 		return err
 	}
+	defer clear(key)
 	if checkOnly {
 		fmt.Println("Publisher signing configuration matches the pinned public key:", id)
 		return nil
@@ -108,7 +120,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	out, err := json.Marshal(hostops.ReleaseManifest{Payload: p, KeyID: id, Signature: ed25519.Sign(key, p)})
+	algorithm := signatures.MLDSA65
+	if len(key) == ed25519.PrivateKeySize {
+		algorithm = signatures.Ed25519
+	}
+	signature, err := signatures.Sign(algorithm, key, p)
+	if err != nil {
+		return err
+	}
+	out, err := json.Marshal(hostops.ReleaseManifest{Payload: p, KeyID: id, Signature: signature})
 	if err != nil {
 		return err
 	}

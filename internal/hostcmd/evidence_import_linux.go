@@ -3,7 +3,6 @@ package hostcmd
 import (
 	"connectrpc.com/connect"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/r11234567/komari-proto/diagnostics"
+	"github.com/r11234567/komari-proto/signatures"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"io"
@@ -45,11 +45,11 @@ func importEvidence(args []string, out io.Writer) error {
 		return e
 	}
 	key, e := base64.StdEncoding.DecodeString(*pub)
-	if e != nil || len(key) != 32 {
+	if e != nil || len(key) != diagnostics.PostQuantumPublicKeySize {
 		return diagnostics.ErrKey
 	}
 	verify, e := base64.StdEncoding.DecodeString(*receipt)
-	if e != nil || len(verify) != ed25519.PublicKeySize {
+	if e != nil || signatures.PublicAlgorithm(verify) != signatures.MLDSA65 {
 		return diagnostics.ErrReceipt
 	}
 	m, e := hostops.ReadManifest(*manifest)
@@ -67,6 +67,9 @@ func importEvidence(args []string, out io.Writer) error {
 	if e != nil {
 		return e
 	}
+	if p.identity.Algorithm() != signatures.MLDSA65 {
+		return errors.New("evidence import requires a post-quantum Agent enrollment")
+	}
 	node, e := uuid.Parse(t.AgentID)
 	if e != nil {
 		return e
@@ -83,11 +86,11 @@ func importEvidence(args []string, out io.Writer) error {
 	}
 	stream := uuid.New()
 	fmt.Fprintf(out, "Import %s: %d bytes (incomplete until manifest receipt)\n", stream, info.Size())
-	sender := connect.NewClient[wrapperspb.BytesValue, wrapperspb.BytesValue](p.client, strings.TrimRight(t.Endpoint, "/")+"/komari.diag.v1.SealedRecordService/Submit", connect.WithReadMaxBytes(4096))
+	sender := connect.NewClient[wrapperspb.BytesValue, wrapperspb.BytesValue](p.client, strings.TrimRight(t.Endpoint, "/")+"/komari.diag.v1.SealedRecordService/Submit", connect.WithReadMaxBytes(diagnostics.MaxReceiptSize))
 	seq := uint64(0)
 	send := func(payload []byte) error {
 		seq++
-		sealed, e := diagnostics.Seal(key, diagnostics.Header{Node: node, Stream: stream, Sequence: seq}, payload)
+		sealed, e := diagnostics.SealV2(key, diagnostics.Header{Node: node, Stream: stream, Sequence: seq}, payload)
 		if e != nil {
 			return e
 		}

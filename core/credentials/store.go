@@ -12,8 +12,6 @@
 package credentials
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +24,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 const (
@@ -48,14 +48,16 @@ type Identity struct {
 	// Endpoint is the control plane this identity belongs to. It is recorded
 	// so an Agent pointed at a different panel does not silently present
 	// credentials minted elsewhere.
-	Endpoint string `json:"endpoint"`
-	AgentID  string `json:"agent_id"`
+	Endpoint    string `json:"endpoint"`
+	AgentID     string `json:"agent_id"`
+	AgentCAFile string `json:"agent_ca_file,omitempty"`
 
-	// PrivateKey and PublicKey are the Agent's own Ed25519 keypair, base64
+	// PrivateKey and PublicKey are the Agent's own keypair, base64
 	// standard encoding. The private key never leaves this file.
-	PrivateKey string `json:"private_key"`
-	PublicKey  string `json:"public_key"`
-	KeyID      string `json:"key_id"`
+	PrivateKey   string                        `json:"private_key"`
+	PublicKey    string                        `json:"public_key"`
+	KeyID        string                        `json:"key_id"`
+	KeyAlgorithm securityv1.SignatureAlgorithm `json:"key_algorithm,omitempty"`
 
 	Generation            *uint64         `json:"credential_generation,omitempty"`
 	PendingRefresh        *RefreshAttempt `json:"pending_refresh,omitempty"`
@@ -158,7 +160,11 @@ func (s *Store) Identity() (Identity, bool) {
 // which is what lets the control plane bind credentials to this specific
 // machine rather than to whoever holds a token.
 func GenerateKeypair() (publicKey, privateKey, keyID string, err error) {
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	return GenerateKeypairFor(signatures.Ed25519)
+}
+
+func GenerateKeypairFor(algorithm securityv1.SignatureAlgorithm) (publicKey, privateKey, keyID string, err error) {
+	public, private, err := signatures.Generate(algorithm)
 	if err != nil {
 		return "", "", "", fmt.Errorf("generate agent key: %w", err)
 	}
@@ -170,15 +176,23 @@ func GenerateKeypair() (publicKey, privateKey, keyID string, err error) {
 }
 
 // SigningKey decodes the stored private key for signing.
-func (identity Identity) SigningKey() (ed25519.PrivateKey, error) {
+func (identity Identity) Algorithm() securityv1.SignatureAlgorithm {
+	if identity.KeyAlgorithm == 0 {
+		return signatures.Ed25519
+	}
+	return identity.KeyAlgorithm
+}
+
+func (identity Identity) SigningKey() ([]byte, error) {
 	raw, err := base64.StdEncoding.DecodeString(identity.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("decode agent private key: %w", err)
 	}
-	if len(raw) != ed25519.PrivateKeySize {
-		return nil, errors.New("stored agent private key has an unexpected size")
+	public, err := signatures.Public(identity.Algorithm(), raw)
+	if err != nil || (identity.PublicKey != "" && base64.StdEncoding.EncodeToString(public) != identity.PublicKey) {
+		return nil, errors.New("stored agent keypair is invalid")
 	}
-	return ed25519.PrivateKey(raw), nil
+	return raw, nil
 }
 
 // Save writes a complete identity, replacing whatever was stored.

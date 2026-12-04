@@ -11,7 +11,7 @@ const digest = data => createHash('sha256').update(data).digest('hex');
 
 // The Linux installer requires both components and their individual checksums
 // from one tag, even for an update or a metrics-only installation.
-function prepareSnapshotAssets(directory, version, publisher = JSON.parse(readFileSync(resolve(__dirname, '../../docs/release-signing-key.json'), 'utf8'))) {
+function prepareSnapshotAssets(directory, version, publisher = JSON.parse(process.env.KOMARI_RELEASE_SIGNING_PUBLIC_JSON || readFileSync(resolve(__dirname, '../../docs/release-signing-key.json'), 'utf8'))) {
   if (!/^Snapshot-\d{10}$/.test(version || '')) throw new Error('An exact Snapshot version is required');
   const names = readdirSync(directory);
   const required = linuxArchitectures.flatMap(arch =>
@@ -28,10 +28,16 @@ function prepareSnapshotAssets(directory, version, publisher = JSON.parse(readFi
       throw new Error(`Checksum mismatch or invalid sidecar: ${name}.sha256`);
     }
   }
-  if (publisher.algorithm !== 'Ed25519') throw new Error('Invalid publisher algorithm');
+  const profiles = {
+    'Ed25519': { keySize: 32, signatureSize: 64, prefix: '302a300506032b6570032100', type: 'ed25519' },
+    'ML-DSA-65': { keySize: 1952, signatureSize: 3309, prefix: '308207b2300b0609608648016503040312038207a100', type: 'ml-dsa-65' },
+  };
+  const profile = Object.hasOwn(profiles, publisher.algorithm) && profiles[publisher.algorithm];
+  if (!profile || !publisher.key_id) throw new Error('Invalid publisher algorithm or key ID');
   const rawKey = Buffer.from(publisher.public_key, 'base64');
-  if (rawKey.length !== 32) throw new Error('Invalid publisher public key');
-  const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), rawKey]), format: 'der', type: 'spki' });
+  if (rawKey.length !== profile.keySize) throw new Error('Invalid publisher public key');
+  const key = createPublicKey({ key: Buffer.concat([Buffer.from(profile.prefix, 'hex'), rawKey]), format: 'der', type: 'spki' });
+  if (key.asymmetricKeyType !== profile.type) throw new Error('Invalid publisher key type');
   const signedTargets = [
     ...linuxArchitectures.flatMap(arch => linuxComponents.map(component => ({ component, os: 'linux', arch }))),
     ...windowsArchitectures.map(arch => ({ component: 'komari-agent', os: 'windows', arch })),
@@ -45,7 +51,8 @@ function prepareSnapshotAssets(directory, version, publisher = JSON.parse(readFi
     if (!names.includes(name + '.release.json') || !lstatSync(file).isFile()) throw new Error(`Missing signed release metadata: ${name}`);
     const signed = JSON.parse(readFileSync(file, 'utf8'));
     const payload = Buffer.from(signed.payload, 'base64');
-    if (signed.key_id !== publisher.key_id || !verify(null, payload, key, Buffer.from(signed.signature, 'base64'))) throw new Error(`Untrusted release signature: ${name}`);
+    const signature = Buffer.from(signed.signature, 'base64');
+    if (signed.key_id !== publisher.key_id || signature.length !== profile.signatureSize || !verify(null, payload, key, signature)) throw new Error(`Untrusted release signature: ${name}`);
     const metadata = JSON.parse(payload.toString('utf8'));
     if (metadata.schema !== 'komari.release.v1' || metadata.component !== component || metadata.version !== version || metadata.os !== os || metadata.arch !== arch || metadata.sha256 !== digest(readFileSync(join(directory, name)))) throw new Error(`Release binding mismatch: ${name}`);
   }

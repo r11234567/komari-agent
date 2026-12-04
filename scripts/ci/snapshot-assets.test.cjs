@@ -10,11 +10,11 @@ const version = 'Snapshot-0000000000';
 const fixtureKeys = new Map();
 const prepareFixtureAssets = directory => prepareSnapshotAssets(directory, version, fixtureKeys.get(directory).publisher);
 
-function fixture(t) {
+function fixture(t, pq = false) {
   const directory = mkdtempSync(join(tmpdir(), 'komari-synthetic-snapshot-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const publisher = { algorithm: 'Ed25519', key_id: 'isolated-synthetic-publisher', public_key: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64') };
+  const { publicKey, privateKey } = generateKeyPairSync(pq ? 'ml-dsa-65' : 'ed25519');
+  const publisher = { algorithm: pq ? 'ML-DSA-65' : 'Ed25519', key_id: 'isolated-synthetic-publisher', public_key: publicKey.export({ type: 'spki', format: 'der' }).subarray(pq ? -1952 : -32).toString('base64') };
   fixtureKeys.set(directory, { publisher, privateKey });
   t.after(() => fixtureKeys.delete(directory));
   function addAsset(component, os, arch) {
@@ -42,6 +42,20 @@ function fixture(t) {
   }
   return directory;
 }
+
+test('ML-DSA publication verifies all artifacts and rejects classical publisher signatures', t => {
+  const directory = fixture(t, true);
+  const paths = prepareFixtureAssets(directory);
+  for (const component of ['komari-agent', 'komari-host', 'komari-agent-rescue']) {
+    assert.ok(paths.includes(join(directory, `${component}-linux-amd64.release.json`)));
+  }
+  const manifest = join(directory, 'komari-agent-linux-amd64.release.json');
+  const signed = JSON.parse(readFileSync(manifest, 'utf8'));
+  const { privateKey } = generateKeyPairSync('ed25519');
+  signed.signature = sign(null, Buffer.from(signed.payload, 'base64'), privateKey).toString('base64');
+  writeFileSync(manifest, JSON.stringify(signed));
+  assert.throws(() => prepareFixtureAssets(directory), /Untrusted release signature/);
+});
 
 test('publication inventory satisfies every Linux installer target and sha256sum', t => {
   const directory = fixture(t);
