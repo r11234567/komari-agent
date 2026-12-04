@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
@@ -38,13 +39,25 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 		result.Error = pluginjobv1.JobError_JOB_ERROR_TASK_UNSUPPORTED
 		return result
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	manifest := c.hostManifest
+	if manifest == nil {
+		return result
+	}
+	changes, watchErr := credentials.WatchLocalFiles(runCtx, manifest.ManifestPath,
+		hostops.TrustPath(manifest), manifest.HostPolicyFile, pluginprobe.PolicyPath(manifest))
 	if !approved() {
 		return result
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ticker := time.NewTicker(200 * time.Millisecond)
+	// File events cover changes and atomic replacement. A periodic full
+	// check also covers lost events and changes outside the watched directory.
+	interval := time.Second
+	if watchErr != nil {
+		interval = 200 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	finished := make(chan sandboxResult, 1)
 	go func() {
@@ -57,12 +70,12 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 			cancel()
 			<-finished
 			return pluginJobContextResult(result, ctx.Err())
-		case <-ticker.C:
-			if !approved() {
-				cancel()
-				<-finished
-				return result
+		case _, ok := <-changes:
+			if !ok {
+				changes = nil
+				ticker.Reset(200 * time.Millisecond)
 			}
+		case <-ticker.C:
 		case probe := <-finished:
 			if !approved() {
 				return result
@@ -82,6 +95,11 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 			}
 			result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED
 			result.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
+			return result
+		}
+		if !approved() {
+			cancel()
+			<-finished
 			return result
 		}
 	}

@@ -64,6 +64,7 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 		request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
 	}
 	c.authorize(request.Header())
+	request.Header().Set("Komari-Plugin-Lease-Mode", "sequential-v1")
 	stream, err := c.pluginJobs.LeasePluginJobs(ctx, request)
 	if err != nil {
 		return err
@@ -81,6 +82,7 @@ type pluginJobReceiver interface {
 func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust) error {
 	var active *pluginjobv1.PluginLease
 	var stop context.CancelFunc
+	var reporting <-chan struct{}
 	var done <-chan struct{}
 	defer func() {
 		if stop != nil {
@@ -91,7 +93,7 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 	for stream.Receive() {
 		select {
 		case <-done:
-			active, stop, done = nil, nil, nil
+			active, stop, reporting, done = nil, nil, nil, nil
 		default:
 		}
 		frame := stream.Msg()
@@ -114,8 +116,22 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 		}
 		wire := frame.GetLease()
 		lease := wire.GetLease()
-		if active != nil || lease == nil {
+		if lease == nil {
 			return errors.New("unexpected plugin lease frame")
+		}
+		if active != nil {
+			select {
+			case <-reporting:
+				// The panel may receive the old result and issue this lease
+				// before the Agent receives the report acknowledgement.
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			default:
+				return errors.New("unexpected plugin lease frame")
+			}
 		}
 		if err := validPluginLease(request, lease); err != nil {
 			return err
@@ -130,12 +146,14 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 			return err
 		}
 		runCtx, runStop := context.WithDeadline(ctx, lease.Deadline.AsTime())
+		executionStopped := make(chan struct{})
 		finished := make(chan struct{})
-		active, stop, done = lease, runStop, finished
+		active, stop, reporting, done = lease, runStop, executionStopped, finished
 		go func() {
 			defer close(finished)
-			defer runStop()
 			report := c.executePluginJob(runCtx, trust, lease)
+			runStop()
+			close(executionStopped)
 			report.AgentId, report.StreamChallenge = request.AgentId, request.StreamChallenge
 			report.JobId, report.LeaseId = lease.JobId, lease.LeaseId
 			if lease.Grant.TaskRef == nil {
