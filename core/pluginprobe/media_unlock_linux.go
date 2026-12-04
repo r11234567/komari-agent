@@ -22,6 +22,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -111,7 +112,12 @@ func checkMediaUnlock(parent context.Context, m *hostops.Manifest) error {
 }
 
 func runMediaUnlock(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {
-	params := lease.GetMediaUnlockProbe()
+	task, _ := pluginjob.ByGrant(lease.GetGrant())
+	value, valid := task.Parameters(lease)
+	params, _ := value.(*pluginjobv1.MediaUnlockProbeRequest)
+	if !valid || params == nil {
+		return nil, errors.New("invalid media unlock parameters")
+	}
 	result := &pluginjobv1.MediaUnlockProbeResult{ObservedAt: timestamppb.Now()}
 	families := []uint32{params.IpMode}
 	if params.IpMode == 0 {

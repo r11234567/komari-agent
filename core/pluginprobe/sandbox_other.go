@@ -9,9 +9,10 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 )
 
-func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjobv1.PluginTask) {
+func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
 	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 }
 

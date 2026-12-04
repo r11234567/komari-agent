@@ -44,10 +44,24 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 	challenge := make([]byte, 32)
 	rand.Read(challenge)
 	request := connect.NewRequest(&pluginjobv1.LeasePluginJobsRequest{
-		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge, SupportedTasks: supported,
+		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge,
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{},
 	})
+	for _, key := range supported {
+		task, known := pluginjob.ByKey(key)
+		if !known {
+			return errors.New("installed plugin probe has no registered wire schema")
+		}
+		request.Msg.Versioned.SupportedTasks = append(request.Msg.Versioned.SupportedTasks, key.Ref())
+		if task.ID != pluginjobv1.PluginTask_PLUGIN_TASK_UNSPECIFIED {
+			request.Msg.SupportedTasks = append(request.Msg.SupportedTasks, task.ID)
+		}
+	}
 	for _, grant := range grants {
-		request.Msg.Grants = append(request.Msg.Grants, grant.Proto())
+		if legacy := grant.Proto(false); legacy != nil {
+			request.Msg.Grants = append(request.Msg.Grants, legacy)
+		}
+		request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
 	}
 	c.authorize(request.Header())
 	stream, err := c.pluginJobs.LeasePluginJobs(ctx, request)
@@ -124,6 +138,9 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 			report := c.executePluginJob(runCtx, trust, lease)
 			report.AgentId, report.StreamChallenge = request.AgentId, request.StreamChallenge
 			report.JobId, report.LeaseId = lease.JobId, lease.LeaseId
+			if lease.Grant.TaskRef == nil {
+				report.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
+			}
 			c.reportPluginJob(ctx, report)
 		}()
 	}
@@ -135,7 +152,7 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 
 func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *pluginjobv1.PluginLease) error {
 	remaining := time.Until(lease.GetDeadline().AsTime())
-	task, known := pluginjob.ByID(lease.GetGrant().GetTask())
+	task, known := pluginjob.ByGrant(lease.GetGrant())
 	if !known || lease.GetDeadline() == nil || lease.Deadline.CheckValid() != nil ||
 		remaining <= 0 || remaining > task.Timeout+pluginLeaseClockSkew ||
 		lease.AgentId != request.AgentId || !bytes.Equal(lease.StreamChallenge, request.StreamChallenge) ||
@@ -144,7 +161,11 @@ func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *plugin
 		len(lease.ProtoReflect().GetUnknown()) != 0 {
 		return errors.New("invalid plugin lease binding, duration or task")
 	}
-	for _, grant := range request.Grants {
+	grants := request.Grants
+	if lease.Grant.TaskRef != nil {
+		grants = request.GetVersioned().GetGrants()
+	}
+	for _, grant := range grants {
 		if proto.Equal(grant, lease.Grant) {
 			return nil
 		}

@@ -14,7 +14,9 @@ import (
 )
 
 func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lease *pluginjobv1.PluginLease) *pluginjobv1.ReportPluginJobRequest {
-	result := &pluginjobv1.ReportPluginJobRequest{Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED}
+	result := &pluginjobv1.ReportPluginJobRequest{
+		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, Error: pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED,
+	}
 	approved := func() bool {
 		current, err := pluginprobe.HostTrust(c.hostManifest)
 		if err != nil || !reflect.DeepEqual(current, trust) {
@@ -31,8 +33,12 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 		}
 		return false
 	}
-	task, known := pluginjob.ByID(lease.GetGrant().GetTask())
-	if !known || !approved() {
+	task, known := pluginjob.ByGrant(lease.GetGrant())
+	if !known {
+		result.Error = pluginjobv1.JobError_JOB_ERROR_TASK_UNSUPPORTED
+		return result
+	}
+	if !approved() {
 		return result
 	}
 
@@ -64,11 +70,18 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 			if ctx.Err() != nil {
 				return pluginJobContextResult(result, ctx.Err())
 			}
-			if probe.err != nil || !task.SetResult(result, probe.value) {
+			if probe.err != nil {
 				result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
+				result.Error = pluginjobv1.JobError_JOB_ERROR_PROBE_FAILED
+				return result
+			}
+			if !task.SetWireResult(result, probe.value, lease.Grant.TaskRef != nil) {
+				result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
+				result.Error = pluginjobv1.JobError_JOB_ERROR_INVALID_RESULT
 				return result
 			}
 			result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_SUCCEEDED
+			result.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
 			return result
 		}
 	}
@@ -81,8 +94,10 @@ type sandboxResult struct {
 
 func pluginJobContextResult(result *pluginjobv1.ReportPluginJobRequest, err error) *pluginjobv1.ReportPluginJobRequest {
 	result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_CANCELLED
+	result.Error = pluginjobv1.JobError_JOB_ERROR_CANCELLED
 	if errors.Is(err, context.DeadlineExceeded) {
 		result.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_EXPIRED
+		result.Error = pluginjobv1.JobError_JOB_ERROR_DEADLINE_EXCEEDED
 	}
 	return result
 }

@@ -93,17 +93,18 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	pluginID := flags.String("plugin", "", "plugin short name")
 	digest := flags.String("sha256", "", "approved package SHA-256")
 	taskName := flags.String("task", "", "registered task name")
+	version := flags.Uint("version", 1, "task schema version")
 	revoke := flags.Bool("revoke", false, "revoke this package and task")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	task, ok := pluginjob.ByName(*taskName)
-	if flags.NArg() != 0 || *path == "" || !ok {
+	task, ok := pluginjob.ByKey(pluginjob.TaskKey{Name: *taskName, Version: uint32(*version)})
+	if flags.NArg() != 0 || *path == "" || uint64(*version) > uint64(^uint32(0)) || !ok {
 		return errors.New("provide --manifest, --plugin, --sha256 and a registered --task from a direct SSH session")
 	}
 	var id [16]byte
 	rand.Read(id[:])
-	grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, Task: task.ID, ID: hex.EncodeToString(id[:])}
+	grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, TaskName: task.Name, TaskVersion: task.Version, ID: hex.EncodeToString(id[:])}
 	if err := pluginprobe.ValidateGrant(grant); err != nil {
 		return err
 	}
@@ -115,7 +116,7 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · %s · revoke=%t\n", trust.AgentID, grant.PluginID, grant.SHA256, task.Name, *revoke); err != nil {
+	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · %s v%d · revoke=%t\n", trust.AgentID, grant.PluginID, grant.SHA256, task.Name, task.Version, *revoke); err != nil {
 		return err
 	}
 	if _, err := authenticate(true); err != nil {
@@ -135,14 +136,15 @@ func authorizePluginJob(args []string, out io.Writer) error {
 		return err
 	}
 	matches := func(prior pluginprobe.Grant) bool {
-		return prior.PluginID == grant.PluginID && prior.SHA256 == grant.SHA256 && prior.Task == grant.Task
+		priorTask, _ := prior.RegisteredTask()
+		return prior.PluginID == grant.PluginID && prior.SHA256 == grant.SHA256 && priorTask.Key() == task.Key()
 	}
 	policy.Grants = slices.DeleteFunc(policy.Grants, matches)
 	if !*revoke {
 		if len(policy.Grants) >= pluginprobe.MaxGrants {
 			return errors.New("too many local plugin approvals")
 		}
-		if err := pluginprobe.CheckTaskSandbox(context.Background(), m, task.ID); err != nil {
+		if err := pluginprobe.CheckTaskSandbox(context.Background(), m, task.Key()); err != nil {
 			return err
 		}
 		policy.Grants = append(policy.Grants, grant)

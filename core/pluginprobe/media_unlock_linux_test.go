@@ -67,7 +67,7 @@ func TestNativeMediaUnlockSandbox(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
 	defer cancel()
-	if err := CheckTaskSandbox(ctx, manifest, pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE); err != nil {
+	if err := CheckTaskSandbox(ctx, manifest, pluginjob.TaskKey{Name: "mediaUnlock.probe", Version: 1}); err != nil {
 		t.Fatal(err)
 	}
 	task, _ := pluginjob.ByName("mediaUnlock.probe")

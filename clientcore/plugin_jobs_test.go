@@ -16,9 +16,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	"github.com/komari-monitor/komari-agent/core/signing"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/pluginjob"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -95,7 +97,12 @@ func TestPluginLeaseSignaturePurposeAndPersistentReplayProtection(t *testing.T) 
 	trust := &hostops.Trust{AgentID: "node-a", PanelKeys: []credentials.PinnedKey{
 		{Algorithm: 1, KeyID: "panel", Value: base64.StdEncoding.EncodeToString(public)},
 	}}
-	lease := &pluginjobv1.PluginLease{AgentId: trust.AgentID, JobId: uuid.NewString(), Deadline: timestamppb.New(time.Now().Add(time.Minute))}
+	task, _ := pluginjob.ByName("mediaUnlock.probe")
+	lease := &pluginjobv1.PluginLease{AgentId: trust.AgentID, JobId: uuid.NewString(), Deadline: timestamppb.New(time.Now().Add(time.Minute)),
+		Grant: &pluginjobv1.PluginGrant{TaskRef: task.Key().Ref()}}
+	if err := task.DecodeParameters(lease, []byte(`{"groups":[11],"ipMode":4}`)); err != nil {
+		t.Fatal(err)
+	}
 	marshal := func(message proto.Message) []byte {
 		t.Helper()
 		data, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
@@ -124,11 +131,47 @@ func TestPluginLeaseSignaturePurposeAndPersistentReplayProtection(t *testing.T) 
 	if err := verifyPluginFrame(trust, envelope, changed, nonce, deadline); err == nil {
 		t.Fatal("lease signature accepted for altered job data")
 	}
+	changed = proto.CloneOf(lease)
+	if err := task.DecodeParameters(changed, []byte(`{"groups":[11],"ipMode":6}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPluginFrame(trust, envelope, changed, nonce, deadline); err == nil {
+		t.Fatal("lease signature accepted altered versioned parameters")
+	}
 	path := filepath.Join(t.TempDir(), "nonces.json")
 	if err := signing.NewReplayGuard(path).Consume(nonce, deadline); err != nil {
 		t.Fatal(err)
 	}
 	if err := signing.NewReplayGuard(path).Consume(nonce, deadline); err == nil {
 		t.Fatal("accepted plugin lease replay after restart")
+	}
+}
+
+func TestPluginVersionedLeaseRequiresExactTaskGrant(t *testing.T) {
+	task, _ := pluginjob.ByName("cpuSteal.sample")
+	legacy := pluginprobe.Grant{PluginID: "cpu-monitor", SHA256: strings.Repeat("a", 64), ID: strings.Repeat("b", 32), Task: task.ID}
+	grant := legacy.Proto(true)
+	request := &pluginjobv1.LeasePluginJobsRequest{
+		AgentId: "node-a", StreamChallenge: bytes.Repeat([]byte{8}, 32), Grants: []*pluginjobv1.PluginGrant{legacy.Proto(false)},
+		Versioned: &pluginjobv1.VersionedTaskCapabilities{Grants: []*pluginjobv1.PluginGrant{grant}},
+	}
+	lease := &pluginjobv1.PluginLease{
+		AgentId: request.AgentId, StreamChallenge: request.StreamChallenge, JobId: uuid.NewString(),
+		LeaseId: uuid.NewString(), Grant: grant, RuntimeGeneration: 1, Deadline: timestamppb.New(time.Now().Add(3 * time.Second)),
+	}
+	if err := task.DecodeParameters(lease, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := validPluginLease(request, lease); err != nil || !legacy.Matches(lease.Grant) {
+		t.Fatalf("legacy local approval did not authorize the same task version: %v", err)
+	}
+	changed := proto.CloneOf(lease)
+	changed.Grant.TaskRef.Version++
+	if err := validPluginLease(request, changed); err == nil || legacy.Matches(changed.Grant) {
+		t.Fatal("version 1 local approval accepted another task version")
+	}
+	request.Versioned.Grants = nil
+	if err := validPluginLease(request, lease); err == nil {
+		t.Fatal("accepted a versioned assignment absent from the stream's grants")
 	}
 }

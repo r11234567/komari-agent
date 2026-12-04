@@ -2,6 +2,7 @@ package pluginprobe
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,12 +65,19 @@ func ReadLocalPolicy(m *hostops.Manifest, trust *hostops.Trust) (LocalPolicy, er
 	if value.AgentID != trust.AgentID || value.Service != m.ServiceName || len(value.Grants) > MaxGrants {
 		return LocalPolicy{}, errors.New("plugin approvals do not belong to this installation")
 	}
-	seen := make(map[string]bool, len(value.Grants))
+	type approval struct {
+		plugin, digest string
+		task           pluginjob.TaskKey
+	}
+	seen := make(map[approval]bool, len(value.Grants))
+	ids := make(map[string]bool, len(value.Grants))
 	for _, grant := range value.Grants {
-		if err := ValidateGrant(grant); err != nil || seen[grant.ID] {
+		task, _ := grant.RegisteredTask()
+		key := approval{grant.PluginID, grant.SHA256, task.Key()}
+		if err := ValidateGrant(grant); err != nil || seen[key] || ids[grant.ID] {
 			return LocalPolicy{}, errors.New("invalid or duplicate plugin approval")
 		}
-		seen[grant.ID] = true
+		seen[key], ids[grant.ID] = true, true
 	}
 	return value, nil
 }
@@ -102,7 +110,7 @@ func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error)
 	return features, nil
 }
 
-func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjobv1.PluginTask) error {
+func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.TaskKey) error {
 	features, err := checkSandbox(ctx, m)
 	if err != nil {
 		return err
@@ -111,13 +119,13 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjobv1
 	if !ok || !slices.Contains(features, spec.feature) {
 		return errors.New("the trusted komari-host tool does not support this task")
 	}
-	if task == pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE {
-		return checkMediaUnlock(ctx, m)
+	if check := runners[task].check; check != nil {
+		return check(ctx, m)
 	}
 	return nil
 }
 
-func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjobv1.PluginTask) {
+func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
 		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 	}
@@ -133,17 +141,25 @@ func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availab
 	if err != nil {
 		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, nil, nil, nil
 	}
-	var supported []pluginjobv1.PluginTask
-	for task := range runners {
+	var supported []pluginjob.TaskKey
+	for task, runner := range runners {
 		if slices.Contains(features, sandboxSpecs[task].feature) {
-			if task == pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE && checkMediaUnlock(ctx, m) != nil {
+			if runner.check != nil && runner.check(ctx, m) != nil {
 				continue
 			}
 			supported = append(supported, task)
 		}
 	}
-	slices.Sort(supported)
-	grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool { return !slices.Contains(supported, grant.Task) })
+	slices.SortFunc(supported, func(a, b pluginjob.TaskKey) int {
+		if a.Name == b.Name {
+			return cmp.Compare(a.Version, b.Version)
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool {
+		task, _ := grant.RegisteredTask()
+		return !slices.Contains(supported, task.Key())
+	})
 	return pluginjobv1.Availability_AVAILABILITY_READY, trust, grants, supported
 }
 
@@ -210,22 +226,23 @@ var cpuMounts = []string{"--ro-bind", "/proc/stat", "/stat"}
 type taskRunner struct {
 	run   func(context.Context, *hostops.Manifest, *pluginjobv1.PluginLease) (proto.Message, error)
 	probe func(io.Writer) error
+	check func(context.Context, *hostops.Manifest) error
 }
 
-var runners = map[pluginjobv1.PluginTask]taskRunner{
-	pluginjobv1.PluginTask_PLUGIN_TASK_CPU_STEAL_SAMPLE: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
+var runners = map[pluginjob.TaskKey]taskRunner{
+	{Name: "cpuSteal.sample", Version: 1}: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
 		return runCPU(ctx, m)
 	}, probe: probeCPU},
-	pluginjobv1.PluginTask_PLUGIN_TASK_IPQA_READ_SNAPSHOT: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
+	{Name: "ipqa.readSnapshot", Version: 1}: {run: func(ctx context.Context, m *hostops.Manifest, _ *pluginjobv1.PluginLease) (proto.Message, error) {
 		return runIPQA(ctx, m)
 	}, probe: probeIPQA},
-	pluginjobv1.PluginTask_PLUGIN_TASK_MEDIA_UNLOCK_PROBE: {run: runMediaUnlock, probe: probeMediaUnlock},
+	{Name: "ipqa.readArchive", Version: 1}:  {run: runIPQAArchive, probe: probeIPQAArchive, check: checkIPQAArchive},
+	{Name: "mediaUnlock.probe", Version: 1}: {run: runMediaUnlock, probe: probeMediaUnlock, check: checkMediaUnlock},
 }
 
 func RunTask(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {
-	id := lease.GetGrant().GetTask()
-	task, registered := pluginjob.ByID(id)
-	runner, runnable := runners[id]
+	task, registered := pluginjob.ByGrant(lease.GetGrant())
+	runner, runnable := runners[task.Key()]
 	if !registered || !runnable || !task.HasParameters(lease) {
 		return nil, errors.New("unknown plugin task or mismatched parameters")
 	}
