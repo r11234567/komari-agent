@@ -42,24 +42,31 @@ class UnixInstallerTests(unittest.TestCase):
         resolver = "resolve_release_version() {" + between(SH, "resolve_release_version() {", "# Default values")
         manifest = "komari-agent-linux-amd64.release.json"
         host = "komari-host-linux-amd64.release.json"
+        pq_manifest = "komari-agent-linux-amd64.release.pq.json"
+        pq_host = "komari-host-linux-amd64.release.pq.json"
         releases = [
             {"tag_name": "1.2.91", "prerelease": False, "draft": False, "assets": [{"name": manifest}]},
             {"tag_name": "Snapshot-2611250102", "prerelease": True, "draft": False, "assets": [{"name": manifest}]},
             {"tag_name": "Snapshot-2611250101", "prerelease": True, "draft": False, "assets": [{"name": manifest}, {"name": host}]},
+            {"tag_name": "1.2.92", "prerelease": False, "draft": False, "assets": [{"name": pq_manifest}, {"name": host}]},
+            {"tag_name": "Snapshot-2611250103", "prerelease": True, "draft": False, "assets": [{"name": pq_manifest}, {"name": pq_host}]},
         ]
         interpreter = shlex.quote(Path(sys.executable).as_posix())
         script = (f'python3() {{ {interpreter} "$@"; }}; '
                   'curl() { cat; }; log_error() { echo "$1" >&2; }; ' + resolver +
-                  '\nresolve_release_version linux amd64 "$1" "$2"')
-        for requested, host_required, expected in [
-            ("", "true", "Snapshot-2611250101"),
-            ("", "false", "1.2.91"),
-            ("1.2.89", "true", "1.2.89"),
+                  '\nrelease_manifest_suffix="$3" resolve_release_version linux amd64 "$1" "$2"')
+        for requested, host_required, suffix, expected in [
+            ("", "true", ".release.json", "Snapshot-2611250101"),
+            ("", "false", ".release.json", "1.2.91"),
+            ("", "true", ".release.pq.json", "Snapshot-2611250103"),
+            ("", "false", ".release.pq.json", "1.2.92"),
+            ("1.2.89", "true", ".release.json", "1.2.89"),
         ]:
-            result = subprocess.run([BASH, "-c", script, "resolver", requested, host_required],
-                                    input=json.dumps(releases), text=True, capture_output=True, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), expected)
+            with self.subTest(requested=requested, host_required=host_required, suffix=suffix):
+                result = subprocess.run([BASH, "-c", script, "resolver", requested, host_required, suffix],
+                                        input=json.dumps(releases), text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
 
     def render(self, manager, extra=(), enrolled=False, running=True):
         temporary = tempfile.TemporaryDirectory()
@@ -215,11 +222,14 @@ $ServiceName = 'komari-test'
 $RuntimeIdentity = 'service-account'
 $KomariArgs = @('--credentials-file=custom credentials.json')
 $Stage = Join-Path '{escaped_tmp}' 'staging'
+$env:KOMARI_AGENT_PQ_CA = $null
+$env:KOMARI_RELEASE_PQ_PUBLIC_FILE = $null
 New-Item -ItemType Directory -Path $Stage, $InstallDir | Out-Null
+function Get-ReleaseOpenSSL {{ 'fixture-openssl' }}
 function Get-ReleaseVersion {{ 'test' }}
 """
             functions = "\n".join(ps_function(name) for name in ["Quote-Argument", "Join-Arguments", "Get-AgentOption"])
-            layout = "$Version = Get-ReleaseVersion" + between(PS, "$Version = Get-ReleaseVersion", "# Fail before stopping")
+            layout = "$AgentPath = Join-Path" + between(PS, "\n$AgentPath = Join-Path", "# Fail before stopping")
             manifest = "# Record the same state paths" + between(PS, "# Record the same state paths", "    if (-not $PreviousService)")
             output = self.run_ps(setup + functions + layout + manifest + '\nGet-Content $ServiceConfigPath -Raw\n')
             config = json.loads(output)
@@ -235,21 +245,26 @@ function Get-ReleaseVersion {{ 'test' }}
 $Arch = 'amd64'
 $InstallVersion = ''
 $ReleaseRepository = 'komari/test'
+$ReleaseManifestSuffix = '.release.json'
 function Invoke-RestMethod {
     param($Uri, $TimeoutSec)
-    $present = @(@{ name = 'komari-agent-windows-amd64.exe.release.json' })
+    $classic = @(@{ name = 'komari-agent-windows-amd64.exe.release.json' })
+    $postQuantum = @(@{ name = 'komari-agent-windows-amd64.exe.release.pq.json' })
     @(
         [PSCustomObject]@{tag_name='1.2.91'; prerelease=$false; draft=$false; assets=@()},
-        [PSCustomObject]@{tag_name='Snapshot-2611250103'; prerelease=$true; draft=$true; assets=$present},
-        [PSCustomObject]@{tag_name='Snapshot-2611250101'; prerelease=$true; draft=$false; assets=$present},
-        [PSCustomObject]@{tag_name='Snapshot-2611250102'; prerelease=$true; draft=$false; assets=$present}
+        [PSCustomObject]@{tag_name='1.2.90'; prerelease=$false; draft=$false; assets=$postQuantum},
+        [PSCustomObject]@{tag_name='Snapshot-2611250103'; prerelease=$true; draft=$true; assets=$classic},
+        [PSCustomObject]@{tag_name='Snapshot-2611250101'; prerelease=$true; draft=$false; assets=$classic},
+        [PSCustomObject]@{tag_name='Snapshot-2611250102'; prerelease=$true; draft=$false; assets=$classic}
     )
 }
+Get-ReleaseVersion
+$ReleaseManifestSuffix = '.release.pq.json'
 Get-ReleaseVersion
 $InstallVersion = '1.2.89'
 Get-ReleaseVersion
 """
-        self.assertEqual(self.run_ps(script).splitlines(), ["Snapshot-2611250102", "1.2.89"])
+        self.assertEqual(self.run_ps(script).splitlines(), ["Snapshot-2611250102", "1.2.90", "1.2.89"])
 
     def test_nssm_running_with_failed_child_is_rejected(self):
         function = ps_function("Start-ServiceAndWait")
@@ -273,7 +288,7 @@ catch {
         self.assertIn("rejected failed child", self.run_ps(script))
 
     def test_nssm_download_retries_then_verifies_archive(self):
-        function = "function Get-VerifiedNssm" + between(PS, "function Get-VerifiedNssm", "\n$Version = Get-ReleaseVersion")
+        function = "function Get-VerifiedNssm" + between(PS, "function Get-VerifiedNssm", "\n$AgentPath = Join-Path")
         script = function + r"""
 $ErrorActionPreference = 'Stop'
 $Arch = 'amd64'

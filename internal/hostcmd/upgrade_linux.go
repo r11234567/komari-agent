@@ -3,6 +3,7 @@
 package hostcmd
 
 import (
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,8 +13,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/rescue"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 // upgradeInstalledRescue updates an existing installation, never authorizes or
@@ -27,6 +30,9 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	agentHash := fs.String("agent-sha256", "", "Agent SHA256 from the selected release")
 	host := fs.String("host-artifact", "", "staged Host ELF")
 	hostHash := fs.String("host-sha256", "", "Host SHA256 from the selected release")
+	agentRelease := fs.String("agent-release-manifest", "", "publisher-signed Agent metadata (required for post-quantum upgrade)")
+	hostRelease := fs.String("host-release-manifest", "", "publisher-signed Host metadata (required for post-quantum upgrade)")
+	pqPublisher := fs.String("pq-publisher-file", "", "root-owned ML-DSA-65 publisher pin for upgrading a classic installation")
 	helper := fs.String("helper-artifact", "", "staged rescue ELF")
 	signature := fs.String("release-manifest", "", "publisher-signed rescue metadata")
 	version := fs.String("version", "", "exact target release tag")
@@ -77,7 +83,37 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err != nil {
 		return fmt.Errorf("Host preflight: %w", err)
 	}
-	helperBytes, payload, err := readHelper(t, *helper, *signature)
+	releaseAlgorithm, releaseKeys := t.Identity().Algorithm(), t.ReleaseKeys
+	if releaseAlgorithm == signatures.Ed25519 && *pqPublisher != "" {
+		publisher, err := readUpgradePublisher(*pqPublisher)
+		if err != nil {
+			return err
+		}
+		releaseAlgorithm, releaseKeys = signatures.MLDSA65, []credentials.PinnedKey{publisher}
+	}
+	if releaseAlgorithm == signatures.MLDSA65 {
+		for _, staged := range []struct {
+			component, manifest string
+			binary              []byte
+		}{{"komari-agent", *agentRelease, agentBytes}, {"komari-host", *hostRelease, hostBytes}} {
+			var signed hostops.ReleaseManifest
+			if err := hostops.ReadJSON(staged.manifest, &signed, true); err != nil {
+				return fmt.Errorf("read %s signed release metadata: %w", staged.component, err)
+			}
+			payload, err := hostops.VerifyComponentReleaseWithPublisher(releaseAlgorithm, releaseKeys, signed, staged.binary, staged.component)
+			if err != nil {
+				return fmt.Errorf("verify %s signed release metadata: %w", staged.component, err)
+			}
+			if payload.Version != *version {
+				return fmt.Errorf("%s signed release has version %s, expected %s", staged.component, payload.Version, *version)
+			}
+		}
+	}
+	helperBytes, signedHelper, err := readStagedHelper(*helper, *signature)
+	if err != nil {
+		return fmt.Errorf("rescue preflight; installed programs unchanged: %w", err)
+	}
+	payload, err := hostops.VerifyComponentReleaseWithPublisher(releaseAlgorithm, releaseKeys, signedHelper, helperBytes, "komari-agent-rescue")
 	if err != nil {
 		return fmt.Errorf("rescue preflight; installed programs unchanged: %w", err)
 	}
@@ -240,6 +276,9 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 		}
 	}
 	cfg.Version = *version
+	if t.AgentCAFile != "" {
+		cfg.UsePostQuantumEndpoint(t.Endpoint)
+	}
 	if err = hostops.WriteJSON(helperConfig(m), cfg, modes[3]); err != nil {
 		return err
 	}
@@ -263,6 +302,22 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	}
 	_, err = fmt.Fprintf(out, "Agent, Host and installed rescue upgraded to %s; identities, authorization, credentials and previous active/stopped states retained.\n", *version)
 	return err
+}
+
+func readUpgradePublisher(path string) (credentials.PinnedKey, error) {
+	var metadata struct {
+		KeyID     string `json:"key_id"`
+		Algorithm string `json:"algorithm"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := hostops.ReadJSON(path, &metadata, true); err != nil {
+		return credentials.PinnedKey{}, fmt.Errorf("read the root-owned migration publisher pin: %w", err)
+	}
+	public, err := base64.StdEncoding.DecodeString(metadata.PublicKey)
+	if err != nil || metadata.KeyID == "" || metadata.Algorithm != "ML-DSA-65" || signatures.PublicAlgorithm(public) != signatures.MLDSA65 {
+		return credentials.PinnedKey{}, errors.New("migration publisher pin must identify an ML-DSA-65 public key")
+	}
+	return credentials.PinnedKey{KeyID: metadata.KeyID, Algorithm: int32(signatures.MLDSA65), Value: metadata.PublicKey}, nil
 }
 
 func verifyUpgradeService(unit, executable string) error {

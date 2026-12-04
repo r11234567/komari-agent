@@ -39,14 +39,18 @@ func newPanel(m *hostops.Manifest, t *hostops.Trust) (*panel, error) {
 	if err = json.Unmarshal(b, &id); err != nil {
 		return nil, errors.New("invalid enrolled credentials")
 	}
-	if id.AgentID != t.AgentID || id.Endpoint != t.Endpoint || id.AccessToken == "" {
+	if id.AgentID != t.AgentID || id.Endpoint != t.Endpoint || id.AccessToken == "" || id.Algorithm() != t.Identity().Algorithm() {
 		return nil, errors.New("credentials do not match independently pinned host identity/endpoint; refresh login as the daemon account")
 	}
 	id.Endpoint = t.Endpoint
 	id.ControlPlaneKeys = t.PanelKeys
-	id.PolicyAlgorithms = []int32{1}
+	id.PolicyAlgorithms = t.Identity().PolicyAlgorithms
 	id.PolicyMinimumSignatures = 1
 	base := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("host RPC redirects are forbidden") }}
+	base, err = t.PanelHTTPClient(base)
+	if err != nil {
+		return nil, err
+	}
 	h := requestheaders.WrapWithStaticDPoP(base, id)
 	h.CheckRedirect = base.CheckRedirect
 	return &panel{client: h, trust: t, identity: id, access: a, host: hostconnect.NewHostServiceClient(h, t.Endpoint, connect.WithReadMaxBytes(1<<20)), privileged: configconnect.NewPrivilegedDeliveryServiceClient(h, t.Endpoint, connect.WithReadMaxBytes(1<<20))}, nil

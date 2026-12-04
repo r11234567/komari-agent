@@ -4,11 +4,19 @@ package clientcore
 
 import (
 	"context"
+	"crypto/mldsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -17,6 +25,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/creack/pty"
+	"github.com/r11234567/komari-proto/agenttransport"
 	websshv1 "github.com/r11234567/komari-proto/gen/go/komari/webssh/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/webssh/v1/websshv1connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -142,6 +151,11 @@ func (c *observedTerminalConnection) Receive() (*websshv1.AttachSessionResponse,
 }
 
 func TestActualPTYResumesAfterHTTP2ConnectionIsSevered(t *testing.T) {
+	t.Run("classic", func(t *testing.T) { testActualPTYResumes(t, false) })
+	t.Run("post-quantum", func(t *testing.T) { testActualPTYResumes(t, true) })
+}
+
+func testActualPTYResumes(t *testing.T, postQuantum bool) {
 	dir := t.TempDir()
 	cmd := exec.Command("/bin/sh", "-i")
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir, "TERM=xterm-256color"}
@@ -157,9 +171,20 @@ func TestActualPTYResumesAfterHTTP2ConnectionIsSevered(t *testing.T) {
 	mux.Handle(path, handler)
 	server := httptest.NewUnstartedServer(mux)
 	server.EnableHTTP2 = true
+	var caFile string
+	if postQuantum {
+		server.TLS, caFile = terminalTestTLS(t)
+	}
 	server.StartTLS()
 	defer server.Close()
-	client := websshv1connect.NewWebSSHServiceClient(server.Client(), server.URL)
+	httpClient := server.Client()
+	if postQuantum {
+		httpClient, err = agenttransport.NewClient(nil, server.URL, caFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := websshv1connect.NewWebSSHServiceClient(httpClient, server.URL)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	transportErrors := make(chan error, 16)
@@ -225,4 +250,43 @@ func TestActualPTYResumesAfterHTTP2ConnectionIsSevered(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("real-wire PTY cleanup stuck")
 	}
+}
+
+func terminalTestTLS(t *testing.T) (*tls.Config, string) {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+	}
+	cert, err := x509.CreateCertificate(nil, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "key.pem")
+	for _, file := range []struct {
+		path, kind string
+		der        []byte
+	}{
+		{certPath, "CERTIFICATE", cert},
+		{keyPath, "PRIVATE KEY", keyDER},
+	} {
+		if err := os.WriteFile(file.path, pem.EncodeToMemory(&pem.Block{Type: file.kind, Bytes: file.der}), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := agenttransport.LoadServerConfig(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, certPath
 }

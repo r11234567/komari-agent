@@ -8,14 +8,20 @@ const { basename, join } = require('node:path');
 const { prepareSnapshotAssets, linuxArchitectures, windowsArchitectures, darwinArchitectures, freeBSDArchitectures } = require('./snapshot-assets.cjs');
 const version = 'Snapshot-0000000000';
 const fixtureKeys = new Map();
-const prepareFixtureAssets = directory => prepareSnapshotAssets(directory, version, fixtureKeys.get(directory).publisher);
+const prepareFixtureAssets = directory => prepareSnapshotAssets(directory, version);
 
-function fixture(t) {
+function fixture(t, pq = false) {
   const directory = mkdtempSync(join(tmpdir(), 'komari-synthetic-snapshot-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const publisher = { algorithm: 'Ed25519', key_id: 'isolated-synthetic-publisher', public_key: publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64') };
-  fixtureKeys.set(directory, { publisher, privateKey });
+  const signing = [{ type: 'ed25519', label: 'Ed25519', size: 32, suffix: '', pin: 'release-signing-key.json' }];
+  if (pq) signing.push({ type: 'ml-dsa-65', label: 'ML-DSA-65', size: 1952, suffix: '.pq', pin: 'release-signing-key-pq.json' });
+  const publishers = signing.map(profile => {
+    const { publicKey, privateKey } = generateKeyPairSync(profile.type);
+    const publisher = { algorithm: profile.label, key_id: `isolated-${profile.type}-publisher`, public_key: publicKey.export({ type: 'spki', format: 'der' }).subarray(-profile.size).toString('base64') };
+    writeFileSync(join(directory, profile.pin), JSON.stringify(publisher));
+    return { profile, publisher, privateKey };
+  });
+  fixtureKeys.set(directory, publishers[0]);
   t.after(() => fixtureKeys.delete(directory));
   function addAsset(component, os, arch) {
     const name = `${component}-${os}-${arch}${os === 'windows' ? '.exe' : ''}`;
@@ -24,7 +30,9 @@ function fixture(t) {
     writeFileSync(join(directory, name), content);
     writeFileSync(join(directory, name + '.sha256'), `${sha256}  ${name}\n`);
     const payload = Buffer.from(JSON.stringify({ schema: 'komari.release.v1', component, version, os, arch, sha256 }));
-    writeFileSync(join(directory, name + '.release.json'), JSON.stringify({ payload: payload.toString('base64'), key_id: publisher.key_id, signature: sign(null, payload, privateKey).toString('base64') }));
+    for (const { profile, publisher, privateKey } of publishers) {
+      writeFileSync(join(directory, name + `.release${profile.suffix}.json`), JSON.stringify({ payload: payload.toString('base64'), key_id: publisher.key_id, signature: sign(null, payload, privateKey).toString('base64') }));
+    }
   }
   for (const arch of linuxArchitectures) {
     for (const component of ['komari-agent', 'komari-host', 'komari-agent-rescue']) {
@@ -42,6 +50,23 @@ function fixture(t) {
   }
   return directory;
 }
+
+test('ML-DSA publication verifies all artifacts and rejects classical publisher signatures', t => {
+  const directory = fixture(t, true);
+  const paths = prepareFixtureAssets(directory);
+  for (const component of ['komari-agent', 'komari-host', 'komari-agent-rescue']) {
+    assert.ok(paths.includes(join(directory, `${component}-linux-amd64.release.json`)));
+    assert.ok(paths.includes(join(directory, `${component}-linux-amd64.release.pq.json`)));
+  }
+  assert.ok(paths.includes(join(directory, 'release-signing-key.json')));
+  assert.ok(paths.includes(join(directory, 'release-signing-key-pq.json')));
+  const manifest = join(directory, 'komari-agent-linux-amd64.release.pq.json');
+  const signed = JSON.parse(readFileSync(manifest, 'utf8'));
+  const { privateKey } = generateKeyPairSync('ed25519');
+  signed.signature = sign(null, Buffer.from(signed.payload, 'base64'), privateKey).toString('base64');
+  writeFileSync(manifest, JSON.stringify(signed));
+  assert.throws(() => prepareFixtureAssets(directory), /Untrusted release signature/);
+});
 
 test('publication inventory satisfies every Linux installer target and sha256sum', t => {
   const directory = fixture(t);

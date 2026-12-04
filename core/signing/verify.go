@@ -14,7 +14,6 @@
 package signing
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -81,7 +81,9 @@ func New(identity credentials.Identity, replay *ReplayGuard) *Verifier {
 	// A bundle that arrived without an explicit algorithm list still has to
 	// mean something. Ed25519 is what enrollment pins today, so defaulting to
 	// it keeps an older bundle working without widening what is accepted.
-	if len(policy.AcceptedAlgorithms) == 0 {
+	if identity.Algorithm() == signatures.MLDSA65 {
+		policy.AcceptedAlgorithms = []int32{int32(signatures.MLDSA65)}
+	} else if len(policy.AcceptedAlgorithms) == 0 {
 		policy.AcceptedAlgorithms = []int32{int32(securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519)}
 	}
 	return &Verifier{
@@ -264,11 +266,8 @@ func (v *Verifier) checkBinding(instruction *securityv1.SignedInstruction, now t
 
 func verifyOne(algorithm int32, key, payload, signature []byte) bool {
 	switch securityv1.SignatureAlgorithm(algorithm) {
-	case securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519:
-		if len(key) != ed25519.PublicKeySize {
-			return false
-		}
-		return ed25519.Verify(ed25519.PublicKey(key), payload, signature)
+	case signatures.Ed25519, signatures.MLDSA65:
+		return signatures.Verify(securityv1.SignatureAlgorithm(algorithm), key, payload, signature)
 
 	default:
 		// Any unrecognized or reserved algorithm value never counts as verified.

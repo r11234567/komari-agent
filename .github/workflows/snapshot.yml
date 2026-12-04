@@ -60,13 +60,22 @@ jobs:
         env:
           KOMARI_RELEASE_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_SIGNING_KEY }}
           KOMARI_RELEASE_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_SIGNING_KEY_ID }}
-        run: bash scripts/ci/run-audit-check.sh snapshot-signing-preflight go run scripts/sign-helper-release.go --check
+          KOMARI_RELEASE_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_SIGNING_PUBLIC_JSON }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_PQ_SIGNING_KEY }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON }}
+        run: bash scripts/ci/run-audit-check.sh snapshot-signing-preflight go run scripts/sign-helper-release.go --check publisher-pins
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: snapshot-preflight-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-publisher-pins
+          path: publisher-pins/
+          if-no-files-found: error
 
   prepare:
     needs: validate-ref
@@ -110,6 +119,10 @@ jobs:
           RELEASE_OS: ${{ matrix.goos }}
           KOMARI_RELEASE_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_SIGNING_KEY }}
           KOMARI_RELEASE_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_SIGNING_PUBLIC_JSON }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_PQ_SIGNING_KEY }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON }}
           SNAPSHOT_VERSION: ${{ needs.prepare.outputs.version }}
           TARGET_ARCHES: ${{ matrix.arches }}
         run: |-
@@ -205,6 +218,10 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-publisher-pins
+          path: artifacts
       - name: Verify Linux installer assets and generate publication inventory
         env:
           SNAPSHOT_VERSION: ${{ needs.prepare.outputs.version }}

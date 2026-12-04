@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 func fetchHelper(args []string, out io.Writer) error {
@@ -117,7 +118,11 @@ func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, c
 		}
 		return b, err
 	}
-	metadata, err := download(base+".release.json", 1<<20)
+	manifestSuffix := ".release.json"
+	if trust.Identity().Algorithm() == signatures.MLDSA65 {
+		manifestSuffix = ".release.pq.json"
+	}
+	metadata, err := download(base+manifestSuffix, 16<<10)
 	if err != nil {
 		return nil, signed, payload, err
 	}
@@ -166,33 +171,40 @@ func cacheHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust,
 }
 
 func readHelper(trust *hostops.Trust, artifact, release string) ([]byte, hostops.ReleasePayload, error) {
-	var payload hostops.ReleasePayload
-	var signed hostops.ReleaseManifest
-	if err := hostops.ReadJSON(release, &signed, true); err != nil {
+	binary, signed, err := readStagedHelper(artifact, release)
+	if err != nil {
+		return nil, hostops.ReleasePayload{}, err
+	}
+	payload, err := hostops.VerifyRelease(trust, signed, binary)
+	if err != nil {
 		return nil, payload, err
 	}
+	return binary, payload, nil
+}
+
+func readStagedHelper(artifact, release string) ([]byte, hostops.ReleaseManifest, error) {
+	var signed hostops.ReleaseManifest
+	if err := hostops.ReadJSON(release, &signed, true); err != nil {
+		return nil, signed, err
+	}
 	if err := hostops.TrustedPath(artifact); err != nil {
-		return nil, payload, err
+		return nil, signed, err
 	}
 	st, err := os.Stat(artifact)
 	if err != nil {
-		return nil, payload, err
+		return nil, signed, err
 	}
 	if st.Size() > 256<<20 || !st.Mode().IsRegular() {
-		return nil, payload, errors.New("invalid helper artifact")
+		return nil, signed, errors.New("invalid helper artifact")
 	}
 	binary, err := os.ReadFile(artifact)
 	if err != nil {
-		return nil, payload, err
-	}
-	payload, err = hostops.VerifyRelease(trust, signed, binary)
-	if err != nil {
-		return nil, payload, err
+		return nil, signed, err
 	}
 	if len(binary) < 4 || string(binary[:4]) != "\x7fELF" {
-		return nil, payload, errors.New("Linux helper must be ELF")
+		return nil, signed, errors.New("Linux helper must be ELF")
 	}
-	return binary, payload, nil
+	return binary, signed, nil
 }
 
 func prepareHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust, artifact, release, version string, client *http.Client, out io.Writer) ([]byte, string, error) {

@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,6 +26,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	hostv1 "github.com/r11234567/komari-proto/gen/go/komari/host/v1"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 type releaseTransport func(*http.Request) (*http.Response, error)
@@ -108,6 +111,55 @@ func TestRescueDownloadVerifiesFixedPublisherAndSignature(t *testing.T) {
 				t.Fatal("unavailable release accepted")
 			}
 		})
+	}
+}
+
+func TestPostQuantumRescueDownloadSelectsOnlyItsPublisherManifest(t *testing.T) {
+	public, private, err := signatures.Generate(signatures.MLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := []byte("\x7fELF synthetic helper")
+	digest := sha256.Sum256(binary)
+	payload, err := json.Marshal(hostops.ReleasePayload{
+		Schema: "komari.release.v1", Component: "komari-agent-rescue", Version: "ci-stage6",
+		OS: runtime.GOOS, Arch: runtime.GOARCH, SHA256: hex.EncodeToString(digest[:]),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := signatures.Sign(signatures.MLDSA65, private, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const keyID = "isolated-pq-publisher"
+	metadata, err := json.Marshal(hostops.ReleaseManifest{KeyID: keyID, Payload: payload, Signature: signature})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := &hostops.Trust{AgentCAFile: "/etc/unused-test-ca", ReleaseKeys: []credentials.PinnedKey{
+		{Algorithm: int32(signatures.MLDSA65), KeyID: keyID, Value: base64.StdEncoding.EncodeToString(public)},
+	}}
+	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
+		calls := 0
+		client := &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			data, code := binary, http.StatusOK
+			if calls == 1 {
+				if !strings.HasSuffix(r.URL.Path, ".release.pq.json") {
+					t.Errorf("PQ Host requested a different manifest: %s", r.URL.Path)
+				}
+				data, code = metadata, status
+			}
+			return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewReader(data))}, nil
+		})}
+		got, _, _, err := downloadHelper(t.Context(), trust, "ci-stage6", client)
+		if status == http.StatusOK && (err != nil || calls != 2 || !bytes.Equal(got, binary)) {
+			t.Fatalf("PQ download: calls=%d err=%v", calls, err)
+		}
+		if status == http.StatusNotFound && (err == nil || calls != 1) {
+			t.Fatalf("missing PQ profile: calls=%d err=%v", calls, err)
+		}
 	}
 }
 

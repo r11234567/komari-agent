@@ -146,6 +146,13 @@ func (s *Store) State() State {
 	return s.state.clone()
 }
 
+// ResetForReenrollment returns the local privilege track to its unapproved baseline.
+func (s *Store) ResetForReenrollment() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(State{})
+}
+
 // Active reports the settings in force.
 func (s *Store) Active() Settings {
 	s.mu.RLock()

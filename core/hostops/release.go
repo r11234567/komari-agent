@@ -1,7 +1,6 @@
 package hostops
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -9,6 +8,10 @@ import (
 	"errors"
 	"runtime"
 	"time"
+
+	"github.com/komari-monitor/komari-agent/core/credentials"
+	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 // ReleaseManifest is detached from the panel approval. The publisher signs
@@ -28,11 +31,22 @@ type ReleasePayload struct {
 }
 
 func VerifyRelease(t *Trust, m ReleaseManifest, binary []byte) (ReleasePayload, error) {
+	return VerifyComponentRelease(t, m, binary, "komari-agent-rescue")
+}
+
+func VerifyComponentRelease(t *Trust, m ReleaseManifest, binary []byte, component string) (ReleasePayload, error) {
+	return VerifyComponentReleaseWithPublisher(t.Identity().Algorithm(), t.ReleaseKeys, m, binary, component)
+}
+
+// VerifyComponentReleaseWithPublisher allows the privileged installer to check
+// a new publisher independently of the node's current transport profile.
+func VerifyComponentReleaseWithPublisher(algorithm securityv1.SignatureAlgorithm, keys []credentials.PinnedKey, m ReleaseManifest, binary []byte, component string) (ReleasePayload, error) {
 	var p ReleasePayload
 	ok := false
-	for _, k := range t.ReleaseKeys {
+	now := time.Now()
+	for _, k := range keys {
 		key, err := base64.StdEncoding.DecodeString(k.Value)
-		if err == nil && len(key) == ed25519.PublicKeySize && k.Algorithm == 1 && k.KeyID == m.KeyID && !k.NotBefore.After(time.Now()) && (k.NotAfter == nil || time.Now().Before(*k.NotAfter)) && ed25519.Verify(key, m.Payload, m.Signature) {
+		if err == nil && k.Algorithm == int32(algorithm) && k.KeyID == m.KeyID && !k.NotBefore.After(now) && (k.NotAfter == nil || now.Before(*k.NotAfter)) && signatures.Verify(algorithm, key, m.Payload, m.Signature) {
 			ok = true
 		}
 	}
@@ -43,7 +57,7 @@ func VerifyRelease(t *Trust, m ReleaseManifest, binary []byte) (ReleasePayload, 
 		return p, err
 	}
 	canonical, err := json.Marshal(p)
-	if err != nil || string(canonical) != string(m.Payload) || p.Schema != "komari.release.v1" || p.Component != "komari-agent-rescue" || p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
+	if err != nil || string(canonical) != string(m.Payload) || p.Schema != "komari.release.v1" || p.Component != component || p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
 		return p, errors.New("helper release platform, component or canonical schema mismatch")
 	}
 	hash := sha256.Sum256(binary)
