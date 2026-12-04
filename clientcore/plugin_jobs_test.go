@@ -2,9 +2,12 @@ package clientcore
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +22,34 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+type pluginJobTestTransport func(*http.Request) (*http.Response, error)
+
+func (f pluginJobTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestPluginStreamPreservesExecutionTimeBeyondIdleLeaseRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	parentDeadline, _ := ctx.Deadline()
+	client := &Client{agentID: "node-fixture"}
+	called := make(chan time.Time, 1)
+	newPluginJobClient(client, &http.Client{Transport: pluginJobTestTransport(func(req *http.Request) (*http.Response, error) {
+		deadline, _ := req.Context().Deadline()
+		called <- deadline
+		return nil, errors.New("fixture transport closed")
+	})}, "https://plugin-test.invalid")
+	if err := client.pluginJobStream(ctx); err == nil {
+		t.Fatal("expected fixture to close the stream")
+	}
+	select {
+	case deadline := <-called:
+		if !deadline.Equal(parentDeadline) {
+			t.Fatalf("plugin stream shortened the parent deadline from %v to %v", parentDeadline, deadline)
+		}
+	default:
+		t.Fatal("plugin service request did not reach the transport")
+	}
+}
 
 func TestPluginLeaseRequiresExactLocalGrantAndTarget(t *testing.T) {
 	grant := &pluginjobv1.PluginGrant{PluginId: "cpu-monitor", PackageSha256: strings.Repeat("a", 64),

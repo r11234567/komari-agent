@@ -137,7 +137,11 @@ func runMediaUnlock(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1
 		result.Services = append(result.Services, family.services...)
 	}
 	if len(result.Services) == 0 {
-		return nil, errors.Join(all[0].err, errors.New("media unlock probe reported no service results"))
+		errs := []error{errors.New("media unlock probe reported no service results")}
+		for _, family := range all {
+			errs = append(errs, family.err)
+		}
+		return nil, errors.Join(errs...)
 	}
 	return result, nil
 }

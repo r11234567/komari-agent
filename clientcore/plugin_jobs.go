@@ -34,7 +34,7 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 }
 
 func (c *Client) pluginJobStream(parent context.Context) error {
-	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	availability, trust, grants, supported := pluginprobe.Availability(ctx, c.hostManifest)
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {

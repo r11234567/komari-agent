@@ -55,6 +55,7 @@ func startMediaUnlockBroker(parent context.Context, hosts map[string]struct{}, f
 	}
 	cleanup := func() {
 		_ = listener.Close()
+		_ = os.Remove(path)
 		_ = os.Remove(dir)
 	}
 	// Bubblewrap resolves the inherited path descriptor as the sandbox user.
