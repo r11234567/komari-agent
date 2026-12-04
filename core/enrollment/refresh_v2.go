@@ -2,6 +2,8 @@ package enrollment
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,7 +16,6 @@ import (
 	"github.com/komari-monitor/komari-agent/core/signing"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
-	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,16 +43,19 @@ func signRefreshV2(identity credentials.Identity) (*securityv1.SignedEnvelope, e
 	if _, err := uuid.Parse(identity.PendingRefresh.RequestID); err != nil {
 		return nil, errors.New("invalid pending refresh ID")
 	}
-	key, err := identity.SigningKey()
+	signer, _, err := identity.Signer()
 	if err != nil {
 		return nil, err
+	}
+	if ed, ok := signer.(ed25519.PrivateKey); ok {
+		defer clear(ed)
 	}
 	payload, err := json.Marshal(refreshV2Request{Protocol: 2, AgentID: identity.AgentID, RefreshToken: identity.RefreshToken, RequestID: identity.PendingRefresh.RequestID, Generation: identity.Generation, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Nonce: uuid.NewString()})
 	if err != nil {
 		return nil, err
 	}
 	algorithm := identity.Algorithm()
-	signature, err := signatures.Sign(algorithm, key, payload)
+	signature, err := signer.Sign(nil, payload, crypto.Hash(0))
 	if err != nil {
 		return nil, err
 	}

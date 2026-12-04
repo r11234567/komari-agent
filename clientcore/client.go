@@ -1488,6 +1488,10 @@ func (c *Client) applyDesiredConfig(parent context.Context, desired *configv1.De
 }
 
 func (c *Client) authorize(headers http.Header) {
+	if identity, ok := c.identity(); ok && identity.Algorithm() == signatures.MLDSA65 {
+		requestheaders.ApplyAgentAuthentication(headers, c.tokenValue(), "", "")
+		return
+	}
 	requestheaders.ApplyAgentAuthentication(headers, c.tokenValue(), flags_pkg.GlobalConfig.CFAccessClientID, flags_pkg.GlobalConfig.CFAccessClientSecret)
 }
 

@@ -48,7 +48,7 @@ func (h *Helper) checkAuthorization(parent context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
 	defer cancel()
-	base, err := h.hostTrust.PanelHTTPClient(&http.Client{Timeout: 30 * time.Second})
+	base, err := h.authorizationClientBase()
 	if err != nil {
 		return err
 	}
@@ -90,16 +90,37 @@ var authorizationWatchTransport = func() *http.Transport {
 
 // A response stream has no HTTP total deadline: signed-heartbeat freshness
 // and the watch context bound its lifetime. Unary RPCs retain their timeout.
-func newAuthorizationWatchClient(trust *hostops.Trust, id credentials.Identity, nonces *requestheaders.NonceStore) (*http.Client, error) {
-	base, err := trust.PanelHTTPClient(&http.Client{Transport: authorizationWatchTransport})
-	if err != nil {
-		return nil, err
+func authorizationClientBase(trust *hostops.Trust) (*http.Client, error) {
+	return trust.PanelHTTPClient(&http.Client{Transport: authorizationWatchTransport})
+}
+
+func (h *Helper) authorizationClientBase() (*http.Client, error) {
+	h.authorizationMu.Lock()
+	defer h.authorizationMu.Unlock()
+	if h.authorizationBase == nil {
+		client, err := authorizationClientBase(h.hostTrust)
+		if err != nil {
+			return nil, err
+		}
+		h.authorizationBase = client
 	}
+	return h.authorizationBase, nil
+}
+
+func (h *Helper) closeAuthorizationConnections() {
+	h.authorizationMu.Lock()
+	defer h.authorizationMu.Unlock()
+	if h.authorizationBase != nil && h.hostTrust.AgentCAFile != "" {
+		h.authorizationBase.CloseIdleConnections()
+	}
+}
+
+func newAuthorizationWatchClient(base *http.Client, id credentials.Identity, nonces *requestheaders.NonceStore) *http.Client {
 	client := requestheaders.WithNonceBootstrap(requestheaders.WrapWithDPoPAndNonces(base, func() (credentials.Identity, bool) {
 		return id, true
 	}, func() string { return id.AccessToken }, nil, nonces))
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("helper redirects forbidden") }
-	return client, nil
+	return client
 }
 
 type authorizationFrame struct {
@@ -300,11 +321,12 @@ func (h *Helper) watchAuthorization(ctx context.Context) {
 				streamCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 				cancelStream = cancel
 				connectedToken = id.AccessToken
-				client, err := newAuthorizationWatchClient(h.hostTrust, id, nonces)
+				base, err := h.authorizationClientBase()
 				if err != nil {
 					disconnect(now, err)
 					continue
 				}
+				client := newAuthorizationWatchClient(base, id, nonces)
 				rpc := configconnect.NewPrivilegedDeliveryServiceClient(client, h.hostTrust.Endpoint, connect.WithReadMaxBytes(1<<20))
 				req := connect.NewRequest(&configv1.WatchPrivilegedDeliveryRequest{AgentId: id.AgentID, ProtocolVersion: 2})
 				h.authorize(req.Header())

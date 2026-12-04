@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 func fetchHelper(args []string, out io.Writer) error {
@@ -117,7 +118,11 @@ func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, c
 		}
 		return b, err
 	}
-	metadata, err := download(base+".release.json", 1<<20)
+	manifestSuffix := ".release.json"
+	if trust.Identity().Algorithm() == signatures.MLDSA65 {
+		manifestSuffix = ".release.pq.json"
+	}
+	metadata, err := download(base+manifestSuffix, 16<<10)
 	if err != nil {
 		return nil, signed, payload, err
 	}

@@ -12,6 +12,8 @@
 package credentials
 
 import (
+	"crypto"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -175,7 +177,7 @@ func GenerateKeypairFor(algorithm securityv1.SignatureAlgorithm) (publicKey, pri
 		nil
 }
 
-// SigningKey decodes the stored private key for signing.
+// Algorithm returns the key profile, including the implicit legacy profile.
 func (identity Identity) Algorithm() securityv1.SignatureAlgorithm {
 	if identity.KeyAlgorithm == 0 {
 		return signatures.Ed25519
@@ -183,16 +185,37 @@ func (identity Identity) Algorithm() securityv1.SignatureAlgorithm {
 	return identity.KeyAlgorithm
 }
 
+// SigningKey decodes the stored private key for signing.
 func (identity Identity) SigningKey() ([]byte, error) {
+	raw, key, _, err := identity.parseSigner()
+	if ed, ok := key.(ed25519.PrivateKey); ok {
+		clear(ed)
+	}
+	return raw, err
+}
+
+// Signer validates the stored keypair and clears the decoded private seed.
+func (identity Identity) Signer() (crypto.Signer, []byte, error) {
+	raw, key, public, err := identity.parseSigner()
+	clear(raw)
+	return key, public, err
+}
+
+func (identity Identity) parseSigner() ([]byte, crypto.Signer, []byte, error) {
 	raw, err := base64.StdEncoding.DecodeString(identity.PrivateKey)
 	if err != nil {
-		return nil, fmt.Errorf("decode agent private key: %w", err)
+		clear(raw)
+		return nil, nil, nil, fmt.Errorf("decode agent private key: %w", err)
 	}
-	public, err := signatures.Public(identity.Algorithm(), raw)
+	key, public, err := signatures.ParseSigner(identity.Algorithm(), raw)
 	if err != nil || (identity.PublicKey != "" && base64.StdEncoding.EncodeToString(public) != identity.PublicKey) {
-		return nil, errors.New("stored agent keypair is invalid")
+		clear(raw)
+		if ed, ok := key.(ed25519.PrivateKey); ok {
+			clear(ed)
+		}
+		return nil, nil, nil, errors.New("stored agent keypair is invalid")
 	}
-	return raw, nil
+	return raw, key, public, nil
 }
 
 // Save writes a complete identity, replacing whatever was stored.

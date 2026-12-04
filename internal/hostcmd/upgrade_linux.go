@@ -277,7 +277,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	}
 	cfg.Version = *version
 	if t.AgentCAFile != "" {
-		cfg.Endpoint = t.Endpoint
+		cfg.UsePostQuantumEndpoint(t.Endpoint)
 	}
 	if err = hostops.WriteJSON(helperConfig(m), cfg, modes[3]); err != nil {
 		return err

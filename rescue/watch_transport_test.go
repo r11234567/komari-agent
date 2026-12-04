@@ -121,10 +121,11 @@ func TestRescueAuthorizationWatchSurvivesThirtySeconds(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	client, err := newAuthorizationWatchClient(trust, id, nil)
+	base, err := authorizationClientBase(trust)
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := newAuthorizationWatchClient(base, id, nil)
 	rpc := configconnect.NewPrivilegedDeliveryServiceClient(client, server.URL)
 	frames := make(chan authorizationFrame, 1)
 	done := make(chan struct{})
@@ -171,10 +172,11 @@ func authorizationWatchTestIdentity(t *testing.T) credentials.Identity {
 }
 
 func TestRescueAuthorizationWatchTransportBoundsAndRedirects(t *testing.T) {
-	client, err := newAuthorizationWatchClient(&hostops.Trust{}, authorizationWatchTestIdentity(t), nil)
+	base, err := authorizationClientBase(&hostops.Trust{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := newAuthorizationWatchClient(base, authorizationWatchTestIdentity(t), nil)
 	if client.Timeout != 0 || authorizationWatchTransport.DialContext == nil || authorizationWatchTransport.TLSHandshakeTimeout <= 0 || authorizationWatchTransport.ResponseHeaderTimeout <= 0 {
 		t.Fatal("stream requires no total timeout and bounded connection/header establishment")
 	}
@@ -206,10 +208,11 @@ func TestRescueAuthorizationWatchContextCancelsStalledHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := newAuthorizationWatchClient(&hostops.Trust{}, authorizationWatchTestIdentity(t), nil)
+	base, err := authorizationClientBase(&hostops.Trust{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	client := newAuthorizationWatchClient(base, authorizationWatchTestIdentity(t), nil)
 	start := time.Now()
 	response, err := client.Do(req)
 	if response != nil {

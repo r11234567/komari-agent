@@ -211,13 +211,18 @@ Jobs:
   must succeed. PR checks and checks for an older SHA do not qualify. The same
   gate runs before stable Docker publishing.
 - Revalidates the protocol submodule and the actual local Go module resolution.
-- Checks `KOMARI_RELEASE_SIGNING_KEY` (Actions Secret) and
-  `KOMARI_RELEASE_SIGNING_KEY_ID` (Actions Variable) against the reviewed
-  `docs/release-signing-key.json` before starting the build matrix. The private
-  key is provisioned once; it is never generated during a release or enrollment.
+- Checks the Ed25519 `KOMARI_RELEASE_SIGNING_KEY` (Actions Secret) and
+  `KOMARI_RELEASE_SIGNING_KEY_ID` (Actions Variable) against the reviewed public
+  metadata in `KOMARI_RELEASE_SIGNING_PUBLIC_JSON`, which defaults to
+  `docs/release-signing-key.json`. Keep the published Ed25519 pin compatible with
+  existing installers. For ML-DSA-65, set `KOMARI_RELEASE_PQ_SIGNING_KEY`,
+  `KOMARI_RELEASE_PQ_SIGNING_KEY_ID`, and `KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON`
+  together. Provision signing keys independently of release and enrollment runs.
 - Builds Windows, Linux, macOS, and FreeBSD binaries.
 - Embeds the release tag as `update.CurrentVersion`.
-- Signs the exact rescue-helper artifact manifest for each target.
+- Signs the exact Agent, Host and Rescue artifacts. Ed25519 uses
+  `*.release.json` and ML-DSA-65 uses `*.release.pq.json`. Publication verifies
+  each signature against the corresponding public metadata from preflight.
 - Publishes the complete artifact set and publisher public metadata only after
   every matrix target has built and signed successfully. Uploads can be retried.
 - Keeps preflight, build, signing and publishing logs (including failures) as

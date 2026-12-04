@@ -3,6 +3,7 @@ package requestheaders
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -208,10 +209,17 @@ func buildDPoPProofJWT(privKey ed25519.PrivateKey, method, htu, rawQuery, access
 }
 
 func buildAgentProofJWT(algorithm securityv1.SignatureAlgorithm, privKey []byte, method, htu, rawQuery, accessToken, nonce, bodyHash string, isStream bool) (string, error) {
-	pubKey, err := signatures.Public(algorithm, privKey)
+	signer, pubKey, err := signatures.ParseSigner(algorithm, privKey)
 	if err != nil {
 		return "", err
 	}
+	if ed, ok := signer.(ed25519.PrivateKey); ok {
+		defer clear(ed)
+	}
+	return signAgentProofJWT(algorithm, signer, pubKey, method, htu, rawQuery, accessToken, nonce, bodyHash, isStream)
+}
+
+func signAgentProofJWT(algorithm securityv1.SignatureAlgorithm, signer crypto.Signer, pubKey []byte, method, htu, rawQuery, accessToken, nonce, bodyHash string, isStream bool) (string, error) {
 	encoded := base64.RawURLEncoding.EncodeToString(pubKey)
 	header := dpopHeader{Typ: DPoPTypHeader, Alg: "EdDSA", JWK: dpopJWK{Kty: "OKP", Crv: "Ed25519", X: encoded}}
 	if algorithm == signatures.MLDSA65 {
@@ -244,7 +252,7 @@ func buildAgentProofJWT(algorithm securityv1.SignatureAlgorithm, privKey []byte,
 		return "", err
 	}
 	signingInput := base64.RawURLEncoding.EncodeToString(headerBytes) + "." + base64.RawURLEncoding.EncodeToString(claimsBytes)
-	sig, err := signatures.Sign(algorithm, privKey, []byte(signingInput))
+	sig, err := signer.Sign(nil, []byte(signingInput), crypto.Hash(0))
 	if err != nil {
 		return "", err
 	}
@@ -322,12 +330,15 @@ func (d *DPoPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return withoutProof()
 	}
 
-	privKey, err := identity.SigningKey()
+	signer, pubKey, err := identity.Signer()
 	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
 		return nil, fmt.Errorf("sign Agent request: %w", err)
+	}
+	if ed, ok := signer.(ed25519.PrivateKey); ok {
+		defer clear(ed)
 	}
 
 	token := ""
@@ -385,7 +396,7 @@ func (d *DPoPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	signRequest := func(target *http.Request, curToken, nonce string) error {
 		_, htu := requestOriginAndHTU(target)
-		proof, signErr := buildAgentProofJWT(identity.Algorithm(), privKey, target.Method, htu, target.URL.RawQuery, curToken, nonce, bodyHash, isStream)
+		proof, signErr := signAgentProofJWT(identity.Algorithm(), signer, pubKey, target.Method, htu, target.URL.RawQuery, curToken, nonce, bodyHash, isStream)
 		if signErr != nil {
 			return signErr
 		}

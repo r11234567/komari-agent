@@ -88,8 +88,12 @@ func trust(args []string, out io.Writer) error {
 	}
 	algorithm := signatures.Ed25519
 	if *caFile != "" {
+		*caFile = filepath.Clean(*caFile)
 		if err := hostops.TrustedPath(*caFile); err != nil {
 			return err
+		}
+		if *access != "" {
+			return errors.New("post-quantum Host trust connects directly and cannot use Cloudflare Access credentials")
 		}
 		algorithm = signatures.MLDSA65
 	}

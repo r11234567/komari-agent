@@ -88,6 +88,10 @@ func NewPostQuantum(endpoint string, base *http.Client) (*Client, error) {
 }
 
 func newPostQuantum(endpoint string, base *http.Client, identity credentials.Identity) (*Client, error) {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint != "" && !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
 	if base == nil {
 		base = &http.Client{Timeout: requestTimeout}
 	}

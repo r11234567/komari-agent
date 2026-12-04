@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	rescuev1 "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1"
 	rescuev1connect "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1/rescuev1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -54,7 +56,17 @@ type Config struct {
 	Action               ActionConfig
 }
 
+// UsePostQuantumEndpoint updates both the request and firewall destinations.
+func (c *Config) UsePostQuantumEndpoint(endpoint string) {
+	c.Endpoint = endpoint
+	c.Action.ControlPlaneURL = endpoint
+	c.IgnoreUnsafeCert = false
+	c.CFAccessClientID, c.CFAccessClientSecret = "", ""
+}
+
 type Helper struct {
+	authorizationMu      sync.Mutex
+	authorizationBase    *http.Client
 	manifest             *hostops.Manifest
 	hostTrust            *hostops.Trust
 	credentialsPath      string
@@ -124,7 +136,9 @@ func New(config Config) (*Helper, error) {
 		config.Endpoint = trust.Endpoint
 		config.AgentID = trust.AgentID
 		config.IgnoreUnsafeCert = false
-		if trust.AccessConfigFile != "" {
+		if trust.AgentCAFile != "" {
+			config.UsePostQuantumEndpoint(trust.Endpoint)
+		} else if trust.AccessConfigFile != "" {
 			access, err := hostops.ReadAccess(trust)
 			if err != nil {
 				return nil, err
@@ -136,6 +150,9 @@ func New(config Config) (*Helper, error) {
 	baseURL, err := normalizeEndpoint(config.Endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if identity.Algorithm() == signatures.MLDSA65 {
+		config.UsePostQuantumEndpoint(baseURL)
 	}
 	if strings.TrimSpace(config.Token) == "" {
 		return nil, errors.New("Agent token is required")
@@ -210,6 +227,7 @@ func DefaultInstanceIDPath() string {
 }
 
 func (h *Helper) Run(ctx context.Context) error {
+	defer h.closeAuthorizationConnections()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if h.hostTrust != nil {

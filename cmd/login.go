@@ -414,10 +414,12 @@ and configuration in the panel.`,
 		// revoked or rejected the stored refresh token, so never block reauth on
 		// a local deadline.
 
-		client, err := enrollment.NewForIdentity(identity, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
+		target := identity
 		if reauthPostQuantumEndpoint != "" {
-			client, err = enrollment.NewPostQuantum(reauthPostQuantumEndpoint, nil)
+			target.Endpoint = reauthPostQuantumEndpoint
+			target.KeyAlgorithm = signatures.MLDSA65
 		}
+		client, err := enrollment.NewForIdentity(target, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
 		if err != nil {
 			return err
 		}
