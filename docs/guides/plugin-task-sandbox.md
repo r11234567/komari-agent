@@ -27,8 +27,13 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 | --- | --- |
 | `386` | `416ca063810f7d106362b70a329aa077ecd65173803d9acaaca3cb0b83cff8f1` |
 | `amd64` | `10926e3499781f5648486bd30aab04dd679db6d1a81c9f4eaf064da15aeb43b6` |
+| `arm`，`unlock-test_linux_arm5` | `c0bcb9154df006b55bf22a8bef1e00808d1a06829cf928ceb6ab1dab77fe9758` |
+| `arm`，`unlock-test_linux_arm6` | `1fb2020f9c3ddc2c09efa55230d56e55733cbaafcb9c6f2f04e7f474b599a85b` |
+| `arm`，`unlock-test_linux_arm7` | `0c408f7d875f881ebc18db96312422fbf88df1d9095f5122b6aa00a73aec0a3a` |
 | `arm64` | `16bd9d56b448ff690918ab485eb812a40d09e701a7407a8eb3146deac5433ca3` |
 | `loong64` | `2e8066f72487b843497629b839f8d03b6c76f41b58a451ae8839c5d89c4cbec9` |
+
+32 位 ARM 要选择与节点 CPU 兼容的产物。沙箱自检会在该节点实际执行程序，通过后才会上报任务可用。
 
 在服务清单的 `host_policy_file` 所在目录创建 `<服务名>.media-unlock.json`，由 root 拥有，模式为 `0600`。例如，仅允许下面几个 AI 探测目的地。
 
