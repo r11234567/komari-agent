@@ -17,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/komari-monitor/komari-agent/core/credentials"
+	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/requestheaders"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	configconnect "github.com/r11234567/komari-proto/gen/go/komari/config/v1/configv1connect"
@@ -120,7 +121,10 @@ func TestRescueAuthorizationWatchSurvivesThirtySeconds(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	client := newAuthorizationWatchClient(id, nil)
+	client, err := newAuthorizationWatchClient(trust, id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rpc := configconnect.NewPrivilegedDeliveryServiceClient(client, server.URL)
 	frames := make(chan authorizationFrame, 1)
 	done := make(chan struct{})
@@ -167,7 +171,10 @@ func authorizationWatchTestIdentity(t *testing.T) credentials.Identity {
 }
 
 func TestRescueAuthorizationWatchTransportBoundsAndRedirects(t *testing.T) {
-	client := newAuthorizationWatchClient(authorizationWatchTestIdentity(t), nil)
+	client, err := newAuthorizationWatchClient(&hostops.Trust{}, authorizationWatchTestIdentity(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if client.Timeout != 0 || authorizationWatchTransport.DialContext == nil || authorizationWatchTransport.TLSHandshakeTimeout <= 0 || authorizationWatchTransport.ResponseHeaderTimeout <= 0 {
 		t.Fatal("stream requires no total timeout and bounded connection/header establishment")
 	}
@@ -199,8 +206,12 @@ func TestRescueAuthorizationWatchContextCancelsStalledHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	client, err := newAuthorizationWatchClient(&hostops.Trust{}, authorizationWatchTestIdentity(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	response, err := newAuthorizationWatchClient(authorizationWatchTestIdentity(t), nil).Do(req)
+	response, err := client.Do(req)
 	if response != nil {
 		response.Body.Close()
 	}
