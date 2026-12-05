@@ -1279,8 +1279,8 @@ IDENTITY_FIELDS
             if [ -e "$trust_path" ] || [ -L "$trust_path" ]; then
                 ensure_root_file "$trust_path"
                 # Reuse trust only for this node/endpoint. Never silently rotate keys.
-                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" "$node_pin" "$node_panel" "$install_mode" "$installed_manifest" <<'CHECK_TRUST' || exit 1
-import json, sys
+                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" "$node_pin" "$node_panel" "$install_mode" "$agent_path" <<'CHECK_TRUST' || exit 1
+import json, shlex, sys
 with open(sys.argv[1]) as f:
     t = json.load(f)
 if t.get('agent_id') != sys.argv[2] or t.get('endpoint', '').rstrip('/') != sys.argv[3].rstrip('/'):
@@ -1293,7 +1293,7 @@ if sys.argv[7] and t.get('access_config_file') != sys.argv[7]:
     raise SystemExit('Access configuration differs from existing trust')
 if t.get('agent_ca_file', '') != sys.argv[8] or t.get('agent_pin_file', '') != sys.argv[9] or t.get('agent_panel_key', '') != sys.argv[10]:
     if sys.argv[11] == 'update' and sys.argv[10] and not t.get('agent_panel_key'):
-        print('The previous Agent switched to post-quantum credentials before Host trust was updated. The signed software upgrade can proceed. To reconnect, run: sudo komari-host migrate-pq --manifest ' + sys.argv[12], file=sys.stderr)
+        print('The previous Agent switched to post-quantum credentials before Host trust was updated. The signed software upgrade can proceed. To reconnect, run: sudo ' + shlex.quote(sys.argv[12]) + ' reauth --post-quantum', file=sys.stderr)
         raise SystemExit(0)
     raise SystemExit('Agent CA or panel pin differs from installed Host trust; explicit reviewed rotation required')
 CHECK_TRUST

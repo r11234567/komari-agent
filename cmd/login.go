@@ -428,8 +428,9 @@ pinned trust bundle.
 
 Use this instead of 'logout + login' to avoid losing the machine's history
 and configuration in the panel.`,
-	Example: `  komari-agent reauth`,
-	Args:    cobra.NoArgs,
+	Example: `  komari-agent reauth
+  sudo komari-agent reauth --post-quantum`,
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if managed, err := managedPQReauth(); err != nil {
 			return err
@@ -564,23 +565,30 @@ func managedPQReauth() (bool, error) {
 
 func runManagedPQReauth(cmd *cobra.Command) error {
 	if reauthPostQuantumEndpoint != "" {
-		return errors.New("use komari-host migrate-pq --endpoint with the panel's public HTTPS origin for a managed node")
+		return errors.New("for a managed node, use reauth --post-quantum --endpoint with the panel's public HTTPS origin")
 	}
 	m := hostops.Manifest(*installedService)
-	args := []string{"migrate-pq", "--manifest", m.ManifestPath}
+	var options []string
 	if cmd.Flags().Changed("endpoint") {
-		args = append(args, "--endpoint", flags.Endpoint)
+		options = append(options, "--endpoint", flags.Endpoint)
 	}
 	if reauthFingerprint != "" {
-		args = append(args, "--panel-fingerprint", reauthFingerprint)
+		options = append(options, "--panel-fingerprint", reauthFingerprint)
 	}
 	if os.Geteuid() != 0 {
-		quoted := []string{"sudo", "komari-host"}
-		for _, arg := range args {
-			quoted = append(quoted, shellQuote(arg))
+		quoted := []string{"sudo", shellQuote(m.Executable), "reauth", "--post-quantum"}
+		if m.ServiceName == "komari-agent" && serviceManifestPath == "" {
+			quoted[1] = "komari-agent"
 		}
-		return fmt.Errorf("this Agent uses protected Host trust; migrate the credentials and Host trust together with %s", strings.Join(quoted, " "))
+		if serviceManifestPath != "" {
+			quoted = append(quoted, "--service-manifest", shellQuote(m.ManifestPath))
+		}
+		for index := 0; index < len(options); index += 2 {
+			quoted = append(quoted, options[index], shellQuote(options[index+1]))
+		}
+		return fmt.Errorf("updating protected Host trust requires root; run %s", strings.Join(quoted, " "))
 	}
+	args := append([]string{"migrate-pq", "--manifest", m.ManifestPath}, options...)
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return err
 	}

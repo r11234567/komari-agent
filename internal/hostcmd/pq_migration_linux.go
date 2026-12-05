@@ -117,7 +117,7 @@ func migratePQ(args []string, out io.Writer) error {
 		}
 	}
 	if err := completePQMigration(m, old, policy, account, journal, migration); err != nil {
-		return fmt.Errorf("migration is recorded; rerun komari-host migrate-pq with the same manifest to resume: %w", err)
+		return fmt.Errorf("migration is recorded; rerun the same migration command to resume: %w", err)
 	}
 	_, err = fmt.Fprintf(out, "Agent %s and protected Host trust now use ML-DSA-65 at %s. Restored previous service state. Review privileged settings in the panel.\n", migration.Trust.AgentID, migration.Trust.Endpoint)
 	return err
@@ -325,10 +325,10 @@ func finishPQMigrationEnrollment(m *hostops.Manifest, old *hostops.Trust, journa
 		if removeErr == nil {
 			removeErr = statelock.SyncDirectory(filepath.Dir(journal))
 		}
-		return errors.Join(fmt.Errorf("%w; rerun komari-host migrate-pq to request approval again", err), removeErr)
+		return errors.Join(fmt.Errorf("%w; rerun the same migration command to request approval again", err), removeErr)
 	}
 	if err != nil {
-		return fmt.Errorf("enrollment is recorded; rerun komari-host migrate-pq with the same manifest to resume: %w", err)
+		return fmt.Errorf("enrollment is recorded; rerun the same migration command to resume: %w", err)
 	}
 	migration.Identity, migration.Pending = id, nil
 	return hostops.WriteJSON(journal, migration, 0o600)

@@ -11,13 +11,13 @@
 
 在 Agent 实际连接的面板 HTTPS 地址打开 `/bind`。完成管理员认证后复制 SHA-256 指纹，在安装器提示时粘贴，或运行 `komari-agent login --endpoint https://panel.example.com`。自动安装接受 `--panel-fingerprint`。登记仍需由管理员在绑定页批准；单次绑定只需输入完整指纹，无需分发公钥文件或打开额外端口。
 
-受 Host 管理的 Linux systemd 节点运行以下命令，粘贴指纹，在网页批准绑定原节点。Host 协调凭据、受保护的信任以及 Agent 和 Rescue 的启停。已有专用端口部署追加 `--endpoint https://panel.example.com`。
+受 Host 管理的 Linux systemd 节点用下面的命令切换已有身份。按提示粘贴面板指纹，在网页批准原节点。Agent 自动查找本机安装，交给 Host 同步更新凭据和只有 root 能写的信任记录，并恢复 Agent 和 Rescue 原来的启停状态。只有从旧专用端口迁回面板时才需要追加 `--endpoint https://panel.example.com`。
 
 ```sh
-sudo komari-host migrate-pq --manifest /etc/komari/services/komari-agent.json
+sudo komari-agent reauth --post-quantum
 ```
 
-迁移中断时用同一条命令继续。若旧版 `reauth` 已完成但日志显示 `enrollment identity differs from protected host trust`，命令会在核对原 UUID 和指纹后补齐 Host 信任。迁移完成后，在面板核对节点有新上报并重新批准所需特权。已有且经本机授权的 Rescue 可直接从面板重新批准，保留已安装组件。原本停止的 Rescue 若需重新使用，请按需启动并核对心跳。
+普通软件升级会保留现有身份。切换到后量子身份时才需要这一步，迁移中断可重跑同一条命令。若旧版 `reauth` 已完成但日志显示 `enrollment identity differs from protected host trust`，命令会在核对原 UUID 和指纹后补齐 Host 信任。迁移完成后，在面板核对节点有新上报并重新批准所需特权。已有且经本机授权的 Rescue 可直接从面板重新批准，保留已安装组件。原本停止的 Rescue 若需重新使用，请按需启动并核对心跳。自定义安装如果没有创建全局命令，请使用该服务实际安装的 Agent 路径。
 
 无 Host 的节点先停止 Agent，以原服务账号运行 `komari-agent reauth --post-quantum`，批准后启动。传统登记仍可在面板允许时使用 `komari-agent login --legacy`。
 
