@@ -70,7 +70,7 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 		return err
 	}
 	defer stream.Close()
-	return c.receivePluginJobs(ctx, stream, request.Msg, trust)
+	return c.receivePluginJobs(ctx, cancel, stream, request.Msg, trust)
 }
 
 type pluginJobReceiver interface {
@@ -79,15 +79,21 @@ type pluginJobReceiver interface {
 	Err() error
 }
 
-func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust) error {
+func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust) (result error) {
 	var active *pluginjobv1.PluginLease
 	var stop context.CancelFunc
 	var reporting <-chan struct{}
 	var done <-chan struct{}
+	reportFailure := make(chan error, 1)
 	defer func() {
 		if stop != nil {
 			stop()
 			<-done
+		}
+		select {
+		case err := <-reportFailure:
+			result = err
+		default:
 		}
 	}()
 	for stream.Receive() {
@@ -159,7 +165,10 @@ func (c *Client) receivePluginJobs(ctx context.Context, stream pluginJobReceiver
 			if lease.Grant.TaskRef == nil {
 				report.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
 			}
-			c.reportPluginJob(ctx, report)
+			if err := c.reportPluginJob(ctx, report); err != nil && ctx.Err() == nil {
+				reportFailure <- err
+				cancelStream()
+			}
 		}()
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -211,16 +220,26 @@ func verifyPluginFrame(trust *hostops.Trust, envelope *securityv1.SignedEnvelope
 	return nil
 }
 
-func (c *Client) reportPluginJob(ctx context.Context, report *pluginjobv1.ReportPluginJobRequest) {
+func (c *Client) reportPluginJob(ctx context.Context, report *pluginjobv1.ReportPluginJobRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	for range 2 {
+	var err error
+	for attempt := range 2 {
 		req := connect.NewRequest(report)
 		c.authorize(req.Header())
-		if _, err := c.pluginJobs.ReportPluginJob(ctx, req); err == nil || connect.CodeOf(err) != connect.CodeUnavailable {
-			return
+		_, err = c.pluginJobs.ReportPluginJob(ctx, req)
+		if err == nil || connect.CodeOf(err) != connect.CodeUnavailable || attempt == 1 {
+			return err
+		}
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
+	return err
 }
 
 func newPluginJobClient(c *Client, httpClient connect.HTTPClient, baseURL string) {

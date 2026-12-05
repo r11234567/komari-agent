@@ -1,7 +1,6 @@
 package pluginprobe
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
@@ -75,7 +75,8 @@ func runIPQAArchive(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1
 	if err != nil || len(encoded) > maxIPQASandboxInput {
 		return nil, errors.New("IPQA export exceeds sandbox input limits")
 	}
-	output, err := runSandbox(ctx, m, IPQAArchiveProbeCommand, nil, bytes.NewReader(encoded), pluginjob.MaxResultBytes)
+	mounts := []string{"--ro-bind-try", "/etc/localtime", "/etc/localtime"}
+	output, err := runSandbox(ctx, m, IPQAArchiveProbeCommand, mounts, bytes.NewReader(encoded), pluginjob.MaxResultBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +122,9 @@ func prepareIPQAArchive(root *os.Root, request *pluginjobv1.IpqaArchiveRequest) 
 		budget := pluginjob.MaxIPQAArchiveData
 		for _, key := range op.Read.Files {
 			entry, err := loadIPQAEntry(root, key, min(budget, pluginjob.MaxSnapshotBytes), true)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return input, err
 			}
@@ -159,6 +163,9 @@ func listIPQAExport(root *os.Root, family uint32, limit int) ([]*pluginjobv1.Ipq
 			continue
 		}
 		entry, err := loadIPQAEntry(root, key, pluginjob.MaxSnapshotBytes, false)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +203,9 @@ func openIPQAExportFile(root *os.Root, name string, limit int) (*os.File, os.Fil
 		return nil, nil, err
 	}
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > int64(limit) {
+	var stat unix.Stat_t
+	if err != nil || unix.Fstat(int(file.Fd()), &stat) != nil || stat.Uid != 0 ||
+		!info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > int64(limit) {
 		_ = file.Close()
 		return nil, nil, errors.New("IPQA export file must be a bounded root-owned 0600 regular file")
 	}
@@ -230,7 +239,7 @@ func probeIPQAArchive(out io.Writer) error {
 	entries := &pluginjobv1.IpqaArchiveEntries{Entries: input.Entries}
 	switch op := params.(*pluginjobv1.IpqaArchiveRequest).Operation.(type) {
 	case *pluginjobv1.IpqaArchiveRequest_Alerts:
-		alerts, err := filterIPQAAlerts(input.Log, input.LogPresent, op.Alerts)
+		alerts, err := filterIPQAAlerts(input.Log, input.LogPresent, op.Alerts, time.Local)
 		if err != nil {
 			return err
 		}
@@ -248,23 +257,29 @@ func probeIPQAArchive(out io.Writer) error {
 	return err
 }
 
-func filterIPQAAlerts(data []byte, present bool, window *pluginjobv1.IpqaAlertWindow) (*pluginjobv1.IpqaAlertResults, error) {
+func filterIPQAAlerts(data []byte, present bool, window *pluginjobv1.IpqaAlertWindow, location *time.Location) (*pluginjobv1.IpqaAlertResults, error) {
 	result := &pluginjobv1.IpqaAlertResults{LogPresent: present}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 4096), pluginjob.MaxIPQAAlertLine+2)
 	remaining := pluginjob.MaxIPQAArchiveData
-	for scanner.Scan() {
-		line := scanner.Text()
+	for raw := range bytes.SplitSeq(data, []byte("\n")) {
+		line := string(bytes.TrimSuffix(raw, []byte("\r")))
+		if !validIPQAAlertText(line) {
+			continue
+		}
 		date, _, _ := strings.Cut(line, "|")
-		timestamp, err := time.Parse(ipqaAlertTimestamp, date)
-		if err != nil || timestamp.Unix() < window.StartEpoch || timestamp.Unix() > window.EndEpoch {
+		at, err := time.ParseInLocation(ipqaAlertTimestamp, date, location)
+		if err != nil || at.Unix() < window.StartEpoch || at.Unix() > window.EndEpoch {
 			continue
 		}
 		if len(line) > remaining || len(result.Alerts) == pluginjob.MaxIPQAArchiveFiles {
 			return nil, errors.New("IPQA alert result exceeds its limit")
 		}
 		remaining -= len(line)
-		result.Alerts = append(result.Alerts, &pluginjobv1.IpqaAlertLine{Epoch: timestamp.Unix(), Line: line})
+		result.Alerts = append(result.Alerts, &pluginjobv1.IpqaAlertLine{Epoch: at.Unix(), Line: line})
 	}
-	return result, scanner.Err()
+	return result, nil
+}
+
+func validIPQAAlertText(line string) bool {
+	return len(line) <= pluginjob.MaxIPQAAlertLine && utf8.ValidString(line) &&
+		!strings.ContainsAny(line, "\r\n\x00") && strings.Count(line, "|") >= 2
 }
