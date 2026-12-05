@@ -130,7 +130,7 @@ run_installer() {
     local register_mode="${KOMARI_INSTALLER_REGISTER_ONLY:-true}"
     local installer_flags=(--install-service-name "$unit" \
         --install-dir "/usr/lib/komari/$unit" \
-        --install-version "${KOMARI_INSTALLER_VERSION:-fixture}" \
+        --install-version "${KOMARI_INSTALLER_VERSION:-fixture}" --install-legacy-release --legacy \
         --endpoint https://panel.invalid)
     if [ "$register_mode" = true ]; then installer_flags+=(--install-register-only); fi
     sudo env PATH="$fixture/mock-bin:$PATH" KOMARI_INSTALLER_FIXTURE="$fixture" \

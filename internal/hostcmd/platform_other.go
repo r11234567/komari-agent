@@ -24,6 +24,10 @@ func install([]string, io.Writer) error {
 func apply([]string, io.Writer) error {
 	return errors.New("host apply requires Linux systemd; this platform has not passed host-transaction acceptance")
 }
+func renewPanelTrust([]string, io.Writer) error {
+	return errors.New("Host panel trust renewal requires Linux systemd")
+}
+
 func trust([]string, io.Writer) error { return errors.New("host trust setup requires Linux systemd") }
 func resume([]string, io.Writer, bool) error {
 	return errors.New("host recovery requires Linux systemd")

@@ -15,7 +15,7 @@ try {
     # Exercise the same in-memory invocation and release selection as users.
     # The installed binary must be a real, signed published Agent.
     $Installer = [scriptblock]::Create((Get-Content ./install.ps1 -Raw))
-    $Options = @('--install-dir', $InstallDir, '--install-service-name', $ServiceName, '-e', 'http://127.0.0.1:9')
+    $Options = @('--install-dir', $InstallDir, '--install-service-name', $ServiceName, '--install-legacy-release', '-e', 'http://127.0.0.1:9')
     & $Installer @Options
     Assert-Condition ((Get-Service $ServiceName).Status -eq 'Stopped') 'Unenrolled service must wait for login'
     $AgentPath = Join-Path $InstallDir 'komari-agent.exe'
@@ -31,6 +31,8 @@ try {
     $CredentialPath = $Manifest.credentials_file
     [IO.File]::WriteAllText($CredentialPath, '{}')
     & $Installer @Options -t 'ci-monitoring-placeholder'
+    Assert-Condition ((Get-Service $ServiceName).Status -eq 'Stopped') 'Reinstall started a service that was stopped'
+    Start-Service -Name $ServiceName
     Start-Sleep -Seconds 8
     $Service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
     Assert-Condition ($Service.State -eq 'Running') 'NSSM service did not stay running'
@@ -44,14 +46,17 @@ try {
     $Logs = Get-Content (Join-Path $InstallDir 'logs\agent-stderr.log') -Raw
     Assert-Condition ($Logs -like '*Monitoring Interfaces:*') 'Agent did not reach collectors'
     Assert-Condition ($Logs -notmatch 'Access is denied|permission denied|failed to initialize runtime config|load privileged state:') 'Daemon cannot access its state'
-    # The previously published stable build lacks a publisher signature.
+    # This published build predates Windows Agent publisher signatures.
     # A failed, unverified upgrade must leave the live service and binary intact.
     $ExpectedHash = (Get-FileHash -LiteralPath $AgentPath).Hash
     $Rejected = $false
     try {
-        & $Installer --install-dir $InstallDir --install-service-name $ServiceName --install-version 1.2.89
+        & $Installer --install-dir $InstallDir --install-service-name $ServiceName --install-legacy-release --install-version 1.2.84
     }
-    catch { $Rejected = $true }
+    catch {
+        if ($null -eq $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404) { throw }
+        $Rejected = $true
+    }
     Assert-Condition $Rejected 'Unsigned Agent release was accepted'
     Assert-Condition ((Get-FileHash -LiteralPath $AgentPath).Hash -eq $ExpectedHash) 'Rejected upgrade changed the Agent binary'
     Assert-Condition ((Get-CimInstance Win32_Service -Filter "Name='$ServiceName'").ProcessId -eq $Service.ProcessId) 'Rejected upgrade restarted the live service'

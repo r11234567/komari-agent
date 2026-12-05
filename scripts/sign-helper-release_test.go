@@ -72,6 +72,7 @@ func TestSigningConfigurationRejectsMissingOrMismatchedAuthority(t *testing.T) {
 }
 
 func TestReleaseSignerRoundTripAndPreflight(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "example/komari-agent")
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +104,12 @@ func TestReleaseSignerRoundTripAndPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON", string(pqPin))
+	t.Run("official repository rejects a substitute publisher", func(t *testing.T) {
+		t.Setenv("GITHUB_REPOSITORY", "r11234567/komari-agent")
+		if _, _, err := pq.loadKey(); err == nil || !strings.Contains(err.Error(), "must match the installer and Host trust") {
+			t.Fatalf("official signing returned %v for a substitute publisher", err)
+		}
+	})
 	oldArgs := os.Args
 	t.Cleanup(func() { os.Args = oldArgs })
 	os.Args = []string{"sign-helper-release.go", "--check", "verified-pins"}

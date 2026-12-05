@@ -49,11 +49,12 @@ const (
 // credentials, so nothing here requires authentication except the refresh
 // call, which authenticates with the refresh token itself.
 type Client struct {
-	service      enrollmentv1connect.EnrollmentServiceClient
-	endpoint     string
-	postQuantum  bool
-	agentCAFile  string
-	agentPinFile string
+	service       enrollmentv1connect.EnrollmentServiceClient
+	endpoint      string
+	postQuantum   bool
+	agentCAFile   string
+	agentPinFile  string
+	agentPanelKey string
 }
 
 // Progress reports what the operator should do. It is a callback rather than
@@ -88,6 +89,18 @@ func NewPostQuantum(endpoint string, base *http.Client) (*Client, error) {
 	return newPostQuantum(endpoint, base, credentials.Identity{KeyAlgorithm: signatures.MLDSA65})
 }
 
+func VerifyPanelFingerprint(ctx context.Context, endpoint string, base *http.Client, fingerprint string) (string, error) {
+	endpoint, err := normalizeEndpoint(endpoint)
+	if err != nil {
+		return "", err
+	}
+	key, err := requestheaders.FetchPanelKey(ctx, base, endpoint, fingerprint)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(key), nil
+}
+
 func newPostQuantum(endpoint string, base *http.Client, identity credentials.Identity) (*Client, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint != "" && !strings.Contains(endpoint, "://") {
@@ -105,6 +118,9 @@ func newPostQuantum(endpoint string, base *http.Client, identity credentials.Ide
 		c.postQuantum = true
 		c.agentPinFile = requestheaders.AgentPinFile(identity)
 		if c.agentPinFile == "" {
+			c.agentPanelKey = identity.AgentPanelKey
+		}
+		if c.agentPinFile == "" && c.agentPanelKey == "" {
 			c.agentCAFile = requestheaders.AgentCAFile(identity)
 		}
 	}
@@ -147,7 +163,7 @@ func (c *Client) Reauth(ctx context.Context, identity credentials.Identity, prog
 	// Reauth offered the existing public key, so returned credentials and the
 	// locally retained keypair have the same identity.
 
-	if c.postQuantum && identity.Algorithm() != signatures.MLDSA65 {
+	if c.postQuantum && (identity.Algorithm() != signatures.MLDSA65 || (c.agentPanelKey != "" && c.agentPanelKey != identity.AgentPanelKey)) {
 		return next, nil
 	}
 	next.ControlPlaneKeys = identity.ControlPlaneKeys
@@ -168,13 +184,24 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 		return credentials.Identity{}, errors.New("post-quantum identity requires the post-quantum enrollment endpoint")
 	}
 	var pins credentials.Identity
-	if c.postQuantum && (existing == nil || existing.Algorithm() != algorithm) {
+	if c.postQuantum && (existing == nil || existing.Algorithm() != algorithm || (c.agentPanelKey != "" && c.agentPanelKey != existing.AgentPanelKey)) {
 		keys, algorithms, all, minimum, err := c.FetchTrustBundle(ctx, "")
 		if err != nil {
 			return credentials.Identity{}, fmt.Errorf("load the Agent endpoint trust bundle: %w", err)
 		}
 		pins.ControlPlaneKeys, pins.PolicyAlgorithms = keys, algorithms
 		pins.PolicyRequireAll, pins.PolicyMinimumSignatures = all, minimum
+		if c.agentPanelKey != "" {
+			for _, key := range keys {
+				if key.Value == c.agentPanelKey && key.Algorithm == int32(signatures.MLDSA65) {
+					pins.TrustSigningKeyID = key.KeyID
+					break
+				}
+			}
+			if pins.TrustSigningKeyID == "" {
+				return credentials.Identity{}, errors.New("verified panel key is absent from the post-quantum trust bundle")
+			}
+		}
 	}
 	publicKey, privateKey, keyID, err := credentials.GenerateKeypairFor(algorithm)
 	if err != nil {
@@ -279,6 +306,7 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 				Endpoint:                c.endpoint,
 				AgentCAFile:             c.agentCAFile,
 				AgentPinFile:            c.agentPinFile,
+				AgentPanelKey:           c.agentPanelKey,
 				AgentID:                 issued.GetAgentId(),
 				PrivateKey:              privateKey,
 				PublicKey:               publicKey,
@@ -291,6 +319,7 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 				Scopes:                  issued.GetScopes(),
 				EnrolledAt:              time.Now().UTC(),
 				ControlPlaneKeys:        pins.ControlPlaneKeys,
+				TrustSigningKeyID:       pins.TrustSigningKeyID,
 				PolicyAlgorithms:        pins.PolicyAlgorithms,
 				PolicyRequireAll:        pins.PolicyRequireAll,
 				PolicyMinimumSignatures: pins.PolicyMinimumSignatures,

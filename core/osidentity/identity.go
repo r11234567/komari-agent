@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/user"
 	"strings"
+
+	flags "github.com/komari-monitor/komari-agent/cmd/flags"
 )
 
 type Identity struct{ User *user.User }
@@ -68,6 +70,9 @@ func resolveWorkspace(name string, rootAllowed bool) (*Identity, error) {
 	}
 	target := identity.User
 	allowed := os.Getenv("KOMARI_WORKSPACE_USERS")
+	if flags.GlobalConfig.WorkspaceUsers != "" {
+		allowed = flags.GlobalConfig.WorkspaceUsers
+	}
 	if allowed != "" {
 		found := false
 		for _, entry := range strings.Split(allowed, ",") {
@@ -76,10 +81,10 @@ func resolveWorkspace(name string, rootAllowed bool) (*Identity, error) {
 			}
 		}
 		if !found {
-			return nil, errors.New("OS account is not in KOMARI_WORKSPACE_USERS")
+			return nil, errors.New("OS account is not in the local workspace account allowlist")
 		}
 	} else if target.Uid == "0" && !rootAllowed {
-		return nil, errors.New("root requires explicit KOMARI_WORKSPACE_USERS authorization on the Agent")
+		return nil, errors.New("root requires explicit local workspace account authorization")
 	}
 	return identity, nil
 }

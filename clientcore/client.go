@@ -337,20 +337,6 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 		cfg:             config,
 		dpopNonces:      requestheaders.NewNonceStore(),
 	}
-	httpClient := dnsresolver.GetHTTPClientWithPreference(requestDeadline, config.PreferIPVersion)
-	networkHTTPClient := dnsresolver.GetHTTPClientWithPreference(35*time.Second, config.PreferIPVersion)
-	streamHTTPClient := dnsresolver.GetStreamingHTTPClientWithPreference(config.PreferIPVersion)
-	if identity.Algorithm() == signatures.MLDSA65 {
-		for _, client := range []**http.Client{&httpClient, &networkHTTPClient, &streamHTTPClient} {
-			*client, err = requestheaders.PanelHTTPClient(*client, baseURL, identity)
-			if err != nil {
-				return nil, err
-			}
-		}
-		c.transferTransport = streamHTTPClient.Transport
-	}
-
-	c.host = hostv1connect.NewHostServiceClient(wrapWithDPoP(httpClient, c), baseURL)
 	if config.ServiceManifestFile != "" {
 		m, e := hostops.ReadManifest(config.ServiceManifestFile)
 		if e == nil {
@@ -379,6 +365,18 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 				if trust.AgentPinFile != requestheaders.AgentPinFile(identity) {
 					return nil, errors.New("configured Agent transport pin differs from protected host trust")
 				}
+				if trust.AgentPanelKey != identity.AgentPanelKey {
+					if trust.TrustRevision == 0 || trust.AgentPanelKey == "" || trust.TrustSigningKeyID == "" {
+						return nil, errors.New("configured Agent transport pin differs from protected host trust")
+					}
+					// Only the root-owned trust store can authorize this change.
+					// Commit it as the service account and retain the Agent's credentials.
+					renewed := trust.Identity()
+					if err := credentialStore.ApplyVerifiedTrustBundle(identity, renewed); err != nil {
+						return nil, fmt.Errorf("adopt the verified Host transport pin: %w", err)
+					}
+					identity, _ = credentialStore.Identity()
+				}
 				c.hostTrust = trust
 				if err := c.validatePersistedPrivileged(); err != nil {
 					return nil, err
@@ -388,6 +386,20 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 			}
 		}
 	}
+	httpClient := dnsresolver.GetHTTPClientWithPreference(requestDeadline, config.PreferIPVersion)
+	networkHTTPClient := dnsresolver.GetHTTPClientWithPreference(35*time.Second, config.PreferIPVersion)
+	streamHTTPClient := dnsresolver.GetStreamingHTTPClientWithPreference(config.PreferIPVersion)
+	if identity.Algorithm() == signatures.MLDSA65 {
+		for _, client := range []**http.Client{&httpClient, &networkHTTPClient, &streamHTTPClient} {
+			*client, err = requestheaders.PanelHTTPClient(*client, baseURL, identity)
+			if err != nil {
+				return nil, err
+			}
+		}
+		c.transferTransport = streamHTTPClient.Transport
+	}
+
+	c.host = hostv1connect.NewHostServiceClient(wrapWithDPoP(httpClient, c), baseURL)
 	c.config = configv1connect.NewConfigServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.privileged = configv1connect.NewPrivilegedDeliveryServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
 	c.events = agentv1connect.NewAgentEventServiceClient(wrapWithDPoP(streamHTTPClient, c), baseURL)
@@ -404,12 +416,14 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 }
 
 func (c *Client) Run(ctx context.Context) error {
+	ctx, restart := context.WithCancel(ctx)
+	defer restart()
 	if identity, ok := c.identity(); ok {
 		trafficCtx, stopTraffic := context.WithCancel(ctx)
 		trafficDone := make(chan struct{})
 		go func() { defer close(trafficDone); c.runTrafficSamples(trafficCtx, identity) }()
 		defer func() { stopTraffic(); <-trafficDone }()
-		if inbox := os.Getenv("KOMARI_TRAFFIC_EVIDENCE_INBOX"); inbox != "" {
+		if inbox := evidenceInbox(); inbox != "" {
 			evidenceDone := make(chan struct{})
 			go func() {
 				defer close(evidenceDone)
@@ -432,7 +446,7 @@ func (c *Client) Run(ctx context.Context) error {
 	go func() { defer close(renewalDone); c.runCredentialRenewal(renewalCtx) }()
 	defer func() { stopRenewal(); <-renewalDone }()
 	trustDone := make(chan struct{})
-	go func() { defer close(trustDone); c.runVerifiedTrustRenewal(renewalCtx) }()
+	go func() { defer close(trustDone); c.runVerifiedTrustRenewal(renewalCtx, restart) }()
 	defer func() { stopRenewal(); <-trustDone }()
 	initPending := false
 	if err := c.initializeHost(ctx); err != nil {
@@ -1456,6 +1470,13 @@ func (c *Client) fileAttachClient() filev1connect.FileServiceClient {
 		return c.filesGRPC
 	}
 	return c.files
+}
+
+func evidenceInbox() string {
+	if directory := flags_pkg.GlobalConfig.TrafficEvidenceInbox; directory != "" {
+		return directory
+	}
+	return os.Getenv("KOMARI_TRAFFIC_EVIDENCE_INBOX")
 }
 
 func (c *Client) applyDesiredConfig(parent context.Context, desired *configv1.DesiredConfig) error {

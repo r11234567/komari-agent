@@ -11,7 +11,7 @@ import (
 	"github.com/komari-monitor/komari-agent/dnsresolver"
 )
 
-func (c *Client) runVerifiedTrustRenewal(ctx context.Context) {
+func (c *Client) runVerifiedTrustRenewal(ctx context.Context, restart context.CancelFunc) {
 	if c.hostTrust != nil || c.credentialStore == nil {
 		return
 	}
@@ -34,8 +34,14 @@ func (c *Client) runVerifiedTrustRenewal(ctx context.Context) {
 		next, err := client.FetchVerifiedTrustBundle(fetchCtx, before)
 		cancel()
 		if err == nil && !reflect.DeepEqual(next, before) {
-			if err := c.credentialStore.ApplyVerifiedTrustBundle(before, next); err != nil && ctx.Err() == nil {
-				log.Printf("Panel trust update was deferred: %v", err)
+			if err := c.credentialStore.ApplyVerifiedTrustBundle(before, next); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("Panel trust update was deferred: %v", err)
+				}
+			} else if next.AgentPanelKey != before.AgentPanelKey {
+				log.Print("Verified panel key rotation. Reconnecting with the new key.")
+				restart()
+				return
 			}
 		}
 		select {

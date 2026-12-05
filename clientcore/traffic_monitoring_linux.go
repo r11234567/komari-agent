@@ -33,7 +33,7 @@ func (c *Client) trafficMonitoringStatus() *reportv1.TrafficMonitoringStatus {
 		return status
 	}
 	state := reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_DISABLED
-	if os.Getenv("KOMARI_TRAFFIC_EVIDENCE_INBOX") != "" {
+	if evidenceInbox() != "" {
 		state = reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_MANUAL
 	} else if os.Geteuid() != 0 {
 		state = reportv1.TrafficMonitoringState_TRAFFIC_MONITORING_STATE_REQUIRES_ROOT

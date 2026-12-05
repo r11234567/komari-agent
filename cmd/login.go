@@ -9,6 +9,7 @@ package cmd
 // panel, and the resulting credentials are bound to that key.
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -37,6 +38,9 @@ const enrollmentTimeout = 15 * time.Minute
 
 var (
 	loginNoPin                bool
+	loginLegacy               bool
+	loginFingerprint          string
+	reauthFingerprint         string
 	reauthPostQuantumEndpoint string
 	reauthPostQuantum         bool
 )
@@ -85,21 +89,45 @@ is the step where a human decides this machine may join.`,
 			return err
 		}
 
-		base := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
-		client, err := enrollment.New(endpoint, base)
-		postQuantum := os.Getenv(agenttransport.RootFileEnv) != "" || os.Getenv(agenttransport.PinFileEnv) != ""
-		if postQuantum {
-			client, err = enrollment.NewPostQuantum(endpoint, base)
-		}
-		if err != nil {
-			return err
-		}
-
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		ctx, cancel := context.WithTimeout(ctx, enrollmentTimeout)
 		defer cancel()
 
+		base := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+		configuredPin := os.Getenv(agenttransport.RootFileEnv) != "" || os.Getenv(agenttransport.PinFileEnv) != ""
+		var client *enrollment.Client
+		switch {
+		case loginLegacy:
+			if loginFingerprint != "" || configuredPin {
+				return errors.New("--legacy cannot be combined with post-quantum trust settings")
+			}
+			client, err = enrollment.New(endpoint, base)
+		case loginFingerprint == "" && configuredPin:
+			client, err = enrollment.NewPostQuantum(endpoint, base)
+		default:
+			fingerprint := loginFingerprint
+			if fingerprint == "" {
+				fingerprint, err = askPanelFingerprint(cmd, endpoint)
+				if err != nil {
+					return err
+				}
+			}
+			if configuredPin {
+				return errors.New("--panel-fingerprint cannot be combined with a panel pin or CA override")
+			}
+			key, err := enrollment.VerifyPanelFingerprint(ctx, endpoint, base, fingerprint)
+			if err != nil {
+				return err
+			}
+			client, err = enrollment.NewForIdentity(credentials.Identity{Endpoint: endpoint, KeyAlgorithm: signatures.MLDSA65, AgentPanelKey: key}, base)
+			if err != nil {
+				return err
+			}
+		}
+		if err != nil {
+			return err
+		}
 		fmt.Printf("Enrolling with %s\n\n", client.Endpoint())
 		identity, err := client.Enroll(ctx, nil, printInstruction)
 		if err != nil {
@@ -113,7 +141,7 @@ is the step where a human decides this machine may join.`,
 		// Trust is established here, on first contact. The operator typed the
 		// panel's address by hand, so recording which keys answered is what
 		// allows a later substitution to be noticed rather than accepted.
-		if !loginNoPin && !postQuantum {
+		if !loginNoPin && loginLegacy {
 			if err := pinTrust(ctx, client, store, identity); err != nil {
 				fmt.Fprintf(os.Stderr, "\nWarning: could not pin the panel's signing keys: %v\n", err)
 				fmt.Fprintln(os.Stderr, "Enrollment succeeded. Obtain the panel public key from the approval page and run 'komari-agent trust refresh --public-key'.")
@@ -136,6 +164,18 @@ is the step where a human decides this machine may join.`,
 		}
 		return nil
 	},
+}
+
+func askPanelFingerprint(cmd *cobra.Command, endpoint string) (string, error) {
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "Sign in at %s/bind and copy the panel SHA-256 fingerprint.\nSHA-256: ", strings.TrimRight(endpoint, "/"))
+	fingerprint, err := bufio.NewReader(io.LimitReader(cmd.InOrStdin(), 128)).ReadString('\n')
+	if err != nil && (err != io.EOF || strings.TrimSpace(fingerprint) == "") {
+		return "", errors.New("provide the panel's verified SHA-256 using --panel-fingerprint")
+	}
+	return strings.TrimSpace(fingerprint), nil
 }
 
 var refreshCmd = &cobra.Command{
@@ -398,13 +438,11 @@ and configuration in the panel.`,
 			return errors.New("this machine is not enrolled; run 'komari-agent login' instead")
 		}
 		var privilegeState *privileged.Store
-		if reauthPostQuantumEndpoint != "" && (reauthPostQuantum || os.Getenv(agenttransport.PinFileEnv) != "") {
+		if reauthPostQuantumEndpoint != "" && (reauthPostQuantum || reauthFingerprint != "" || os.Getenv(agenttransport.PinFileEnv) != "") {
 			return errors.New("--pq-endpoint uses the dedicated CA; unset KOMARI_AGENT_PQ_PIN_FILE and omit --post-quantum")
 		}
-		if reauthPostQuantum && requestheaders.AgentPinFile(identity) == "" {
-			return errors.New("set KOMARI_AGENT_PQ_PIN_FILE to the independently verified panel public key")
-		}
-		if (reauthPostQuantum || reauthPostQuantumEndpoint != "") && identity.Algorithm() != signatures.MLDSA65 {
+		sameOrigin := reauthPostQuantum || reauthFingerprint != ""
+		if (sameOrigin || reauthPostQuantumEndpoint != "") && identity.Algorithm() != signatures.MLDSA65 {
 			state, err := privileged.Open(flags.PrivilegedStateFile)
 			if err != nil {
 				return fmt.Errorf("open privileged state for post-quantum migration: %w", err)
@@ -424,20 +462,39 @@ and configuration in the panel.`,
 		// a local deadline.
 
 		target := identity
-		if reauthPostQuantum {
+		base := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+		if sameOrigin {
 			target.KeyAlgorithm = signatures.MLDSA65
-			target.AgentPinFile = requestheaders.AgentPinFile(identity)
 			target.AgentCAFile = ""
 			if cmd.Flags().Changed("endpoint") {
 				target.Endpoint = flags.Endpoint
+			}
+			fingerprint := reauthFingerprint
+			if fingerprint == "" && (target.Endpoint != identity.Endpoint || (requestheaders.AgentPinFile(identity) == "" && identity.AgentPanelKey == "")) {
+				var err error
+				fingerprint, err = askPanelFingerprint(cmd, target.Endpoint)
+				if err != nil {
+					return err
+				}
+			}
+			if fingerprint != "" {
+				if os.Getenv(agenttransport.PinFileEnv) != "" || os.Getenv(agenttransport.RootFileEnv) != "" {
+					return errors.New("remove panel pin or CA overrides before entering a fingerprint")
+				}
+				key, err := enrollment.VerifyPanelFingerprint(cmd.Context(), target.Endpoint, base, fingerprint)
+				if err != nil {
+					return err
+				}
+				target.AgentPinFile, target.AgentPanelKey = "", key
 			}
 		}
 		if reauthPostQuantumEndpoint != "" {
 			target.Endpoint = reauthPostQuantumEndpoint
 			target.KeyAlgorithm = signatures.MLDSA65
 			target.AgentPinFile = ""
+			target.AgentPanelKey = ""
 		}
-		client, err := enrollment.NewForIdentity(target, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
+		client, err := enrollment.NewForIdentity(target, base)
 		if err != nil {
 			return err
 		}
@@ -548,8 +605,11 @@ func printInstructionTo(out io.Writer, instruction enrollment.Instruction) {
 
 func init() {
 	loginCmd.Flags().BoolVar(&loginNoPin, "no-pin", false, "Skip pinning the panel signing keys during enrollment")
+	loginCmd.Flags().BoolVar(&loginLegacy, "legacy", false, "Use traditional Agent enrollment on a panel that explicitly allows it")
+	loginCmd.Flags().StringVar(&loginFingerprint, "panel-fingerprint", "", "Verified SHA-256 fingerprint shown on the panel's bind page")
 	reauthCmd.Flags().StringVar(&reauthPostQuantumEndpoint, "pq-endpoint", "", "Reapprove this Agent with an ML-DSA-65 identity on the dedicated HTTPS endpoint")
 	reauthCmd.Flags().BoolVar(&reauthPostQuantum, "post-quantum", false, "Reapprove this Agent with an ML-DSA-65 identity on its existing HTTPS origin")
+	reauthCmd.Flags().StringVar(&reauthFingerprint, "panel-fingerprint", "", "Migrate or rebind using the verified panel SHA-256 fingerprint")
 	reauthCmd.MarkFlagsMutuallyExclusive("post-quantum", "pq-endpoint")
 	trustRefreshCmd.Flags().String("public-key", "", "Verified panel signing public key in base64")
 	trustCmd.AddCommand(trustShowCmd, trustRefreshCmd)
