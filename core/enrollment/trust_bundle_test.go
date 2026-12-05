@@ -59,8 +59,14 @@ func TestVerifiedTrustRotationPersistsMonotonicRevision(t *testing.T) {
 	before, _ := store.Identity()
 	makeBundle := func(key *securityv1.PublicKey, private ed25519.PrivateKey, revision uint64, rotations ...*securityv1.SignedEnvelope) *securityv1.SignedEnvelope {
 		t.Helper()
+		keys := []*securityv1.PublicKey{key}
+		if revision > 1 {
+			retired := proto.CloneOf(old)
+			retired.NotAfter = timestamppb.New(now.Add(-time.Second))
+			keys = append(keys, retired)
+		}
 		request := &enrollmentv1.TrustBundle{
-			Revision: revision, Challenge: challenge, SigningKeys: []*securityv1.PublicKey{key}, Rotations: rotations,
+			Revision: revision, Challenge: challenge, SigningKeys: keys, Rotations: rotations,
 			Policy: &securityv1.VerificationPolicy{AcceptedAlgorithms: []securityv1.SignatureAlgorithm{trustAlgorithm}, MinimumSignatures: 1},
 		}
 		body, err := proto.Marshal(request)
@@ -85,22 +91,30 @@ func TestVerifiedTrustRotationPersistsMonotonicRevision(t *testing.T) {
 				key.NotBefore = now.Add(time.Minute)
 			}
 			unpinned.ControlPlaneKeys = []credentials.PinnedKey{key}
-			if _, err := verifyTrustBundle(unpinned, challenge, signed, now); err == nil {
+			if _, err := verifyTrustBundle(unpinned, challenge, signed, now, false); err == nil {
 				t.Fatal("accepted rotation from an inactive initial trust anchor")
 			}
 		})
 	}
 	bootstrap := before
 	bootstrap.TrustSigningKeyID = ""
-	if _, err := verifyTrustBundle(bootstrap, challenge, signed, now); err != nil {
+	if _, err := verifyTrustBundle(bootstrap, challenge, signed, now, false); err != nil {
 		t.Fatalf("valid initial trust anchor rejected: %v", err)
 	}
-	if _, err := verifyTrustBundle(before, bytes.Repeat([]byte{99}, 32), signed, now); err == nil {
+	if _, err := verifyTrustBundle(before, bytes.Repeat([]byte{99}, 32), signed, now, false); err == nil {
 		t.Fatal("bundle accepted without the matching local challenge")
 	}
-	updated, err := verifyTrustBundle(before, challenge, signed, now)
+	updated, err := verifyTrustBundle(before, challenge, signed, now, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(updated.ControlPlaneKeys) != 1 {
+		t.Fatal("ordinary enrollment retained retired signing keys")
+	}
+	host, err := verifyTrustBundle(before, challenge, signed, now, true)
+	if err != nil || len(host.ControlPlaneKeys) != 2 || host.ControlPlaneKeys[1].KeyID != old.KeyId ||
+		host.ControlPlaneKeys[1].NotAfter == nil || host.ControlPlaneKeys[1].NotAfter.After(now) {
+		t.Fatalf("Host lost the retired key's signed validity window: %v", err)
 	}
 	if err := store.ApplyVerifiedTrustBundle(before, updated); err != nil {
 		t.Fatal(err)
@@ -113,7 +127,7 @@ func TestVerifiedTrustRotationPersistsMonotonicRevision(t *testing.T) {
 	if after.TrustRevision != 2 || after.TrustSigningKeyID != next.KeyId {
 		t.Fatalf("rotation was not persisted: revision=%d signer=%q", after.TrustRevision, after.TrustSigningKeyID)
 	}
-	if _, err := verifyTrustBundle(after, challenge, makeBundle(old, oldPrivate, 1), now); err == nil {
+	if _, err := verifyTrustBundle(after, challenge, makeBundle(old, oldPrivate, 1), now, false); err == nil {
 		t.Fatal("persisted trust accepted an older revision")
 	}
 }

@@ -83,7 +83,7 @@ func renewPanelTrust(args []string, out io.Writer) error {
 		return err
 	}
 	before := t.Identity()
-	after, err := client.FetchVerifiedTrustBundle(ctx, before)
+	after, err := client.FetchVerifiedHostTrustBundle(ctx, before)
 	if err != nil {
 		return err
 	}

@@ -9,4 +9,4 @@ Agent daemon 不自更新。用本机 `komari-host` 的签名更新流程，按[
 要一并准备 QGA 操作审计，可在 Linux systemd 节点的安装或升级命令后加 `--install-qga-audit`。在同一次真实 SSH 会话中完成 PAM 确认后，安装器会启用独立 helper 的 socket；管理员再用面板开关选择是否上报。纯监控安装不需要此参数，已撤销的本机许可不会因普通升级被重新开启。
 
 
-Linux systemd 安装器为已经配置 Host 信任的节点启用 `komari-trust-renew-<service>.timer`。Host 以本机钉扎的旧密钥独立验证主控签名的轮换链，在轮换宽限期内保存新密钥，并在需要时重启原本运行的 Agent 和 Rescue。轮换应留出足够宽限期供离线节点赶上。手动管理的安装可以执行 `sudo komari-host renew-panel-trust --enable-timer`。已经错过宽限期或更换到无签名继承关系的密钥时，使用本机管理员核验的指纹更新信任。
+Linux systemd 安装器为已经配置 Host 信任的节点启用 `komari-trust-renew-<service>.timer`。Host 以本机钉扎的旧密钥独立验证主控签名的轮换链，在轮换宽限期内保存新密钥，并在需要时重启原本运行的 Agent 和 Rescue。轮换应留出足够宽限期供离线节点赶上。手动管理的安装可以执行 `sudo komari-host renew-panel-trust --enable-timer`。已部署的外部公钥文件仍由本机管理员管理。已经错过宽限期或更换到无签名继承关系的密钥时，使用本机管理员核验的指纹更新信任。

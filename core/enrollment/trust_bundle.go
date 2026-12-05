@@ -22,6 +22,16 @@ const trustAlgorithm = signatures.Ed25519
 
 // FetchVerifiedTrustBundle advances trust only from an existing local pin.
 func (c *Client) FetchVerifiedTrustBundle(ctx context.Context, identity credentials.Identity) (credentials.Identity, error) {
+	return c.fetchVerifiedTrustBundle(ctx, identity, false)
+}
+
+// FetchVerifiedHostTrustBundle also retains retired keys and their signed
+// validity windows so locally recorded, already-applied state can be read.
+func (c *Client) FetchVerifiedHostTrustBundle(ctx context.Context, identity credentials.Identity) (credentials.Identity, error) {
+	return c.fetchVerifiedTrustBundle(ctx, identity, true)
+}
+
+func (c *Client) fetchVerifiedTrustBundle(ctx context.Context, identity credentials.Identity, keepRetired bool) (credentials.Identity, error) {
 	if identity.AgentID == "" || len(identity.ControlPlaneKeys) == 0 {
 		return identity, errors.New("an existing local panel pin is required")
 	}
@@ -33,10 +43,10 @@ func (c *Client) FetchVerifiedTrustBundle(ctx context.Context, identity credenti
 	if err != nil {
 		return identity, err
 	}
-	return verifyTrustBundle(identity, challenge, response.Msg.GetEnvelope(), time.Now().UTC())
+	return verifyTrustBundle(identity, challenge, response.Msg.GetEnvelope(), time.Now().UTC(), keepRetired)
 }
 
-func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope *securityv1.SignedEnvelope, now time.Time) (credentials.Identity, error) {
+func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope *securityv1.SignedEnvelope, now time.Time, keepRetired bool) (credentials.Identity, error) {
 	algorithm := identity.Algorithm()
 	var instruction securityv1.SignedInstruction
 	if len(envelope.GetPayload()) == 0 || len(envelope.GetPayload()) > 256<<10 || len(envelope.GetSignatures()) != 1 ||
@@ -118,6 +128,8 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 			if pinned.KeyID == signer && pinned.Value == key.Value && pinned.NotAfter == nil {
 				currentFound = true
 			}
+		} else if keepRetired && pinned.NotAfter != nil && !now.Before(*pinned.NotAfter) {
+			keys = append(keys, pinned)
 		}
 	}
 	if !currentFound {
