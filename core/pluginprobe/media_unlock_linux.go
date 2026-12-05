@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,20 +30,20 @@ import (
 )
 
 const mediaUnlockExecutable = "media-unlock-test"
+const mediaUnlockArtifactLimit = 24 << 20
 const mediaUnlockOutputLimit = 96 << 10
+const MediaUnlockRelease = "v1.9.10-1788951725"
 
 // MediaUnlockTest release v1.9.10-1788951725. Only architectures with a
 // corresponding seccomp policy use this task.
-var mediaUnlockArtifacts = map[string][]string{
-	"386":   {"416ca063810f7d106362b70a329aa077ecd65173803d9acaaca3cb0b83cff8f1"},
-	"amd64": {"10926e3499781f5648486bd30aab04dd679db6d1a81c9f4eaf064da15aeb43b6"},
-	"arm": {
-		"c0bcb9154df006b55bf22a8bef1e00808d1a06829cf928ceb6ab1dab77fe9758", // ARMv5
-		"1fb2020f9c3ddc2c09efa55230d56e55733cbaafcb9c6f2f04e7f474b599a85b", // ARMv6
-		"0c408f7d875f881ebc18db96312422fbf88df1d9095f5122b6aa00a73aec0a3a", // ARMv7
-	},
-	"arm64":   {"16bd9d56b448ff690918ab485eb812a40d09e701a7407a8eb3146deac5433ca3"},
-	"loong64": {"2e8066f72487b843497629b839f8d03b6c76f41b58a451ae8839c5d89c4cbec9"},
+var mediaUnlockArtifacts = map[string]string{
+	"386":     "416ca063810f7d106362b70a329aa077ecd65173803d9acaaca3cb0b83cff8f1",
+	"amd64":   "10926e3499781f5648486bd30aab04dd679db6d1a81c9f4eaf064da15aeb43b6",
+	"arm5":    "c0bcb9154df006b55bf22a8bef1e00808d1a06829cf928ceb6ab1dab77fe9758",
+	"arm6":    "1fb2020f9c3ddc2c09efa55230d56e55733cbaafcb9c6f2f04e7f474b599a85b",
+	"arm7":    "0c408f7d875f881ebc18db96312422fbf88df1d9095f5122b6aa00a73aec0a3a",
+	"arm64":   "16bd9d56b448ff690918ab485eb812a40d09e701a7407a8eb3146deac5433ca3",
+	"loong64": "2e8066f72487b843497629b839f8d03b6c76f41b58a451ae8839c5d89c4cbec9",
 }
 
 var mediaUnlockDNSName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$`)
@@ -69,10 +68,9 @@ func loadMediaUnlockPolicy(m *hostops.Manifest) (map[string]struct{}, error) {
 	return hosts, nil
 }
 
-func openMediaUnlockArtifact(m *hostops.Manifest) (*os.File, error) {
+func openMediaUnlockArtifact(m *hostops.Manifest, approvedDigest func(string) bool) (*os.File, error) {
 	path := filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable)
-	digests := mediaUnlockArtifacts[runtime.GOARCH]
-	if len(digests) == 0 || hostops.TrustedPath(path) != nil {
+	if hostops.TrustedPath(path) != nil {
 		return nil, errors.New("trusted MediaUnlockTest release is unavailable")
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -82,9 +80,10 @@ func openMediaUnlockArtifact(m *hostops.Manifest) (*os.File, error) {
 	f := os.NewFile(uintptr(fd), path)
 	var stat unix.Stat_t
 	if err = unix.Fstat(fd, &stat); err == nil && stat.Uid == 0 && stat.Mode&unix.S_IFMT == unix.S_IFREG &&
-		stat.Mode&0777 == 0755 && stat.Size > 0 && stat.Size <= 24<<20 {
+		stat.Mode&07777 == 0755 && stat.Size > 0 && stat.Size <= mediaUnlockArtifactLimit {
 		hash := sha256.New()
-		if _, err := io.Copy(hash, io.LimitReader(f, 24<<20)); err == nil && slices.Contains(digests, hex.EncodeToString(hash.Sum(nil))) {
+		if size, err := io.Copy(hash, io.LimitReader(f, mediaUnlockArtifactLimit+1)); err == nil &&
+			size == stat.Size && approvedDigest(hex.EncodeToString(hash.Sum(nil))) {
 			if _, err := f.Seek(0, io.SeekStart); err == nil {
 				return f, nil
 			}
@@ -92,6 +91,13 @@ func openMediaUnlockArtifact(m *hostops.Manifest) (*os.File, error) {
 	}
 	f.Close()
 	return nil, errors.New("MediaUnlockTest executable does not match the approved build")
+}
+
+func approvedMediaUnlockDigest(arch, digest string) bool {
+	if arch == "arm" {
+		return digest == mediaUnlockArtifacts["arm5"] || digest == mediaUnlockArtifacts["arm6"] || digest == mediaUnlockArtifacts["arm7"]
+	}
+	return digest != "" && digest == mediaUnlockArtifacts[arch]
 }
 
 func mediaUnlockCA() (*os.File, error) {
@@ -164,7 +170,9 @@ func mediaUnlockSandbox(ctx context.Context, m *hostops.Manifest, input mediaUnl
 	if err != nil {
 		return nil, err
 	}
-	artifact, err := openMediaUnlockArtifact(m)
+	artifact, err := openMediaUnlockArtifact(m, func(digest string) bool {
+		return approvedMediaUnlockDigest(runtime.GOARCH, digest)
+	})
 	if err != nil {
 		return nil, err
 	}

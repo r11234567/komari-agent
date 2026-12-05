@@ -18,7 +18,7 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|sync-ipqa-export|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|install-media-unlock|sync-ipqa-export|import-evidence")
 	}
 	if pluginprobe.IsSandboxCommand(args[0]) {
 		if len(args) != 1 {
@@ -31,6 +31,8 @@ func Run(args []string, out io.Writer) error {
 		return setupPluginSandbox(args[1:], out)
 	case "authorize-plugin-job":
 		return authorizePluginJob(args[1:], out)
+	case "install-media-unlock":
+		return installMediaUnlock(args[1:], out)
 	case "sync-ipqa-export":
 		return syncIPQAExport(args[1:], out)
 	case "setup-qga-audit":

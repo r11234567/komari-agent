@@ -18,3 +18,7 @@ func setupPluginSandbox([]string, io.Writer) error {
 func syncIPQAExport([]string, io.Writer) error {
 	return errors.New("IPQA export requires a root Linux systemd Agent")
 }
+
+func installMediaUnlock([]string, io.Writer) error {
+	return errors.New("MediaUnlockTest installation requires a root Linux systemd Agent")
+}

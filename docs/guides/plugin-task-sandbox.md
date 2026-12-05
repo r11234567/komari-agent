@@ -23,7 +23,15 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 
 ## 解锁检测
 
-在每个运行 `mediaUnlock.probe` 的节点预置 MediaUnlockTest 发布版 `v1.9.10-1788951725` 的 Linux 可执行文件。根据该服务清单的 `host_tool` 字段找到 `komari-host` 所在目录，在同一目录将已验证的文件安装为 `media-unlock-test`，由 `root` 拥有，模式为 `0755`。文件及其上级路径必须通过本机受信路径检查。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
+在每个运行 `mediaUnlock.probe` 的节点，通过直连 SSH 运行安装命令。将示例中的路径换成面板显示的节点安装清单。
+
+```sh
+sudo komari-host install-media-unlock --manifest /etc/komari/services/komari-agent.json
+```
+
+命令从上游下载 Agent 配套的固定版本（当前为 `v1.9.10-1788951725`），核对 SHA-256 后原子安装。重复运行会复用已验证的文件。32 位 ARM 节点按 CPU 加上 `--arm 5`、`--arm 6` 或 `--arm 7`。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
+
+离线节点可按下表验证发布文件，然后将它以 `root:root`、权限 `0755` 安装为 `media-unlock-test`，放在清单中 `host_tool` 所在的受保护目录。
 
 | Agent 架构 | 可执行文件 SHA-256 |
 | --- | --- |

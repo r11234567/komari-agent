@@ -21,12 +21,20 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	result := &pluginjobv1.ReportPluginJobRequest{
 		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, Error: pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED,
 	}
+	manifest := c.hostManifest
+	if manifest == nil {
+		return result
+	}
 	approved := func() bool {
-		current, err := pluginprobe.HostTrust(c.hostManifest)
+		currentManifest, err := hostops.ReadManifest(manifest.ManifestPath)
+		if err != nil || *currentManifest != *manifest {
+			return false
+		}
+		current, err := pluginprobe.HostTrust(currentManifest)
 		if err != nil || !reflect.DeepEqual(current, trust) {
 			return false
 		}
-		policy, err := pluginprobe.ReadLocalPolicy(c.hostManifest, current)
+		policy, err := pluginprobe.ReadLocalPolicy(currentManifest, current)
 		if err != nil {
 			return false
 		}
@@ -44,10 +52,6 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	manifest := c.hostManifest
-	if manifest == nil {
-		return result
-	}
 	paths := []string{manifest.ManifestPath, hostops.TrustPath(manifest), manifest.HostPolicyFile, pluginprobe.PolicyPath(manifest)}
 	changes, watchErr := credentials.WatchLocalFiles(runCtx, paths...)
 	checkedPaths := pluginAuthorizationPaths(paths)
@@ -66,7 +70,7 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	defer ticker.Stop()
 	finished := make(chan sandboxResult, 1)
 	go func() {
-		value, err := pluginprobe.RunTask(runCtx, c.hostManifest, lease)
+		value, err := pluginprobe.RunTask(runCtx, manifest, lease)
 		finished <- sandboxResult{value, err}
 	}()
 	for {
