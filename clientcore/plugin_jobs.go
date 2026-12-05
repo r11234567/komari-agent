@@ -6,10 +6,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"runtime"
+	"slices"
 	"sync"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	"github.com/komari-monitor/komari-agent/core/signing"
@@ -17,6 +21,7 @@ import (
 	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -60,6 +65,9 @@ func (r *pluginStreamRefresh) changed() {
 }
 
 func (c *Client) runPluginJobs(ctx context.Context) {
+	if runtime.GOOS != "linux" {
+		return
+	}
 	if _, ok := c.identity(); !ok || c.pluginJobs == nil {
 		return
 	}
@@ -85,7 +93,19 @@ func (e *pluginJobReportError) Error() string {
 
 func (e *pluginJobReportError) Unwrap() error { return e.cause }
 
-func (c *Client) pluginJobStream(parent context.Context) (result error) {
+func (c *Client) pluginJobStream(parent context.Context) error {
+	err := c.pluginJobStreamWithProbes(parent, true)
+	var rpcErr *connect.Error
+	if errors.As(err, &rpcErr) && rpcErr.Code() == connect.CodeInvalidArgument &&
+		rpcErr.Message() == "invalid versioned plugin capability report" && c.pluginProbeSettings().Enabled {
+		// A pre-probe panel rejects unknown capability fields. Keep its existing
+		// local grants usable, without advertising or accepting policy tasks.
+		return c.pluginJobStreamWithProbes(parent, false)
+	}
+	return err
+}
+
+func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProbes bool) (result error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	refresh := &pluginStreamRefresh{cancel: cancel}
@@ -97,6 +117,41 @@ func (c *Client) pluginJobStream(parent context.Context) (result error) {
 					refresh.changed()
 				}
 			case <-ctx.Done():
+			}
+		}()
+	}
+	var probeChanges <-chan struct{}
+	if c.cfg != nil && c.cfg.ConfigFile != "" && advertiseProbes {
+		probeChanges, _ = credentials.WatchChanges(ctx, c.cfg.ConfigFile)
+	}
+	settings := c.pluginProbeSettings()
+	exports := advertisedProbeExports(settings)
+	if c.cfg != nil && c.cfg.ConfigFile != "" && advertiseProbes {
+		go func() {
+			const fallbackInterval = 500 * time.Millisecond
+			interval := fallbackInterval
+			if probeChanges != nil {
+				interval = time.Second
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case _, ok := <-probeChanges:
+					if !ok {
+						probeChanges = nil
+						ticker.Reset(fallbackInterval)
+					}
+				case <-ticker.C:
+				case <-ctx.Done():
+					return
+				}
+				current := c.pluginProbeSettings()
+				if current.Enabled != settings.Enabled || !maps.Equal(current.Exports, settings.Exports) ||
+					!slices.Equal(exports, advertisedProbeExports(current)) {
+					refresh.changed()
+					return
+				}
 			}
 		}()
 	}
@@ -131,6 +186,12 @@ func (c *Client) pluginJobStream(parent context.Context) (result error) {
 			request.Msg.Grants = append(request.Msg.Grants, legacy)
 		}
 		request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
+	}
+	if _, ok := c.pluginProbeIdentity(); ok && advertiseProbes && settings.Enabled {
+		request.Msg.Versioned.ExportNames = exports
+		for _, key := range c.policyPluginTasks(len(exports) != 0) {
+			request.Msg.Versioned.PolicyTasks = append(request.Msg.Versioned.PolicyTasks, key.Ref())
+		}
 	}
 	c.authorize(request.Header())
 	request.Header().Set("Komari-Plugin-Lease-Mode", "sequential-v1")
@@ -175,15 +236,20 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		if frame.GetHeartbeat() {
 			continue
 		}
-		if trust == nil || request.Availability != pluginjobv1.Availability_AVAILABILITY_READY {
-			return errors.New("plugin assignment received while sandbox is unavailable")
-		}
 		if wire := frame.GetCancellation(); wire != nil {
 			cancellation := wire.GetCancellation()
 			if active == nil || cancellation == nil || !proto.Equal(active, cancellation.Lease) {
 				continue
 			}
-			if err := verifyPluginFrame(trust, wire.GetEnvelope(), cancellation, "plugin-cancel:"+active.LeaseId, active.Deadline.AsTime()); err != nil {
+			deadline := active.Deadline.AsTime()
+			nonce := "plugin-cancel:" + active.LeaseId
+			if err := c.verifyPluginAssignment(trust, wire.GetEnvelope(), cancellation, active.GetGrant(), nonce, deadline); err != nil {
+				return err
+			}
+			if c.replayGuard == nil {
+				return errors.New("plugin replay protection is unavailable")
+			}
+			if err := c.replayGuard.Consume(nonce, deadline); err != nil {
 				return err
 			}
 			stop()
@@ -211,7 +277,7 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		if err := validPluginLease(request, lease); err != nil {
 			return err
 		}
-		if err := verifyPluginFrame(trust, wire.GetEnvelope(), lease, "plugin-job:"+lease.JobId, lease.Deadline.AsTime()); err != nil {
+		if err := c.verifyPluginAssignment(trust, wire.GetEnvelope(), lease, lease.GetGrant(), "plugin-job:"+lease.JobId, lease.Deadline.AsTime()); err != nil {
 			return err
 		}
 		if c.replayGuard == nil {
@@ -231,7 +297,12 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		go func() {
 			defer close(finished)
 			defer refresh.end()
-			report := c.executePluginJob(runCtx, trust, lease)
+			var report *pluginjobv1.ReportPluginJobRequest
+			if task, _ := pluginjob.ByGrant(lease.GetGrant()); task.PolicyTask {
+				report = c.executePolicyPluginJob(runCtx, lease, task)
+			} else {
+				report = c.executePluginJob(runCtx, trust, lease)
+			}
 			runStop()
 			close(executionStopped)
 			report.AgentId, report.StreamChallenge = request.AgentId, request.StreamChallenge
@@ -262,6 +333,15 @@ func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *plugin
 		len(lease.ProtoReflect().GetUnknown()) != 0 {
 		return errors.New("invalid plugin lease binding, duration or task")
 	}
+	if task.PolicyTask {
+		if lease.GetGrant().GetGrantId() != "" || !slices.ContainsFunc(request.GetVersioned().GetPolicyTasks(), func(ref *pluginjobv1.TaskRef) bool {
+			key, valid := pluginjob.KeyFromRef(ref)
+			return valid && key == task.Key()
+		}) {
+			return errors.New("plugin lease does not match an advertised probe capability")
+		}
+		return nil
+	}
 	grants := request.Grants
 	if lease.Grant.TaskRef != nil {
 		grants = request.GetVersioned().GetGrants()
@@ -275,7 +355,37 @@ func validPluginLease(request *pluginjobv1.LeasePluginJobsRequest, lease *plugin
 }
 
 func verifyPluginFrame(trust *hostops.Trust, envelope *securityv1.SignedEnvelope, expected proto.Message, nonce string, deadline time.Time) error {
-	instruction, err := signing.New(trust.Identity(), nil).Verify(envelope)
+	if trust == nil {
+		return errors.New("plugin assignment received while sandbox is unavailable")
+	}
+	return verifyPluginFrameIdentity(trust.Identity(), envelope, expected, nonce, deadline)
+}
+
+func (c *Client) pluginProbeIdentity() (credentials.Identity, bool) {
+	identity, ok := c.identity()
+	if !ok {
+		return credentials.Identity{}, false
+	}
+	identity.ControlPlaneKeys = slices.DeleteFunc(slices.Clone(identity.ControlPlaneKeys), func(key credentials.PinnedKey) bool {
+		return key.Algorithm != int32(signatures.MLDSA65)
+	})
+	identity.PolicyAlgorithms = []int32{int32(signatures.MLDSA65)}
+	return identity, len(identity.ControlPlaneKeys) > 0
+}
+
+func (c *Client) verifyPluginAssignment(trust *hostops.Trust, envelope *securityv1.SignedEnvelope, expected proto.Message, grant *pluginjobv1.PluginGrant, nonce string, deadline time.Time) error {
+	if task, _ := pluginjob.ByGrant(grant); task.PolicyTask {
+		identity, ok := c.pluginProbeIdentity()
+		if !ok {
+			return errors.New("a pinned panel ML-DSA-65 key is required for probes")
+		}
+		return verifyPluginFrameIdentity(identity, envelope, expected, nonce, deadline)
+	}
+	return verifyPluginFrame(trust, envelope, expected, nonce, deadline)
+}
+
+func verifyPluginFrameIdentity(identity credentials.Identity, envelope *securityv1.SignedEnvelope, expected proto.Message, nonce string, deadline time.Time) error {
+	instruction, err := signing.New(identity, nil).Verify(envelope)
 	if err != nil {
 		return err
 	}
@@ -317,5 +427,5 @@ func (c *Client) reportPluginJob(ctx context.Context, report *pluginjobv1.Report
 }
 
 func newPluginJobClient(c *Client, httpClient connect.HTTPClient, baseURL string) {
-	c.pluginJobs = pluginjobv1connect.NewPluginJobServiceClient(httpClient, baseURL, connect.WithReadMaxBytes(128<<10))
+	c.pluginJobs = pluginjobv1connect.NewPluginJobServiceClient(httpClient, baseURL, connect.WithReadMaxBytes(320<<10), connect.WithSendMaxBytes(576<<10))
 }

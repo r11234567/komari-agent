@@ -23,15 +23,6 @@ import (
 const maxMediaUnlockTunnels = 16
 const maxMediaUnlockTunnelBytes = 8 << 20
 
-var mediaUnlockNonpublic = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("fec0::/10"),
-}
-
 type mediaUnlockBroker struct {
 	socket  *os.File
 	nonce   string
@@ -229,15 +220,7 @@ func dialMediaUnlock(ctx context.Context, host string, port uint16, family uint3
 }
 
 func mediaUnlockAllowedIP(addr netip.Addr, family uint32) bool {
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.Zone() != "" || (family == 4) != addr.Is4() {
-		return false
-	}
-	for _, prefix := range mediaUnlockNonpublic {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	return PublicProbeIP(addr) && (family == 4) == addr.Is4()
 }
 
 func forwardMediaUnlockConnections(listener net.Listener, nonce string) {

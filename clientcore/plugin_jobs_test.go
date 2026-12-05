@@ -8,19 +8,25 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	flags_pkg "github.com/komari-monitor/komari-agent/cmd/flags"
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	"github.com/komari-monitor/komari-agent/core/signing"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1/pluginjobv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -39,6 +45,81 @@ func TestPluginStreamRefreshWaitsForAnActiveReport(t *testing.T) {
 	refresh.end()
 	if !errors.Is(context.Cause(ctx), errPluginCapabilitiesChanged) || refresh.begin() {
 		t.Fatal("changed capabilities must be announced before running another job")
+	}
+}
+
+func TestPolicyPluginLeaseUsesPinnedMLDSAWithoutHostTrust(t *testing.T) {
+	dir := t.TempDir()
+	store, err := credentials.Open(filepath.Join(dir, "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, private, err := signatures.Generate(signatures.MLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPublic, legacyPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := credentials.Identity{AgentID: "node-a", ControlPlaneKeys: []credentials.PinnedKey{
+		{Algorithm: int32(signatures.MLDSA65), KeyID: "panel-pq", Value: base64.StdEncoding.EncodeToString(public)},
+		{Algorithm: int32(signatures.Ed25519), KeyID: "panel-legacy", Value: base64.StdEncoding.EncodeToString(legacyPublic)},
+	}}
+	if err := store.Save(id); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{credentialStore: store}
+	task, _ := pluginjob.ByName("http.probe")
+	request := &pluginjobv1.LeasePluginJobsRequest{
+		AgentId: id.AgentID, StreamChallenge: bytes.Repeat([]byte{2}, 32),
+		Availability: pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED,
+		Versioned:    &pluginjobv1.VersionedTaskCapabilities{PolicyTasks: []*pluginjobv1.TaskRef{task.Key().Ref()}},
+	}
+	lease := &pluginjobv1.PluginLease{
+		AgentId: id.AgentID, StreamChallenge: request.StreamChallenge, JobId: uuid.NewString(), LeaseId: uuid.NewString(),
+		Grant:             &pluginjobv1.PluginGrant{PluginId: "test-plugin", PackageSha256: strings.Repeat("a", 64), TaskRef: task.Key().Ref()},
+		RuntimeGeneration: 1, Deadline: timestamppb.New(time.Now().Add(10 * time.Second)),
+	}
+	if err := task.DecodeParameters(lease, []byte(`{"steps":[{"id":"index","url":"https://test.example","method":"GET","ipFamily":4}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validPluginLease(request, lease); err != nil {
+		t.Fatal(err)
+	}
+	marshal := func(message proto.Message) []byte {
+		t.Helper()
+		data, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	nonce := "plugin-job:" + lease.JobId
+	payload := marshal(&securityv1.SignedInstruction{
+		AgentId: lease.AgentId, Nonce: nonce, IssuedAt: timestamppb.Now(), ExpiresAt: lease.Deadline,
+		InstructionType: string(lease.ProtoReflect().Descriptor().FullName()), Body: marshal(lease),
+	})
+	signature, err := signatures.Sign(signatures.MLDSA65, private, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{
+		{KeyId: "panel-pq", Algorithm: signatures.MLDSA65, Value: signature},
+	}}
+	verify := func() error {
+		return client.verifyPluginAssignment(nil, envelope, lease, lease.Grant, nonce, lease.Deadline.AsTime())
+	}
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	envelope.Signatures[0] = &securityv1.Signature{KeyId: "panel-legacy", Algorithm: signatures.Ed25519, Value: ed25519.Sign(legacyPrivate, payload)}
+	if err := verify(); err == nil {
+		t.Fatal("accepted Ed25519 for policy-controlled probe")
+	}
+	lease.Grant.GrantId = "legacy-grant"
+	if err := validPluginLease(request, lease); err == nil {
+		t.Fatal("accepted a legacy grant for a policy-controlled probe")
 	}
 }
 
@@ -67,6 +148,51 @@ func TestPluginStreamPreservesExecutionTimeBeyondIdleLeaseRefresh(t *testing.T) 
 		}
 	default:
 		t.Fatal("plugin service request did not reach the transport")
+	}
+}
+
+func TestPluginStreamRetriesWithoutPolicyTasksForOlderPanel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("plugin leases run on Linux")
+	}
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := signatures.Generate(signatures.MLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(credentials.Identity{AgentID: "node-a", ControlPlaneKeys: []credentials.PinnedKey{
+		{Algorithm: int32(signatures.MLDSA65), KeyID: "panel", Value: base64.StdEncoding.EncodeToString(public)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan *pluginjobv1.LeasePluginJobsRequest, 2)
+	handler := connect.NewServerStreamHandler(pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
+		func(_ context.Context, request *connect.Request[pluginjobv1.LeasePluginJobsRequest], stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse]) error {
+			requests <- request.Msg
+			if len(request.Msg.GetVersioned().GetPolicyTasks()) != 0 {
+				return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid versioned plugin capability report"))
+			}
+			return stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Heartbeat{Heartbeat: true}})
+		})
+	panel := httptest.NewServer(handler)
+	defer panel.Close()
+	c := &Client{agentID: "node-a", credentialStore: store, cfg: &flags_pkg.Config{EnablePluginProbes: true}}
+	newPluginJobClient(c, panel.Client(), panel.URL)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.pluginJobStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected a probe offer and one compatibility retry, got %d requests", len(requests))
+	}
+	first, second := <-requests, <-requests
+	if len(first.GetVersioned().GetPolicyTasks()) == 0 || len(second.GetVersioned().GetPolicyTasks()) != 0 ||
+		bytes.Equal(first.StreamChallenge, second.StreamChallenge) {
+		t.Fatal("compatibility retry must drop policy tasks and use a new challenge")
 	}
 }
 

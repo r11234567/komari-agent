@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -18,6 +19,9 @@ func RegisterLocalFlags(fs *pflag.FlagSet, config *Config) {
 	fs.StringVar(&config.ServerName, "server-name", "", "Accepted for legacy configurations only")
 	fs.BoolVar(&config.DisableAutoUpdate, "disable-auto-update", false, "Accepted for legacy configurations only; update installed agents with komari-host")
 	fs.BoolVar(&config.DisableRemoteControl, "disable-remote-control", false, "Locally deny all remote control; online approval cannot override this restriction")
+	if runtime.GOOS == "linux" {
+		fs.BoolVar(&config.EnablePluginProbes, "enable-plugin-probes", false, "Allow built-in, bounded plugin probes on this Agent")
+	}
 	fs.BoolVarP(&config.IgnoreUnsafeCert, "ignore-unsafe-cert", "u", false, "Ignore unsafe certificate errors")
 	fs.IntVarP(&config.ReconnectInterval, "reconnect-interval", "c", 5, "Reconnect interval in seconds")
 	fs.IntVar(&config.InfoReportInterval, "info-report-interval", 5, "Interval in minutes for reporting basic info")
