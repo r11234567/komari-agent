@@ -51,24 +51,31 @@ class UnixInstallerTests(unittest.TestCase):
             {"tag_name": "1.2.92", "prerelease": False, "draft": False, "assets": [{"name": pq_manifest}, {"name": host}]},
             {"tag_name": "Snapshot-2611250103", "prerelease": True, "draft": False, "assets": [{"name": pq_manifest}, {"name": pq_host}]},
         ]
+        releases.append({"tag_name": "Snapshot-2612050500", "prerelease": True, "draft": False, "assets": [{"name": manifest}]})
         interpreter = shlex.quote(Path(sys.executable).as_posix())
         script = (f'python3() {{ {interpreter} "$@"; }}; '
-                  'curl() { cat; }; log_error() { echo "$1" >&2; }; ' + resolver +
-                  '\nrelease_manifest_suffix="$3" resolve_release_version linux amd64 "$1" "$2"')
-        for requested, host_required, suffix, expected in [
-            ("", "true", ".release.json", None),
-            ("", "false", ".release.json", "1.2.91"),
-            ("", "true", ".release.pq.json", None),
-            ("", "false", ".release.pq.json", "1.2.92"),
-            ("1.2.89", "true", ".release.json", "1.2.89"),
-            ("Snapshot-2611250103", "true", ".release.pq.json", "Snapshot-2611250103"),
+                  'curl() { cat; }; log_error() { echo "$1" >&2; }; '
+                  'log_warning() { :; }; ' + resolver +
+                  '\nrelease_manifest_suffix="$3"; panel_fingerprint="$5"; ' +
+                  'resolve_release_version linux amd64 "$1" "$2" "$4" && '
+                  'printf "%s %s\\n" "$resolved_version" "$release_manifest_suffix"')
+        for requested, host_required, suffix, required, fingerprint, expected in [
+            ("", "true", ".release.json", "", "", "Snapshot-2611250101 .release.json"),
+            ("", "false", ".release.json", "", "", "1.2.91 .release.json"),
+            ("", "true", ".release.pq.json", "", "", "Snapshot-2611250103 .release.pq.json"),
+            ("", "false", ".release.pq.json", "", "", "1.2.91 .release.json"),
+            ("", "false", ".release.pq.json", "custom-pin", "", "1.2.92 .release.pq.json"),
+            ("", "true", ".release.json", ".release.json", "", None),
+            ("", "false", ".release.json", "", "fingerprint", "Snapshot-2612050500 .release.json"),
+            ("1.2.89", "true", ".release.json", "", "", "1.2.89 .release.json"),
+            ("Snapshot-2611250103", "true", ".release.pq.json", "custom-pin", "", "Snapshot-2611250103 .release.pq.json"),
         ]:
-            with self.subTest(requested=requested, host_required=host_required, suffix=suffix):
-                result = subprocess.run([BASH, "-c", script, "resolver", requested, host_required, suffix],
+            with self.subTest(requested=requested, host_required=host_required, suffix=suffix, required=required):
+                result = subprocess.run([BASH, "-c", script, "resolver", requested, host_required, suffix, required, fingerprint],
                                         input=json.dumps(releases), text=True, capture_output=True, timeout=15)
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("No signed stable release", result.stderr)
+                    self.assertIn("No compatible signed Agent release", result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), expected)
@@ -231,6 +238,7 @@ $env:KOMARI_AGENT_PQ_CA = $null
 $env:KOMARI_RELEASE_PQ_PUBLIC_FILE = $null
 New-Item -ItemType Directory -Path $Stage, $InstallDir | Out-Null
 function Get-ReleaseOpenSSL {{ 'fixture-openssl' }}
+function fixture-openssl {{ $global:LASTEXITCODE = 0; 'ED25519' }}
 function Get-ReleaseVersion {{ 'test' }}
 """
             functions = "\n".join(ps_function(name) for name in ["Quote-Argument", "Join-Arguments", "Get-AgentOption"])
@@ -253,8 +261,8 @@ $ReleaseRepository = 'komari/test'
 $ReleaseManifestSuffix = '.release.json'
 function Invoke-RestMethod {
     param($Uri, $TimeoutSec)
-    $classic = @(@{ name = 'komari-agent-windows-amd64.exe.release.json' })
-    $postQuantum = @(@{ name = 'komari-agent-windows-amd64.exe.release.pq.json' })
+    $classic = @([PSCustomObject]@{ name = 'komari-agent-windows-amd64.exe.release.json' })
+    $postQuantum = @([PSCustomObject]@{ name = 'komari-agent-windows-amd64.exe.release.pq.json' })
     @(
         [PSCustomObject]@{tag_name='1.2.91'; prerelease=$false; draft=$false; assets=@()},
         [PSCustomObject]@{tag_name='1.2.90'; prerelease=$false; draft=$false; assets=$postQuantum},
@@ -263,14 +271,16 @@ function Invoke-RestMethod {
         [PSCustomObject]@{tag_name='Snapshot-2611250102'; prerelease=$true; draft=$false; assets=$classic}
     )
 }
-try { Get-ReleaseVersion } catch { $_.Exception.Message }
+$WarningPreference = 'SilentlyContinue'
+Get-ReleaseVersion
 $ReleaseManifestSuffix = '.release.pq.json'
 Get-ReleaseVersion
+$ReleaseManifestSuffix = '.release.json'
 $InstallVersion = '1.2.89'
 Get-ReleaseVersion
 """
         self.assertEqual(self.run_ps(script).splitlines(), [
-            "No signed stable Windows release found. To use a preview, specify its signed tag with --install-version.",
+            "Snapshot-2611250102",
             "1.2.90", "1.2.89",
         ])
 

@@ -1,5 +1,12 @@
 # 守护进程启动排查
 
+通过已认证的面板 `/bind` 复制对应系统的安装命令。命令包含面板 HTTPS 地址及 SHA-256 指纹。在目标机器执行后，使用终端显示的设备码批准登记。Linux systemd 和 Windows 安装器会在登记完成后启动 Agent。已有节点升级保留凭据和服务原有运行状态。
+
+安装器优先使用可用的 ML-DSA-65 发布签名。系统 OpenSSL 缺少该算法、或选定发布仅提供 Ed25519 签名时，可以用内置 Ed25519 发布密钥验证安装包；指纹登记仍会建立后量子 Agent 通信。自动选版优先选择兼容的签名正式版，无合格正式版时显示提示并选择签名 Snapshot。显式指定 `--install-version` 可固定版本。已装 Rescue 按本机保护的发布者钉扎升级；ML-DSA-65 钉扎的 Rescue 需要有该算法的验签工具。
+
+`--install-legacy-release` 只控制发布包验签。传统登记需要显式传 `--legacy`，并由面板管理员开启兼容开关。`--pq-ca` 和手工 Pin 文件用于保留已部署的旧配置。
+
+
 ## 通过指纹登记或迁移
 
 在 Agent 实际连接的面板 HTTPS 地址打开 `/bind`。完成管理员认证后复制 SHA-256 指纹，在安装器提示时粘贴，或运行 `komari-agent login --endpoint https://panel.example.com`。自动安装接受 `--panel-fingerprint`。登记仍需由管理员在绑定页批准；单次绑定只需输入完整指纹，无需分发公钥文件或打开额外端口。

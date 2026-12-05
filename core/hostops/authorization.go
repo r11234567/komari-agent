@@ -23,17 +23,20 @@ import (
 // Trust is pinned explicitly by a local administrator. Daemon enrollment TOFU
 // keys must never silently become keys allowed to authorize root operations.
 type Trust struct {
-	Version          int                     `json:"version"`
-	AgentID          string                  `json:"agent_id"`
-	Endpoint         string                  `json:"endpoint"`
-	ServiceID        string                  `json:"service_id"`
-	ServiceUser      string                  `json:"service_user"`
-	PanelKeys        []credentials.PinnedKey `json:"panel_keys"`
-	ReleaseKeys      []credentials.PinnedKey `json:"release_keys"`
-	AccessConfigFile string                  `json:"access_config_file,omitempty"`
-	AgentCAFile      string                  `json:"agent_ca_file,omitempty"`
-	AgentPinFile     string                  `json:"agent_pin_file,omitempty"`
-	AgentPanelKey    string                  `json:"agent_panel_key,omitempty"`
+	Version              int                     `json:"version"`
+	AgentID              string                  `json:"agent_id"`
+	Endpoint             string                  `json:"endpoint"`
+	ServiceID            string                  `json:"service_id"`
+	ServiceUser          string                  `json:"service_user"`
+	PanelKeys            []credentials.PinnedKey `json:"panel_keys"`
+	ReleaseKeys          []credentials.PinnedKey `json:"release_keys"`
+	AccessConfigFile     string                  `json:"access_config_file,omitempty"`
+	AgentCAFile          string                  `json:"agent_ca_file,omitempty"`
+	AgentPinFile         string                  `json:"agent_pin_file,omitempty"`
+	TrustRevision        uint64                  `json:"trust_revision,omitempty"`
+	RestartAfterRotation bool                    `json:"restart_after_rotation,omitempty"`
+	TrustSigningKeyID    string                  `json:"trust_signing_key_id,omitempty"`
+	AgentPanelKey        string                  `json:"agent_panel_key,omitempty"`
 }
 
 // Access credentials are local transport settings, never signing authority.
@@ -74,7 +77,7 @@ func (t Trust) Identity() credentials.Identity {
 	if t.AgentCAFile != "" || t.AgentPinFile != "" || t.AgentPanelKey != "" {
 		algorithm = signatures.MLDSA65
 	}
-	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, AgentPanelKey: t.AgentPanelKey, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
+	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, AgentPanelKey: t.AgentPanelKey, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, TrustRevision: t.TrustRevision, TrustSigningKeyID: t.TrustSigningKeyID, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
 }
 
 func (t Trust) PanelHTTPClient(base *http.Client) (*http.Client, error) {

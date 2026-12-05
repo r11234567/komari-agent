@@ -132,6 +132,10 @@ prepare_release_verification() {
         fi
         export KOMARI_AGENT_PQ_CA
     fi
+    if [ "$legacy_enrollment" = true ] && [ -n "$panel_fingerprint${KOMARI_AGENT_PQ_PIN_FILE:-}${KOMARI_AGENT_PQ_CA:-}" ]; then
+        log_error "Choose either --legacy enrollment or a post-quantum panel pin."
+        return 1
+    fi
     if [ "$legacy_release" = true ]; then
         [ -z "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ] || { log_error "Use either an ML-DSA publisher override or --install-legacy-release."; return 1; }
         return 0
@@ -173,80 +177,96 @@ PY
     ) || return 1
     export KOMARI_RELEASE_PQ_PUBLIC_FILE
     fi
-    if ! openssl list -signature-algorithms | grep -Eiq '(^|[^[:alnum:]-])ML-DSA-65([^[:alnum:]-]|$)'; then
-        log_error "Post-quantum release verification requires OpenSSL 3.5 or newer with ML-DSA-65 enabled."
+    if openssl list -signature-algorithms | grep -Ei '(^|[^[:alnum:]-])ML-DSA-65([^[:alnum:]-]|$)' >/dev/null; then
+        release_manifest_suffix=.release.pq.json
+    elif [ -n "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
+        log_error "The configured ML-DSA-65 publisher requires OpenSSL with ML-DSA-65 enabled."
         return 1
     fi
-    release_manifest_suffix=.release.pq.json
 }
 
-require_pq_publisher_for_installation() {
-    [ "$legacy_release" = true ] || return 0
-    [ -z "$panel_fingerprint" ] || { log_error "Post-quantum enrollment requires an ML-DSA-65 signed release."; return 1; }
-    python3 - "$@" <<'PY'
+installed_rescue_release_profile() {
+    [ -n "$1" ] && [ -f "$1" ] || return 0
+    python3 - "$1" <<'PY'
 import json
-import os
 import pathlib
 import sys
 
-def load(path):
-    try:
-        with open(path, "rb") as source:
-            return json.loads(source.read(1 << 20))
-    except FileNotFoundError:
-        return {}
-
-manifest_path, credentials_path = sys.argv[1:]
-try:
-    service = load(manifest_path) if manifest_path else {}
-    policy = service.get("host_policy_file")
-    if policy:
-        trust = pathlib.Path(policy).with_name(service["service_name"] + ".trust.json")
-        host = load(trust)
-        if host.get("agent_ca_file") or host.get("agent_pin_file") or host.get("agent_panel_key"):
-            sys.exit("Existing post-quantum Host requires an ML-DSA-65 signed release")
-    credentials = service.get("credentials_file") or credentials_path
-    if (os.environ.get("KOMARI_AGENT_PQ_CA") or os.environ.get("KOMARI_AGENT_PQ_PIN_FILE")
-            or (credentials and load(credentials).get("key_algorithm") == 6)):
-        sys.exit("Post-quantum Agent installation requires an ML-DSA-65 signed release")
-except (OSError, ValueError, KeyError, TypeError) as error:
-    sys.exit(f"Could not check the installation's release profile: {error}")
+manifest = pathlib.Path(sys.argv[1])
+with manifest.open() as source:
+    installation = json.load(source)
+policy = pathlib.Path(installation["host_policy_file"])
+with policy.open() as source:
+    if not json.load(source)["helper_installed"]:
+        sys.exit(0)
+with policy.with_name(installation["service_name"] + ".trust.json").open() as source:
+    trust = json.load(source)
+algorithms = {key["algorithm"] for key in trust["release_keys"]}
+if algorithms == {1}:
+    print(".release.json")
+elif algorithms == {6}:
+    print(".release.pq.json")
+else:
+    sys.exit("Installed Rescue has no supported pinned publisher profile")
 PY
 }
 
-# Discover release candidates without trusting their asset contents. The exact
-# version and binaries are still verified by the pinned publisher key.
+# GitHub metadata selects a candidate. The pinned publisher still authenticates
+# all staged components. An invalid signature never triggers an algorithm retry.
 resolve_release_version() {
     local platform="$1" arch="$2" version="$3" host_required="$4"
-    if [ -z "$version" ]; then
-        version=$(curl -fsSL --max-time 30 "https://api.github.com/repos/${release_repository}/releases?per_page=10" |
-            python3 -c '
-import json, re, sys
-
-platform, arch, host_required, manifest_suffix = sys.argv[1:]
-suffix = f"-{platform}-{arch}{manifest_suffix}"
-required = {"komari-agent" + suffix}
-if host_required == "true":
-    required.add("komari-host" + suffix)
-for release in json.load(sys.stdin):
-    tag = release["tag_name"]
-    names = {asset["name"] for asset in release["assets"]}
-    if release["draft"] or not required.issubset(names) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tag):
-        continue
-    if not release["prerelease"]:
-        print(tag)
-        break
-else:
-    sys.exit("No signed stable release found for this platform. To use a preview, specify its signed tag with --install-version.")
-' "$platform" "$arch" "$host_required" "$release_manifest_suffix") || return 1
-    fi
-    if [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ || "$version" = latest ]]; then
+    local profile_required="${5:-}" url selection
+    if [ -n "$version" ] && [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ || "$version" = latest ]]; then
         log_error "A concrete release tag is required." >&2
         return 1
     fi
-    printf '%s\n' "$version"
-}
+    if [ -n "$version" ] && { [ "$release_manifest_suffix" = .release.json ] || [ -n "$profile_required" ]; }; then
+        resolved_version="$version"
+        return 0
+    fi
+    url="https://api.github.com/repos/${release_repository}/releases"
+    if [ -n "$version" ]; then url="$url/tags/$version"; else url="$url?per_page=30"; fi
+    selection=$(curl -fsSL --max-time 30 "$url" | python3 -c '
+import json, re, sys
 
+platform, arch, host_required, preferred, required, needs_fingerprint = sys.argv[1:]
+prefixes = [f"komari-agent-{platform}-{arch}"]
+if host_required == "true":
+    prefixes.append(f"komari-host-{platform}-{arch}")
+if required in (".release.json", ".release.pq.json"):
+    prefixes.append(f"komari-agent-rescue-{platform}-{arch}")
+profiles = (preferred, ".release.json") if preferred == ".release.pq.json" and not required else (preferred,)
+releases = json.load(sys.stdin)
+exact = isinstance(releases, dict)
+if exact:
+    releases = [releases]
+    needs_fingerprint = ""
+stable_releases = [release for release in releases if not release["prerelease"]]
+previews = sorted((release for release in releases if release["prerelease"]),
+                  key=lambda release: release["tag_name"], reverse=True)
+for release in stable_releases + previews:
+    tag = release["tag_name"]
+    if release["draft"] or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tag):
+        continue
+    snapshot = re.fullmatch(r"Snapshot-[0-9]{10}", tag)
+    if release["prerelease"] and not snapshot and not exact:
+        continue
+    if needs_fingerprint:
+        stable = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", tag)
+        if not ((snapshot and tag > "Snapshot-2612050452") or (stable and tuple(map(int, stable.groups())) > (1, 2, 99))):
+            continue
+    names = {asset["name"] for asset in release["assets"]}
+    for profile in profiles:
+        if all(name + profile in names for name in prefixes):
+            print(tag, profile)
+            sys.exit(0)
+sys.exit("No compatible signed Agent release found for this platform. SHA-256 enrollment requires a release with fingerprint support.")
+' "$platform" "$arch" "$host_required" "$release_manifest_suffix" "$profile_required" "$panel_fingerprint") || return 1
+    read -r resolved_version release_manifest_suffix <<< "$selection"
+    if [[ "$resolved_version" == Snapshot-* && -z "$version" ]]; then
+        log_warning "Using signed preview $resolved_version because no compatible stable release is available."
+    fi
+}
 # Default values
 service_name="komari-agent"
 target_dir="/usr/lib/komari/komari-agent"
@@ -273,6 +293,7 @@ panel_key_id=""
 panel_public_key=""
 panel_fingerprint=""
 legacy_release=false
+legacy_enrollment=false
 host_service_user=""
 host_access_config=""
  
@@ -367,6 +388,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --install-qga-audit)
             setup_qga_audit=true
+            shift
+            ;;
+        --legacy)
+            legacy_enrollment=true
             shift
             ;;
         --install-legacy-release)
@@ -876,8 +901,6 @@ if [ "$init_system" = systemd ]; then
         log_error "pamtester is still unavailable at /usr/bin/pamtester after dependency installation"; exit 1
     fi
     has_system_ca_bundle || { log_error "No usable system CA bundle found after dependency installation"; exit 1; }
-    require_pq_publisher_for_installation "$installed_manifest" "${credentials_override:-/var/lib/komari/$service_name/credentials.json}" || exit 1
-    prepare_release_verification || exit 1
     # Serialize installer invocations; host commands retain their own independent lock.
     # /run/lock is normally shared and writable. Do not chmod it or require
     # exclusive root ownership of the distribution's shared lock directory.
@@ -912,14 +935,31 @@ if [ "$init_system" = systemd ]; then
     esac
     release_base="https://github.com/${release_repository}/releases"
     [ -z "$github_proxy" ] || release_base="${github_proxy%/}/${release_base}"
-    install_version=$(resolve_release_version linux "$arch" "$install_version" true) || exit 1
+    prepare_release_verification || exit 1
+    if [ "$install_mode" = update ]; then
+        ensure_root_file "$installed_manifest"
+        installed_policy_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["host_policy_file"])' "$installed_manifest") || exit 1
+        ensure_root_file "$installed_policy_path"
+    fi
+    rescue_profile=$(installed_rescue_release_profile "$installed_manifest") || exit 1
+    if [ "$rescue_profile" = .release.pq.json ] && [ "$release_manifest_suffix" != .release.pq.json ]; then
+        log_error "The installed Rescue pins an ML-DSA-65 publisher. Use OpenSSL with ML-DSA-65 to upgrade it."
+        exit 1
+    elif [ "$rescue_profile" = .release.json ]; then
+        if [ -n "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
+            log_error "The configured publisher conflicts with the installed Rescue's Ed25519 publisher."
+            exit 1
+        fi
+        release_manifest_suffix=$rescue_profile
+    fi
+    resolve_release_version linux "$arch" "$install_version" true "${rescue_profile:-${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}}" || exit 1
+    install_version=$resolved_version
     release_path="download/${install_version}"
     ensure_root_dir /var/cache/komari-installer
     staging=$(mktemp -d /var/cache/komari-installer/download.XXXXXXXX) || exit 1
-    if [ "$release_manifest_suffix" = .release.pq.json ] && [ -z "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
-        KOMARI_RELEASE_PQ_PUBLIC_FILE="$staging/publisher.json"
-        printf '%s\n' "$official_pq_publisher" > "$KOMARI_RELEASE_PQ_PUBLIC_FILE"
-        export KOMARI_RELEASE_PQ_PUBLIC_FILE
+    publisher_file="${KOMARI_RELEASE_PQ_PUBLIC_FILE:-$staging/publisher.json}"
+    if [ -z "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
+        printf '%s\n' "$official_pq_publisher" > "$publisher_file"
     fi
     agent_digest=""
     host_digest=""
@@ -940,6 +980,10 @@ if [ "$init_system" = systemd ]; then
         [ "$component" != komari-agent ] || agent_digest="$expected"
         [ "$component" != komari-host ] || host_digest="$expected"
     done
+    if [ -n "$panel_fingerprint" ] && ! "$staging/komari-agent" login --help | grep -F -- --panel-fingerprint >/dev/null; then
+        log_error "The verified Agent release does not support SHA-256 enrollment. Choose a newer signed release."
+        exit 1
+    fi
     if [ "$setup_qga_audit" = true ]; then
         qga_usage=$("$staging/komari-host" setup-qga-audit -h 2>&1) || true
         if [[ "$qga_usage" != *"Usage of setup-qga-audit:"* ]]; then
@@ -1186,7 +1230,7 @@ IDENTITY_FIELDS
             [ -n "$rescue_endpoint" ] || { log_error "Enrollment needs --endpoint https://your-panel; rerun this command with it. Registration is retained."; exit 1; }
             log_info "Opening browser approval enrollment as $service_user (no system password is requested)."
             login_options=()
-            if [ "$legacy_release" = true ]; then
+            if [ "$legacy_enrollment" = true ]; then
                 login_options+=(--legacy)
             elif [ -z "${KOMARI_AGENT_PQ_PIN_FILE:-}${KOMARI_AGENT_PQ_CA:-}" ]; then
                 if [ -z "$panel_fingerprint" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
@@ -1283,7 +1327,7 @@ CHECK_PIN
                     host_trust_args+=(--panel-key-id "$panel_key_id" --panel-public-key "$panel_public_key")
                 fi
                 if [ -n "$node_ca$node_pin$node_panel" ]; then
-                    publisher_fields=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["key_id"]); print(p["public_key"])' "$KOMARI_RELEASE_PQ_PUBLIC_FILE") || exit 1
+                    publisher_fields=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["key_id"]); print(p["public_key"])' "$publisher_file") || exit 1
                     mapfile -t publisher <<< "$publisher_fields"
                     if [ -n "$node_pin" ]; then
                         host_trust_args+=(--pq-pin-file "$node_pin")
@@ -1366,6 +1410,11 @@ ALLOW_HELPER
         fi
     else
         log_info "Registration-only mode: enrollment, host setup and service restart were explicitly skipped."
+    fi
+    if [ "$register_only" != true ] && [ -f "$trust_path" ] &&
+       "$host_path" renew-panel-trust --help 2>&1 | grep -F -- 'Usage of renew-panel-trust:' >/dev/null &&
+       ! "$host_path" renew-panel-trust --manifest "$installed_manifest" --enable-timer; then
+        log_warning "Automatic Host panel key renewal could not be enabled. Check the Host output above."
     fi
     log_success "$install_mode complete: $install_version. Node identity and existing state retained."
     if [ "$setup_qga_audit" = true ]; then
@@ -1463,6 +1512,12 @@ uninstall_previous() {
     if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q "${service_name}.service"; then
         log_info "Stopping and disabling existing systemd service..."
         systemctl stop ${service_name}.service
+        trust_unit="komari-trust-renew-${service_name}"
+        if [ -f "/etc/systemd/system/$trust_unit.timer" ]; then
+            systemctl disable --now "$trust_unit.timer" || return 1
+            systemctl stop "$trust_unit.service" || return 1
+            rm -f -- "/etc/systemd/system/$trust_unit.timer" "/etc/systemd/system/$trust_unit.service"
+        fi
         systemctl disable ${service_name}.service
         rm -f "/etc/systemd/system/${service_name}.service"
         systemctl daemon-reload
@@ -1645,8 +1700,8 @@ if [ "$rescue_enabled" = true ]; then
     log_error "Rescue installation requires Linux with a running systemd service manager."
     exit 1
 fi
-require_pq_publisher_for_installation "" "${credentials_override:-$target_dir/state/credentials.json}" || exit 1
-version_to_install=$(resolve_release_version "$os_name" "$arch" "$install_version" false) || exit 1
+resolve_release_version "$os_name" "$arch" "$install_version" false "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" || exit 1
+version_to_install=$resolved_version
 file_name="komari-agent-${os_name}-${arch}"
 release_base="https://github.com/${release_repository}/releases"
 [ -z "$github_proxy" ] || release_base="${github_proxy%/}/${release_base}"
@@ -2150,7 +2205,7 @@ if [ "$agent_ready" != true ]; then
             login_command+=(env "KOMARI_AGENT_PQ_CA=$KOMARI_AGENT_PQ_CA")
         fi
         login_command+=("$komari_agent_path" login --endpoint "${rescue_endpoint:-panel.example.com}" --credentials-file "$credentials_path")
-        if [ "$legacy_release" = true ]; then
+        if [ "$legacy_enrollment" = true ]; then
             login_command+=(--legacy)
         elif [ -n "$panel_fingerprint" ]; then
             login_command+=(--panel-fingerprint "$panel_fingerprint")
