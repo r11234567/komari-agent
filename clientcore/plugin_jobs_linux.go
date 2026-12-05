@@ -3,6 +3,7 @@ package clientcore
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -16,6 +17,17 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
+
+func watchPluginCapabilities(ctx context.Context, manifest *hostops.Manifest) <-chan struct{} {
+	if manifest == nil || os.Geteuid() != 0 {
+		return nil
+	}
+	changes, err := credentials.WatchLocalFiles(ctx, pluginprobe.CapabilityPaths(manifest)...)
+	if err != nil {
+		return nil // the panel still rotates idle streams on its regular cadence
+	}
+	return changes
+}
 
 func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lease *pluginjobv1.PluginLease) *pluginjobv1.ReportPluginJobRequest {
 	result := &pluginjobv1.ReportPluginJobRequest{

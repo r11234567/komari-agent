@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -21,6 +22,43 @@ import (
 
 const pluginLeaseClockSkew = 5 * time.Second
 
+var errPluginCapabilitiesChanged = errors.New("local plugin capabilities changed")
+
+type pluginStreamRefresh struct {
+	mu      sync.Mutex
+	active  bool
+	pending bool
+	cancel  context.CancelCauseFunc
+}
+
+func (r *pluginStreamRefresh) begin() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending {
+		return false
+	}
+	r.active = true
+	return true
+}
+
+func (r *pluginStreamRefresh) end() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.active = false
+	if r.pending {
+		r.cancel(errPluginCapabilitiesChanged)
+	}
+}
+
+func (r *pluginStreamRefresh) changed() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending = true
+	if !r.active {
+		r.cancel(errPluginCapabilitiesChanged)
+	}
+}
+
 func (c *Client) runPluginJobs(ctx context.Context) {
 	if _, ok := c.identity(); !ok || c.pluginJobs == nil {
 		return
@@ -28,6 +66,10 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 	var retry retryPolicy
 	for ctx.Err() == nil {
 		err := c.pluginJobStream(ctx)
+		if errors.Is(err, errPluginCapabilitiesChanged) {
+			retry.Reset()
+			continue
+		}
 		var reportErr *pluginJobReportError
 		if (!errors.As(err, &reportErr) && isUnsupported(err)) || !retry.Wait(ctx, err) {
 			return
@@ -43,9 +85,26 @@ func (e *pluginJobReportError) Error() string {
 
 func (e *pluginJobReportError) Unwrap() error { return e.cause }
 
-func (c *Client) pluginJobStream(parent context.Context) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+func (c *Client) pluginJobStream(parent context.Context) (result error) {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	refresh := &pluginStreamRefresh{cancel: cancel}
+	if changes := watchPluginCapabilities(ctx, c.hostManifest); changes != nil {
+		go func() {
+			select {
+			case _, ok := <-changes:
+				if ok {
+					refresh.changed()
+				}
+			case <-ctx.Done():
+			}
+		}()
+	}
+	defer func() {
+		if errors.Is(context.Cause(ctx), errPluginCapabilitiesChanged) {
+			result = errPluginCapabilitiesChanged
+		}
+	}()
 	availability, trust, grants, supported := pluginprobe.Availability(ctx, c.hostManifest)
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
@@ -80,7 +139,7 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 		return err
 	}
 	defer stream.Close()
-	return c.receivePluginJobs(ctx, cancel, stream, request.Msg, trust)
+	return c.receivePluginJobs(ctx, func() { cancel(nil) }, stream, request.Msg, trust, refresh)
 }
 
 type pluginJobReceiver interface {
@@ -89,7 +148,7 @@ type pluginJobReceiver interface {
 	Err() error
 }
 
-func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust) (result error) {
+func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust, refresh *pluginStreamRefresh) (result error) {
 	var active *pluginjobv1.PluginLease
 	var stop context.CancelFunc
 	var reporting <-chan struct{}
@@ -158,7 +217,11 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		if c.replayGuard == nil {
 			return errors.New("plugin replay protection is unavailable")
 		}
+		if !refresh.begin() {
+			return errPluginCapabilitiesChanged
+		}
 		if err := c.replayGuard.Consume("plugin-job:"+lease.JobId, lease.Deadline.AsTime()); err != nil {
+			refresh.end()
 			return err
 		}
 		runCtx, runStop := context.WithDeadline(ctx, lease.Deadline.AsTime())
@@ -167,6 +230,7 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		active, stop, reporting, done = lease, runStop, executionStopped, finished
 		go func() {
 			defer close(finished)
+			defer refresh.end()
 			report := c.executePluginJob(runCtx, trust, lease)
 			runStop()
 			close(executionStopped)

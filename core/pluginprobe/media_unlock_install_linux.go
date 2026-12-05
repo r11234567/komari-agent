@@ -49,7 +49,7 @@ func InitializeMediaUnlockPreset(m *hostops.Manifest, name string) (bool, error)
 
 // InstallMediaUnlock installs the release approved by this Agent build.
 // alreadyInstalled reports whether the existing artifact was reused.
-func InstallMediaUnlock(ctx context.Context, m *hostops.Manifest, arm string, client *http.Client) (alreadyInstalled bool, err error) {
+func InstallMediaUnlock(ctx context.Context, m *hostops.Manifest, arm string, client *http.Client, local *os.File) (alreadyInstalled bool, err error) {
 	if _, err := HostTrust(m); err != nil {
 		return false, err
 	}
@@ -84,6 +84,9 @@ func InstallMediaUnlock(ctx context.Context, m *hostops.Manifest, arm string, cl
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	if local != nil {
+		return false, installMediaUnlockArtifact(local, path, digest)
+	}
 	url := "https://github.com/HsukqiLee/MediaUnlockTest/releases/download/" + MediaUnlockRelease + "/unlock-test_linux_" + arch
 	return false, downloadMediaUnlockArtifact(ctx, client, url, path, digest)
 }
@@ -101,13 +104,17 @@ func downloadMediaUnlockArtifact(ctx context.Context, client *http.Client, url, 
 	if response.StatusCode != http.StatusOK || response.ContentLength > mediaUnlockArtifactLimit {
 		return errors.New("MediaUnlockTest release asset unavailable or exceeds size limit")
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, mediaUnlockArtifactLimit+1))
+	return installMediaUnlockArtifact(response.Body, path, digest)
+}
+
+func installMediaUnlockArtifact(source io.Reader, path, digest string) error {
+	data, err := io.ReadAll(io.LimitReader(source, mediaUnlockArtifactLimit+1))
 	if err != nil {
 		return err
 	}
 	sum := sha256.Sum256(data)
 	if len(data) > mediaUnlockArtifactLimit || hex.EncodeToString(sum[:]) != digest {
-		return errors.New("downloaded MediaUnlockTest does not match the approved release")
+		return errors.New("MediaUnlockTest artifact does not match the approved release")
 	}
 	return hostops.AtomicWriteOwned(path, data, 0755, 0, 0)
 }

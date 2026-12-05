@@ -29,7 +29,7 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 sudo komari-host install-media-unlock --manifest /etc/komari/services/komari-agent.json
 ```
 
-命令从上游下载 Agent 配套的固定版本（当前为 `v1.9.10-1788951725`），核对 SHA-256 后原子安装。重复运行会复用已验证的文件。32 位 ARM 节点按 CPU 加上 `--arm 5`、`--arm 6` 或 `--arm 7`。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
+命令从上游下载 Agent 配套的固定版本（当前为 `v1.9.10-1788951725`），核对 SHA-256 后原子安装。无法访问 GitHub 的节点可加 `--file /绝对路径/发布文件`，使用相同的版本和架构校验。重复运行会复用已验证的文件。32 位 ARM 节点按 CPU 加上 `--arm 5`、`--arm 6` 或 `--arm 7`。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
 
 主要检测 AI 服务的节点可以加 `--preset ai`，命令会在 PAM 前列出该版本使用的精确 DNS 域名。只有节点还没有策略文件时才会用预设初始化。固定版本中的 DeepSeek 探测直接使用 IP 字面量，仍会被节点代理拦截。上游新增的跳转域名可根据 Agent 日志显式补充。
 
@@ -65,43 +65,25 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 
 ## IPQA 归档同步
 
-`ipqa.readArchive` 从受保护的导出目录读取。用下面的命令从现有 IPQA 数据目录生成导出，将示例路径替换为节点实际路径。命令只复制 `alerts.log` 与 `v4/`、`v6/` 中符合格式的近期归档，遇到符号链接或不合规文件时会保留上一次导出。
+`ipqa.readArchive` 从受保护的导出目录读取。用下面的命令从现有 IPQA 数据目录生成导出，将示例路径替换为节点实际路径。命令复制 `alerts.log` 和 `v4/`、`v6/` 中符合格式的近期归档。单份归档损坏、超限或尚未写完时会报告并跳过，其他有效数据照常发布。源目录可以使用宿主机管理员控制的路径别名，目录内的符号链接不会被读取。
 
 ```sh
 sudo komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json \
   --source /home/ipqa/.ipqa/data
 ```
 
-手动同步通过后，可在 `/etc/systemd/system/` 中添加 `komari-ipqa-export.service`。`ExecStart` 里的程序、清单和数据目录必须使用该节点的实际绝对路径。
-
-```ini
-[Unit]
-Description=Prepare IPQA archives for Komari
-
-[Service]
-Type=oneshot
-UMask=0077
-ExecStart=/usr/local/bin/komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json --source /home/ipqa/.ipqa/data
-```
-
-然后添加 `komari-ipqa-export.timer`。
-
-```ini
-[Unit]
-Description=Refresh Komari IPQA archive export
-
-[Timer]
-OnCalendar=*:0/5
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
+确认首次导出后，用以下命令每五分钟自动更新。重复安装会保留原设置。若之前手工部署了定时任务，停用旧任务后再启用此定时器。
 
 ```sh
-sudo systemctl daemon-reload
-sudo systemctl enable --now komari-ipqa-export.timer
-sudo systemctl start komari-ipqa-export.service
+sudo komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json \
+  --source /home/ipqa/.ipqa/data --timer install
+sudo komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json --timer status
+```
+
+卸载定时器会保留上次成功导出的数据。
+
+```sh
+sudo komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json --timer remove
 ```
 
 插件仍需在面板选择此节点，并在此节点单独批准 `ipqa.readArchive`。

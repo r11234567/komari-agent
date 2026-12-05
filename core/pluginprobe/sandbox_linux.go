@@ -36,6 +36,11 @@ func PolicyPath(m *hostops.Manifest) string {
 	return filepath.Join(filepath.Dir(m.HostPolicyFile), m.ServiceName+".plugin-jobs.json")
 }
 
+func CapabilityPaths(m *hostops.Manifest) []string {
+	return []string{m.ManifestPath, m.HostPolicyFile, hostops.TrustPath(m), m.HostTool, bwrap,
+		PolicyPath(m), mediaUnlockPolicyPath(m), filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable)}
+}
+
 // HostTrust uses the same protected installation and pins as Rescue Helper.
 func HostTrust(m *hostops.Manifest) (*hostops.Trust, error) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 || m == nil || m.ServiceUser != "root" ||

@@ -1,9 +1,12 @@
 package pluginprobe
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/r11234567/komari-proto/pluginjob"
 )
 
 func TestIPQAExportPublishesBoundedFilesAndRejectsLinks(t *testing.T) {
@@ -20,8 +23,8 @@ func TestIPQAExportPublishesBoundedFilesAndRejectsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "export")
-	if count, err := syncIPQAExportDirectory(source, target); count != 1 || err != nil {
-		t.Fatalf("publish count = %d, err = %v", count, err)
+	if result, err := syncIPQAExportDirectory(source, target, nil); result.Archives != 1 || result.Skipped != 0 || err != nil {
+		t.Fatalf("publish result = %+v, err = %v", result, err)
 	}
 	for path, mode := range map[string]os.FileMode{target: 0700, filepath.Join(target, "v4", archive): 0600, filepath.Join(target, "alerts.log"): 0600} {
 		info, err := os.Stat(path)
@@ -32,25 +35,35 @@ func TestIPQAExportPublishesBoundedFilesAndRejectsLinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(v4, archive), filepath.Join(v4, "2026-12-05_090000.json")); err != nil {
 		t.Fatal(err)
 	}
-	rejected := filepath.Join(filepath.Dir(target), "rejected")
-	if _, err := syncIPQAExportDirectory(source, rejected); err == nil {
-		t.Fatal("export accepted a symlink")
+	if err := os.WriteFile(filepath.Join(v4, "2026-12-05_090001.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(rejected); !os.IsNotExist(err) {
-		t.Fatalf("partial export was published: %v", err)
+	if err := os.WriteFile(filepath.Join(v4, "2026-12-05_090002.json"), bytes.Repeat([]byte{'a'}, pluginjob.MaxSnapshotBytes+1), 0600); err != nil {
+		t.Fatal(err)
 	}
+	next := filepath.Join(filepath.Dir(target), "next")
+	var warnings int
+	result, err := syncIPQAExportDirectory(source, next, func(string, error) { warnings++ })
+	if err != nil || result.Archives != 1 || result.Skipped != 3 || warnings != 3 {
+		t.Fatalf("partial source result = %+v, warnings = %d, err = %v", result, warnings, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(next, "v4"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != archive {
+		t.Fatalf("unexpected archived files: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(next, "alerts.log")); err != nil {
+		t.Fatal(err)
+	}
+
 	if os.Geteuid() == 0 && os.Getenv("KOMARI_TEST_TRUSTED_TEMP") == "1" {
-		if _, err := syncIPQAExportDirectory(source, target); err == nil {
-			t.Fatal("invalid update replaced the existing export")
-		}
 		if err := os.Remove(filepath.Join(v4, "2026-12-05_090000.json")); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Remove(filepath.Join(v4, archive)); err != nil {
 			t.Fatal(err)
 		}
-		if count, err := syncIPQAExportDirectory(source, target); count != 0 || err != nil {
-			t.Fatalf("atomic update count = %d, err = %v", count, err)
+		if result, err := syncIPQAExportDirectory(source, target, nil); result.Archives != 0 || result.Skipped != 2 || err != nil {
+			t.Fatalf("atomic update result = %+v, err = %v", result, err)
 		}
 		if _, err := os.Stat(filepath.Join(target, "v4", archive)); !os.IsNotExist(err) {
 			t.Fatalf("old archive remains in active export: %v", err)

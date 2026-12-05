@@ -25,6 +25,23 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestPluginStreamRefreshWaitsForAnActiveReport(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	refresh := &pluginStreamRefresh{cancel: cancel}
+	if !refresh.begin() {
+		t.Fatal("initial job was rejected")
+	}
+	refresh.changed()
+	if ctx.Err() != nil {
+		t.Fatal("capability change interrupted an active job")
+	}
+	refresh.end()
+	if !errors.Is(context.Cause(ctx), errPluginCapabilitiesChanged) || refresh.begin() {
+		t.Fatal("changed capabilities must be announced before running another job")
+	}
+}
+
 type pluginJobTestTransport func(*http.Request) (*http.Response, error)
 
 func (f pluginJobTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
