@@ -1,6 +1,7 @@
 package requestheaders
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,9 @@ import (
 func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity) (*http.Client, error) {
 	if id.Algorithm() != signatures.MLDSA65 {
 		return base, nil
+	}
+	if os.Getenv(agenttransport.PinFileEnv) != "" && os.Getenv(agenttransport.RootFileEnv) != "" {
+		return nil, errors.New("set only one of KOMARI_AGENT_PQ_PIN_FILE and KOMARI_AGENT_PQ_CA")
 	}
 	if base != nil {
 		if streaming, ok := base.Transport.(*dnsresolver.SmartStreamTransport); ok {
@@ -36,16 +40,13 @@ func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity
 }
 
 func AgentPinFile(id credentials.Identity) string {
-	if id.AgentPinFile != "" {
-		return id.AgentPinFile
-	}
 	if path := os.Getenv(agenttransport.PinFileEnv); path != "" {
 		if absolute, err := filepath.Abs(path); err == nil {
 			return absolute
 		}
 		return path
 	}
-	return ""
+	return id.AgentPinFile
 }
 
 func AgentCAFile(id credentials.Identity) string {

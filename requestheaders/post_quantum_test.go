@@ -3,11 +3,30 @@ package requestheaders
 import (
 	"encoding/base64"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/komari-monitor/komari-agent/core/credentials"
+	"github.com/r11234567/komari-proto/agenttransport"
 	"github.com/r11234567/komari-proto/signatures"
 )
+
+func TestAgentPinFileEnvironmentOverridesStoredPath(t *testing.T) {
+	identity := credentials.Identity{AgentPinFile: filepath.Join(t.TempDir(), "old.pub")}
+	t.Setenv(agenttransport.PinFileEnv, "")
+	if got := AgentPinFile(identity); got != identity.AgentPinFile {
+		t.Fatalf("stored pin = %q", got)
+	}
+	t.Setenv(agenttransport.PinFileEnv, "new.pub")
+	expected, err := filepath.Abs("new.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := AgentPinFile(identity); got != expected {
+		t.Fatalf("configured pin = %q, want %q", got, expected)
+	}
+}
 
 func TestPostQuantumDPoPProof(t *testing.T) {
 	public, private, err := signatures.Generate(signatures.MLDSA65)

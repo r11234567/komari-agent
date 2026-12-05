@@ -398,6 +398,9 @@ and configuration in the panel.`,
 			return errors.New("this machine is not enrolled; run 'komari-agent login' instead")
 		}
 		var privilegeState *privileged.Store
+		if reauthPostQuantumEndpoint != "" && (reauthPostQuantum || os.Getenv(agenttransport.PinFileEnv) != "") {
+			return errors.New("--pq-endpoint uses the dedicated CA; unset KOMARI_AGENT_PQ_PIN_FILE and omit --post-quantum")
+		}
 		if reauthPostQuantum && requestheaders.AgentPinFile(identity) == "" {
 			return errors.New("set KOMARI_AGENT_PQ_PIN_FILE to the independently verified panel public key")
 		}
@@ -432,6 +435,7 @@ and configuration in the panel.`,
 		if reauthPostQuantumEndpoint != "" {
 			target.Endpoint = reauthPostQuantumEndpoint
 			target.KeyAlgorithm = signatures.MLDSA65
+			target.AgentPinFile = ""
 		}
 		client, err := enrollment.NewForIdentity(target, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
 		if err != nil {
