@@ -18,7 +18,7 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|install-media-unlock|sync-ipqa-export|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|install-media-unlock|sync-ipqa-export|import-evidence")
 	}
 	if pluginprobe.IsSandboxCommand(args[0]) {
 		if len(args) != 1 {
@@ -51,6 +51,10 @@ func Run(args []string, out io.Writer) error {
 		return apply(args[1:], out)
 	case "trust":
 		return trust(args[1:], out)
+	case "migrate-pq":
+		return migratePQ(args[1:], out)
+	case "write-pq-enrollment":
+		return writePQEnrollment(args[1:])
 	case "renew-panel-trust":
 		return renewPanelTrust(args[1:], out)
 	case "fetch-helper":

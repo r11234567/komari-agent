@@ -59,6 +59,7 @@ func (c *Client) initializeHost(parent context.Context) error {
 		}
 	}
 	req := connect.NewRequest(&hostv1.NegotiateHostProtocolRequest{AgentId: c.agentIDValue(), ProtocolVersion: 2, ServiceId: c.hostManifest.ServiceName, StartupId: c.startupID, PrivilegeMode: actual, SupportedActions: actions, HostToolVersion: "4-linux-systemd-pam-on-demand-rescue", SupportedRuntimeFields: []uint32{1, 3, 4, 5, 6, 7, 8, 19}})
+	req.Msg.RescueInstalled = proto.Bool(c.hostPolicy.HelperInstalled)
 	c.authorize(req.Header())
 	if _, err := c.host.NegotiateHostProtocol(ctx, req); err != nil {
 		// Older panels reject unknown actions. Preserve their existing host

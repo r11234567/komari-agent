@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/enrollment"
+	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/statelock"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
@@ -426,9 +428,15 @@ pinned trust bundle.
 
 Use this instead of 'logout + login' to avoid losing the machine's history
 and configuration in the panel.`,
-	Example: `  komari-agent reauth`,
-	Args:    cobra.NoArgs,
+	Example: `  komari-agent reauth
+  sudo komari-agent reauth --post-quantum`,
+	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if managed, err := managedPQReauth(); err != nil {
+			return err
+		} else if managed {
+			return runManagedPQReauth(cmd)
+		}
 		store, err := credentials.Open(credentialsPath())
 		if err != nil {
 			return err
@@ -540,6 +548,53 @@ and configuration in the panel.`,
 		}
 		return nil
 	},
+}
+
+func managedPQReauth() (bool, error) {
+	if installedService == nil || installedService.Version != hostops.ManifestVersion || installedService.InitSystem != "systemd" ||
+		(reauthPostQuantumEndpoint == "" && !reauthPostQuantum && reauthFingerprint == "") {
+		return false, nil
+	}
+	m := hostops.Manifest(*installedService)
+	_, err := hostops.ReadTrust(&m)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func runManagedPQReauth(cmd *cobra.Command) error {
+	if reauthPostQuantumEndpoint != "" {
+		return errors.New("for a managed node, use reauth --post-quantum --endpoint with the panel's public HTTPS origin")
+	}
+	m := hostops.Manifest(*installedService)
+	var options []string
+	if cmd.Flags().Changed("endpoint") {
+		options = append(options, "--endpoint", flags.Endpoint)
+	}
+	if reauthFingerprint != "" {
+		options = append(options, "--panel-fingerprint", reauthFingerprint)
+	}
+	if os.Geteuid() != 0 {
+		quoted := []string{"sudo", shellQuote(m.Executable), "reauth", "--post-quantum"}
+		if m.ServiceName == "komari-agent" && serviceManifestPath == "" {
+			quoted[1] = "komari-agent"
+		}
+		if serviceManifestPath != "" {
+			quoted = append(quoted, "--service-manifest", shellQuote(m.ManifestPath))
+		}
+		for index := 0; index < len(options); index += 2 {
+			quoted = append(quoted, options[index], shellQuote(options[index+1]))
+		}
+		return fmt.Errorf("updating protected Host trust requires root; run %s", strings.Join(quoted, " "))
+	}
+	args := append([]string{"migrate-pq", "--manifest", m.ManifestPath}, options...)
+	if err := hostops.TrustedPath(m.HostTool); err != nil {
+		return err
+	}
+	child := exec.CommandContext(cmd.Context(), m.HostTool, args...)
+	child.Stdin, child.Stdout, child.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+	return child.Run()
 }
 
 func printPanelSigningKeys(out io.Writer, keys []credentials.PinnedKey) {

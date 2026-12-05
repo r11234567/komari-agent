@@ -149,11 +149,17 @@ func (t Trust) Validate() error {
 		}
 	}
 	algorithm := t.Identity().Algorithm()
-	for _, keys := range [][]credentials.PinnedKey{t.PanelKeys, t.ReleaseKeys} {
-		for _, k := range keys {
+	if release := t.ReleaseAlgorithm(); release != signatures.Ed25519 && release != signatures.MLDSA65 {
+		return errors.New("unsupported release publisher signing algorithm")
+	}
+	for _, keys := range []struct {
+		pins      []credentials.PinnedKey
+		algorithm securityv1.SignatureAlgorithm
+	}{{t.PanelKeys, algorithm}, {t.ReleaseKeys, t.ReleaseAlgorithm()}} {
+		for _, k := range keys.pins {
 			b, err := base64.StdEncoding.DecodeString(k.Value)
-			if err != nil || signatures.PublicAlgorithm(b) != algorithm || k.KeyID == "" || k.Algorithm != int32(algorithm) {
-				return errors.New("host trust requires named public keys matching the installed security profile")
+			if err != nil || signatures.PublicAlgorithm(b) != keys.algorithm || k.KeyID == "" || k.Algorithm != int32(keys.algorithm) {
+				return errors.New("host trust requires named public keys matching their signing algorithms")
 			}
 		}
 	}
