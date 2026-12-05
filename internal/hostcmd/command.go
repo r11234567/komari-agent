@@ -51,6 +51,8 @@ func Run(args []string, out io.Writer) error {
 		return apply(args[1:], out)
 	case "trust":
 		return trust(args[1:], out)
+	case "renew-panel-trust":
+		return renewPanelTrust(args[1:], out)
 	case "fetch-helper":
 		return fetchHelper(args[1:], out)
 	case "setup-rescue-ssh":

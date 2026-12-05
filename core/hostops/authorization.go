@@ -23,16 +23,20 @@ import (
 // Trust is pinned explicitly by a local administrator. Daemon enrollment TOFU
 // keys must never silently become keys allowed to authorize root operations.
 type Trust struct {
-	Version          int                     `json:"version"`
-	AgentID          string                  `json:"agent_id"`
-	Endpoint         string                  `json:"endpoint"`
-	ServiceID        string                  `json:"service_id"`
-	ServiceUser      string                  `json:"service_user"`
-	PanelKeys        []credentials.PinnedKey `json:"panel_keys"`
-	ReleaseKeys      []credentials.PinnedKey `json:"release_keys"`
-	AccessConfigFile string                  `json:"access_config_file,omitempty"`
-	AgentCAFile      string                  `json:"agent_ca_file,omitempty"`
-	AgentPinFile     string                  `json:"agent_pin_file,omitempty"`
+	Version              int                     `json:"version"`
+	AgentID              string                  `json:"agent_id"`
+	Endpoint             string                  `json:"endpoint"`
+	ServiceID            string                  `json:"service_id"`
+	ServiceUser          string                  `json:"service_user"`
+	PanelKeys            []credentials.PinnedKey `json:"panel_keys"`
+	ReleaseKeys          []credentials.PinnedKey `json:"release_keys"`
+	AccessConfigFile     string                  `json:"access_config_file,omitempty"`
+	AgentCAFile          string                  `json:"agent_ca_file,omitempty"`
+	AgentPinFile         string                  `json:"agent_pin_file,omitempty"`
+	TrustRevision        uint64                  `json:"trust_revision,omitempty"`
+	RestartAfterRotation bool                    `json:"restart_after_rotation,omitempty"`
+	TrustSigningKeyID    string                  `json:"trust_signing_key_id,omitempty"`
+	AgentPanelKey        string                  `json:"agent_panel_key,omitempty"`
 }
 
 // Access credentials are local transport settings, never signing authority.
@@ -70,17 +74,14 @@ func HelperStatusPath(m *Manifest) string {
 }
 func (t Trust) Identity() credentials.Identity {
 	algorithm := signatures.Ed25519
-	if t.AgentCAFile != "" || t.AgentPinFile != "" {
+	if t.AgentCAFile != "" || t.AgentPinFile != "" || t.AgentPanelKey != "" {
 		algorithm = signatures.MLDSA65
 	}
-	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
+	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, AgentPanelKey: t.AgentPanelKey, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, TrustRevision: t.TrustRevision, TrustSigningKeyID: t.TrustSigningKeyID, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
 }
 
 func (t Trust) PanelHTTPClient(base *http.Client) (*http.Client, error) {
-	if t.AgentPinFile != "" {
-		if err := TrustedPath(t.AgentPinFile); err != nil {
-			return nil, err
-		}
+	if t.AgentPinFile != "" || t.AgentPanelKey != "" {
 		access, err := ReadAccess(&t)
 		if err != nil {
 			return nil, err
@@ -88,7 +89,17 @@ func (t Trust) PanelHTTPClient(base *http.Client) (*http.Client, error) {
 		header := make(http.Header)
 		header.Set("Cf-Access-Client-Id", access.ClientID)
 		header.Set("Cf-Access-Client-Secret", access.ClientSecret)
-		return agenttransport.NewSameOriginClient(base, t.Endpoint, t.AgentPinFile, header)
+		if t.AgentPinFile != "" {
+			if err := TrustedPath(t.AgentPinFile); err != nil {
+				return nil, err
+			}
+			return agenttransport.NewSameOriginClient(base, t.Endpoint, t.AgentPinFile, header)
+		}
+		key, err := base64.StdEncoding.Strict().DecodeString(t.AgentPanelKey)
+		if err != nil {
+			return nil, err
+		}
+		return agenttransport.NewSameOriginClientWithKey(base, t.Endpoint, key, header)
 	}
 	if t.AgentCAFile == "" {
 		return base, nil
@@ -124,6 +135,18 @@ func (t Trust) Validate() error {
 	}
 	if t.AgentPinFile != "" && (u.Scheme != "https" || !filepath.IsAbs(t.AgentPinFile) || t.AgentCAFile != "") {
 		return errors.New("same-origin post-quantum Host trust requires HTTPS and an absolute local pin file")
+	}
+	if t.AgentPanelKey != "" {
+		if _, err := agenttransport.CanonicalOrigin(t.Endpoint); err != nil || t.AgentPinFile != "" || t.AgentCAFile != "" {
+			return errors.New("embedded panel trust requires an HTTPS origin and a single transport anchor")
+		}
+		var found bool
+		for _, key := range t.PanelKeys {
+			found = found || key.Value == t.AgentPanelKey
+		}
+		if !found {
+			return errors.New("transport anchor is outside the root-pinned panel trust")
+		}
 	}
 	algorithm := t.Identity().Algorithm()
 	for _, keys := range [][]credentials.PinnedKey{t.PanelKeys, t.ReleaseKeys} {

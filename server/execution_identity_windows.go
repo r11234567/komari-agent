@@ -8,49 +8,50 @@ import (
 	"os/exec"
 	"strings"
 
+	flags "github.com/komari-monitor/komari-agent/cmd/flags"
 	execv1 "github.com/r11234567/komari-proto/gen/go/komari/exec/v1"
 )
 
 const windowsServiceExecOptInEnv = "KOMARI_WINDOWS_ALLOW_SERVICE_EXEC"
 
 var windowsSafeEnvKeys = map[string]struct{}{
-	"ALLUSERSPROFILE":        {},
-	"APPDATA":                {},
-	"COMMONPROGRAMFILES":     {},
+	"ALLUSERSPROFILE":         {},
+	"APPDATA":                 {},
+	"COMMONPROGRAMFILES":      {},
 	"COMMONPROGRAMFILES(X86)": {},
-	"COMMONPROGRAMW6432":     {},
-	"COMPUTERNAME":           {},
-	"COMSPEC":                {},
-	"HOMEDRIVE":              {},
-	"HOMEPATH":               {},
-	"LOCALAPPDATA":           {},
-	"NUMBER_OF_PROCESSORS":   {},
-	"OS":                     {},
-	"PATH":                   {},
-	"PATHEXT":                {},
-	"PROCESSOR_ARCHITECTURE": {},
-	"PROGRAMDATA":            {},
-	"PROGRAMFILES":           {},
-	"PROGRAMFILES(X86)":      {},
-	"PROGRAMW6432":           {},
-	"PSMODULEPATH":           {},
-	"PUBLIC":                 {},
-	"SYSTEMDRIVE":            {},
-	"SYSTEMROOT":             {},
-	"TEMP":                   {},
-	"TMP":                    {},
-	"USERDOMAIN":             {},
-	"USERNAME":               {},
-	"USERPROFILE":            {},
-	"WINDIR":                 {},
+	"COMMONPROGRAMW6432":      {},
+	"COMPUTERNAME":            {},
+	"COMSPEC":                 {},
+	"HOMEDRIVE":               {},
+	"HOMEPATH":                {},
+	"LOCALAPPDATA":            {},
+	"NUMBER_OF_PROCESSORS":    {},
+	"OS":                      {},
+	"PATH":                    {},
+	"PATHEXT":                 {},
+	"PROCESSOR_ARCHITECTURE":  {},
+	"PROGRAMDATA":             {},
+	"PROGRAMFILES":            {},
+	"PROGRAMFILES(X86)":       {},
+	"PROGRAMW6432":            {},
+	"PSMODULEPATH":            {},
+	"PUBLIC":                  {},
+	"SYSTEMDRIVE":             {},
+	"SYSTEMROOT":              {},
+	"TEMP":                    {},
+	"TMP":                     {},
+	"USERDOMAIN":              {},
+	"USERNAME":                {},
+	"USERPROFILE":             {},
+	"WINDIR":                  {},
 }
 
 func configureExecutionIdentity(command *exec.Cmd, spec *execv1.ExecutionSpec) error {
 	if spec.RunAsRoot {
 		return errors.New("root execution is unavailable on Windows")
 	}
-	if !strings.EqualFold(strings.TrimSpace(os.Getenv(windowsServiceExecOptInEnv)), "true") {
-		return errors.New("Windows remote command execution is disabled unless KOMARI_WINDOWS_ALLOW_SERVICE_EXEC=true explicitly opts into service-account execution")
+	if !flags.GlobalConfig.WindowsAllowServiceExec && !strings.EqualFold(strings.TrimSpace(os.Getenv(windowsServiceExecOptInEnv)), "true") {
+		return errors.New("Windows remote command execution requires local --windows-allow-service-exec approval")
 	}
 	command.Dir = spec.WorkingDirectory
 	command.Env = minimalWindowsEnvironment()

@@ -2,6 +2,7 @@ package hostops
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,20 @@ import (
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
 	"github.com/r11234567/komari-proto/signatures"
 )
+
+//go:embed release-signing-key-pq.json
+var officialPQPublisherJSON []byte
+
+func OfficialPQPublisher() credentials.PinnedKey {
+	var metadata struct {
+		KeyID     string `json:"key_id"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal(officialPQPublisherJSON, &metadata); err != nil {
+		panic(err)
+	}
+	return credentials.PinnedKey{Algorithm: int32(signatures.MLDSA65), KeyID: metadata.KeyID, Value: metadata.PublicKey}
+}
 
 // ReleaseManifest is detached from the panel approval. The publisher signs
 // canonical payload bytes, not a file name or a user-provided download URL.

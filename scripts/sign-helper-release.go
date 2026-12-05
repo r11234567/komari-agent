@@ -78,6 +78,12 @@ func (p signingProfile) loadKey() ([]byte, publisherKey, error) {
 	if err != nil || publisher.KeyID != id || publisher.Algorithm != p.name || signatures.PublicAlgorithm(public) != p.algorithm {
 		return nil, publisher, fmt.Errorf("%s publisher metadata does not match the configured signing identity", p.name)
 	}
+	if p.algorithm == signatures.MLDSA65 && os.Getenv("GITHUB_REPOSITORY") == "r11234567/komari-agent" {
+		builtIn := hostops.OfficialPQPublisher()
+		if publisher.KeyID != builtIn.KeyID || publisher.PublicKey != builtIn.Value {
+			return nil, publisher, fmt.Errorf("official ML-DSA-65 release key must match the installer and Host trust")
+		}
+	}
 	// Validate both halves, including keys with a correct public suffix but an
 	// unrelated seed. Such malformed keys would otherwise emit invalid signatures.
 	derived, err := signatures.Public(p.algorithm, key)
@@ -100,7 +106,7 @@ func run() error {
 		return fmt.Errorf("usage: sign-helper-release.go --check [PUBLIC_DIR] | BINARY VERSION OS ARCH")
 	}
 	profiles := []signingProfile{classic}
-	if os.Getenv(pq.env+"_KEY") != "" || os.Getenv(pq.env+"_KEY_ID") != "" || os.Getenv(pq.env+"_PUBLIC_JSON") != "" {
+	if os.Getenv("GITHUB_REPOSITORY") == "r11234567/komari-agent" || os.Getenv(pq.env+"_KEY") != "" || os.Getenv(pq.env+"_KEY_ID") != "" || os.Getenv(pq.env+"_PUBLIC_JSON") != "" {
 		profiles = append(profiles, pq)
 	}
 	var payload []byte

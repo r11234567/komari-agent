@@ -278,7 +278,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	cfg.Version = *version
 	if t.AgentCAFile != "" {
 		cfg.UsePostQuantumEndpoint(t.Endpoint)
-	} else if t.AgentPinFile != "" {
+	} else if t.AgentPinFile != "" || t.AgentPanelKey != "" {
 		cfg.Endpoint, cfg.Action.ControlPlaneURL = t.Endpoint, t.Endpoint
 		cfg.IgnoreUnsafeCert = false
 	}

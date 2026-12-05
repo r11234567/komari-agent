@@ -22,6 +22,10 @@ func RegisterLocalFlags(fs *pflag.FlagSet, config *Config) {
 	if runtime.GOOS == "linux" {
 		fs.BoolVar(&config.EnablePluginProbes, "enable-plugin-probes", false, "Allow built-in, bounded plugin probes on this Agent")
 	}
+	fs.BoolVar(&config.WindowsAllowServiceExec, "windows-allow-service-exec", false, "Permit remote execution as the Windows service account when remote control is enabled")
+	fs.StringVar(&config.PingProbeAllowIPs, "ping-probe-allow-ips", "", "Exact local IP addresses allowed for ping probes, comma separated")
+	fs.StringVar(&config.WorkspaceUsers, "workspace-users", "", "Locally approved OS accounts for WebSSH and files, comma separated")
+	fs.StringVar(&config.TrafficEvidenceInbox, "traffic-evidence-inbox", "", "Local directory for manually collected traffic evidence")
 	fs.BoolVarP(&config.IgnoreUnsafeCert, "ignore-unsafe-cert", "u", false, "Ignore unsafe certificate errors")
 	fs.IntVarP(&config.ReconnectInterval, "reconnect-interval", "c", 5, "Reconnect interval in seconds")
 	fs.IntVar(&config.InfoReportInterval, "info-report-interval", 5, "Interval in minutes for reporting basic info")

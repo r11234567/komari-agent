@@ -1,5 +1,22 @@
 # 守护进程启动排查
 
+通过已认证的面板 `/bind` 复制对应系统的安装命令。命令包含面板 HTTPS 地址及 SHA-256 指纹。在目标机器执行后，使用终端显示的设备码批准登记。Linux systemd 和 Windows 安装器会在登记完成后启动 Agent。已有节点升级保留凭据和服务原有运行状态。
+
+安装器优先使用可用的 ML-DSA-65 发布签名。系统 OpenSSL 缺少该算法、或选定发布仅提供 Ed25519 签名时，可以用内置 Ed25519 发布密钥验证安装包；指纹登记仍会建立后量子 Agent 通信。自动选版优先选择兼容的签名正式版，无合格正式版时显示提示并选择签名 Snapshot。显式指定 `--install-version` 可固定版本。已装 Rescue 按本机保护的发布者钉扎升级；ML-DSA-65 钉扎的 Rescue 需要有该算法的验签工具。
+
+`--install-legacy-release` 只控制发布包验签。传统登记需要显式传 `--legacy`，并由面板管理员开启兼容开关。`--pq-ca` 和手工 Pin 文件用于保留已部署的旧配置。
+
+
+## 通过指纹登记或迁移
+
+在 Agent 实际连接的面板 HTTPS 地址打开 `/bind`。完成管理员认证后复制 SHA-256 指纹，在安装器提示时粘贴，或运行 `komari-agent login --endpoint https://panel.example.com`。自动安装接受 `--panel-fingerprint`。登记仍需由管理员在绑定页批准；单次绑定只需输入完整指纹，无需分发公钥文件或打开额外端口。
+
+已有登记的机器先停止 Agent 和已安装的 Rescue，再以服务账号运行 `komari-agent reauth --post-quantum`。已有专用端口部署追加 `--endpoint https://panel.example.com`。绑定原节点后会保留 UUID 和历史。用 root 执行 `komari-host trust --migrate-pq --manifest /etc/komari/services/komari-agent.json --endpoint https://panel.example.com --agent-id "$NODE_UUID" --panel-fingerprint "$PANEL_SHA256"` 更新独立的 Host 信任，再重新批准特权和 Rescue。
+
+安装器内置官方 ML-DSA-65 发布者公钥，自动选择有签名的正式版。预览版需要显式指定 `--install-version`。验签器需要支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。在旧面板开启传统兼容后，可用 `komari-agent login --legacy` 明确登记为传统节点。
+
+本机权限可直接在服务的 `service-config.json` 设置 `windows_allow_service_exec`、`ping_probe_allow_ips`、`workspace_users` 和 `traffic_evidence_inbox`。使用与服务相同的账号及配置路径。Windows 服务账号远程执行仍需本机管理员授权，Ping 私网目标仍需逐项允许。
+
 ## Linux：升级已安装的 rescue
 
 安装器同时检查受保护 policy、rescue 程序、配置和 systemd 服务。已有 rescue

@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+
+	flags "github.com/komari-monitor/komari-agent/cmd/flags"
 )
 
 const probeAllowIPsEnv = "KOMARI_PING_PROBE_ALLOW_IPS"
@@ -51,13 +53,16 @@ func probeAddressAllowed(address netip.Addr, localAllowed map[netip.Addr]struct{
 func localProbeAddresses() (map[netip.Addr]struct{}, error) {
 	allowed := map[netip.Addr]struct{}{}
 	setting := strings.TrimSpace(os.Getenv(probeAllowIPsEnv))
+	if local := strings.TrimSpace(flags.GlobalConfig.PingProbeAllowIPs); local != "" {
+		setting = local
+	}
 	if setting == "" {
 		return allowed, nil
 	}
 	for _, value := range strings.Split(setting, ",") {
 		address, err := netip.ParseAddr(strings.TrimSpace(value))
 		if err != nil || address.Zone() != "" {
-			return nil, fmt.Errorf("invalid IP in %s", probeAllowIPsEnv)
+			return nil, fmt.Errorf("invalid IP in local ping-probe allowlist")
 		}
 		allowed[address.Unmap()] = struct{}{}
 	}
