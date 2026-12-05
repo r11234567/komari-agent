@@ -128,10 +128,13 @@ function Get-ReleaseVersion {
     if ($Version -and ($Version -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' -or $Version -eq 'latest')) {
         throw "A concrete release tag is required."
     }
-    if ($Version -and ($ReleaseManifestSuffix -eq '.release.json' -or $env:KOMARI_RELEASE_PQ_PUBLIC_FILE)) { return $Version }
+    if ($Version -and ($ReleaseManifestSuffix -eq '.release.json' -or $env:KOMARI_RELEASE_PQ_PUBLIC_FILE)) {
+        return @{ Tag = $Version; ManifestSuffix = $ReleaseManifestSuffix }
+    }
     $Uri = "https://api.github.com/repos/$ReleaseRepository/releases"
     $Uri += if ($Version) { "/tags/$Version" } else { '?per_page=30' }
-    $Releases = @(Invoke-RestMethod -Uri $Uri -TimeoutSec 30)
+    # Invoke-RestMethod can emit the entire JSON array as one pipeline item.
+    $Releases = Invoke-RestMethod -Uri $Uri -TimeoutSec 30
     $Profiles = @($ReleaseManifestSuffix)
     if ($ReleaseManifestSuffix -eq '.release.pq.json' -and -not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) { $Profiles += '.release.json' }
     $Candidates = @($Releases | Where-Object { -not $_.prerelease })
@@ -146,13 +149,15 @@ function Get-ReleaseVersion {
             ($Tag -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or [version]$Tag -le [version]'1.2.99')) { continue }
         foreach ($Profile in $Profiles) {
             if ($Release.assets.name -ccontains "komari-agent-windows-$Arch.exe$Profile") {
-                $script:ReleaseManifestSuffix = $Profile
                 if ($Snapshot -and -not $Version) { Write-Warning "Using signed preview $Tag because no compatible stable release is available." }
-                return $Tag
+                return @{ Tag = $Tag; ManifestSuffix = $Profile }
             }
         }
     }
-    throw "No compatible signed Agent release found for Windows. SHA-256 enrollment requires a release with fingerprint support."
+    if ($PanelFingerprint) {
+        throw "No compatible signed Agent release found for Windows. SHA-256 enrollment requires a release with fingerprint support."
+    }
+    throw "No compatible signed Agent release found for Windows."
 }
 
 function Get-ReleaseUrl([string]$Version, [string]$FileName) {
@@ -509,7 +514,9 @@ if (-not $LegacyRelease) {
         throw "The configured ML-DSA-65 publisher requires OpenSSL with ML-DSA-65 enabled."
     }
 }
-$Version = Get-ReleaseVersion
+$ReleaseSelection = Get-ReleaseVersion
+$Version = $ReleaseSelection.Tag
+$ReleaseManifestSuffix = $ReleaseSelection.ManifestSuffix
 $PrivilegedStatePath = Get-AgentOption "--privileged-state-file" (Join-Path $RuntimeStateDir "privileged.json")
 $ReplayStatePath = Get-AgentOption "--replay-state-file" (Join-Path $RuntimeStateDir "nonces.json")
 $ServiceConfigPath = Join-Path $InstallDir "service-config.json"

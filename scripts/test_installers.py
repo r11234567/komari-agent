@@ -239,7 +239,7 @@ $env:KOMARI_RELEASE_PQ_PUBLIC_FILE = $null
 New-Item -ItemType Directory -Path $Stage, $InstallDir | Out-Null
 function Get-ReleaseOpenSSL {{ 'fixture-openssl' }}
 function fixture-openssl {{ $global:LASTEXITCODE = 0; 'ED25519' }}
-function Get-ReleaseVersion {{ 'test' }}
+function Get-ReleaseVersion {{ @{{Tag = 'test'; ManifestSuffix = '.release.json'}} }}
 """
             functions = "\n".join(ps_function(name) for name in ["Quote-Argument", "Join-Arguments", "Get-AgentOption"])
             layout = "$AgentPath = Join-Path" + between(PS, "\n$AgentPath = Join-Path", "# Fail before stopping")
@@ -254,34 +254,45 @@ function Get-ReleaseVersion {{ 'test' }}
             self.assertTrue(config["replay_state_file"].endswith("nonces.json"))
 
     def test_windows_release_discovery_skips_unsigned_stable_and_drafts(self):
-        script = ps_function("Get-ReleaseVersion") + r"""
+        resolver = ps_function("Get-ReleaseVersion") + r"""
 $Arch = 'amd64'
 $InstallVersion = ''
 $ReleaseRepository = 'komari/test'
 $ReleaseManifestSuffix = '.release.json'
+$env:KOMARI_RELEASE_PQ_PUBLIC_FILE = $null
 function Invoke-RestMethod {
     param($Uri, $TimeoutSec)
     $classic = @([PSCustomObject]@{ name = 'komari-agent-windows-amd64.exe.release.json' })
     $postQuantum = @([PSCustomObject]@{ name = 'komari-agent-windows-amd64.exe.release.pq.json' })
-    @(
+    # Windows PowerShell emits a top-level REST array without enumerating it.
+    ,@(
         [PSCustomObject]@{tag_name='1.2.91'; prerelease=$false; draft=$false; assets=@()},
         [PSCustomObject]@{tag_name='1.2.90'; prerelease=$false; draft=$false; assets=$postQuantum},
-        [PSCustomObject]@{tag_name='Snapshot-2611250103'; prerelease=$true; draft=$true; assets=$classic},
-        [PSCustomObject]@{tag_name='Snapshot-2611250101'; prerelease=$true; draft=$false; assets=$classic},
-        [PSCustomObject]@{tag_name='Snapshot-2611250102'; prerelease=$true; draft=$false; assets=$classic}
+        [PSCustomObject]@{tag_name='Snapshot-2612060103'; prerelease=$true; draft=$true; assets=$classic},
+        [PSCustomObject]@{tag_name='Snapshot-2612060101'; prerelease=$true; draft=$false; assets=$classic},
+        [PSCustomObject]@{tag_name='Snapshot-2612060102'; prerelease=$true; draft=$false; assets=$classic}
     )
 }
 $WarningPreference = 'SilentlyContinue'
-Get-ReleaseVersion
+$selection = Get-ReleaseVersion
+"$($selection.Tag) $($selection.ManifestSuffix)"
 $ReleaseManifestSuffix = '.release.pq.json'
-Get-ReleaseVersion
+$selection = Get-ReleaseVersion
+"$($selection.Tag) $($selection.ManifestSuffix)"
+$PanelFingerprint = 'fingerprint'
+$selection = Get-ReleaseVersion
+"$($selection.Tag) $($selection.ManifestSuffix)"
 $ReleaseManifestSuffix = '.release.json'
 $InstallVersion = '1.2.89'
-Get-ReleaseVersion
+$selection = Get-ReleaseVersion
+"$($selection.Tag) $($selection.ManifestSuffix)"
 """
+        script = "& ([scriptblock]::Create(@'\n" + resolver + "\n'@))\n"
         self.assertEqual(self.run_ps(script).splitlines(), [
-            "Snapshot-2611250102",
-            "1.2.90", "1.2.89",
+            "Snapshot-2612060102 .release.json",
+            "1.2.90 .release.pq.json",
+            "Snapshot-2612060102 .release.json",
+            "1.2.89 .release.json",
         ])
 
     def test_nssm_running_with_failed_child_is_rejected(self):

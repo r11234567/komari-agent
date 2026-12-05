@@ -44,12 +44,12 @@ try {
     $Logs = Get-Content (Join-Path $InstallDir 'logs\agent-stderr.log') -Raw
     Assert-Condition ($Logs -like '*Monitoring Interfaces:*') 'Agent did not reach collectors'
     Assert-Condition ($Logs -notmatch 'Access is denied|permission denied|failed to initialize runtime config|load privileged state:') 'Daemon cannot access its state'
-    # The previously published stable build lacks a publisher signature.
+    # This published build predates Windows Agent publisher signatures.
     # A failed, unverified upgrade must leave the live service and binary intact.
     $ExpectedHash = (Get-FileHash -LiteralPath $AgentPath).Hash
     $Rejected = $false
     try {
-        & $Installer --install-dir $InstallDir --install-service-name $ServiceName --install-version 1.2.89
+        & $Installer --install-dir $InstallDir --install-service-name $ServiceName --install-legacy-release --install-version 1.2.84
     }
     catch { $Rejected = $true }
     Assert-Condition $Rejected 'Unsigned Agent release was accepted'
