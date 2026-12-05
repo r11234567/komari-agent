@@ -19,6 +19,8 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 
 撤销时重复相同命令并加 `--revoke`。撤销在本机立刻生效，活动任务被取消。面板状态在新的插件流建立后更新。更换插件包需要按新摘要选择目标并重新本机授权。关闭或卸载插件、取消节点选择与撤销包审批会停止对应运行实例的任务。V1 与 V2 都走这套流程。
 
+同一插件包在同一节点需要多项任务时，可重复传入 `--task-ref 名称@版本`。命令在 PAM 前列出本次涉及的全部任务，全部通过检查后一次保存。
+
 ## 解锁检测
 
 在每个运行 `mediaUnlock.probe` 的节点预置 MediaUnlockTest 发布版 `v1.9.10-1788951725` 的 Linux 可执行文件。根据该服务清单的 `host_tool` 字段找到 `komari-host` 所在目录，在同一目录将已验证的文件安装为 `media-unlock-test`，由 `root` 拥有，模式为 `0755`。文件及其上级路径必须通过本机受信路径检查。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
@@ -50,3 +52,46 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
   --plugin unlock-test --sha256 56b225062068118f33ac7ba711e8298b2ef7ef2227706b68678baa5bbcc54c24 \
   --task mediaUnlock.probe
 ```
+
+## IPQA 归档同步
+
+`ipqa.readArchive` 从受保护的导出目录读取。用下面的命令从现有 IPQA 数据目录生成导出，将示例路径替换为节点实际路径。命令只复制 `alerts.log` 与 `v4/`、`v6/` 中符合格式的近期归档，遇到符号链接或不合规文件时会保留上一次导出。
+
+```sh
+sudo komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json \
+  --source /home/ipqa/.ipqa/data
+```
+
+手动同步通过后，可在 `/etc/systemd/system/` 中添加 `komari-ipqa-export.service`。`ExecStart` 里的程序、清单和数据目录必须使用该节点的实际绝对路径。
+
+```ini
+[Unit]
+Description=Prepare IPQA archives for Komari
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/komari-host sync-ipqa-export --manifest /etc/komari/services/komari-agent.json --source /home/ipqa/.ipqa/data
+```
+
+然后添加 `komari-ipqa-export.timer`。
+
+```ini
+[Unit]
+Description=Refresh Komari IPQA archive export
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now komari-ipqa-export.timer
+sudo systemctl start komari-ipqa-export.service
+```
+
+插件仍需在面板选择此节点，并在此节点单独批准 `ipqa.readArchive`。

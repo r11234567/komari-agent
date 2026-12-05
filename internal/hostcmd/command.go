@@ -6,9 +6,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
-	"io"
 )
 
 // ReleaseVersion is set by release builds. Never resolve "latest" during a
@@ -17,7 +18,7 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|sync-ipqa-export|import-evidence")
 	}
 	if pluginprobe.IsSandboxCommand(args[0]) {
 		if len(args) != 1 {
@@ -30,6 +31,8 @@ func Run(args []string, out io.Writer) error {
 		return setupPluginSandbox(args[1:], out)
 	case "authorize-plugin-job":
 		return authorizePluginJob(args[1:], out)
+	case "sync-ipqa-export":
+		return syncIPQAExport(args[1:], out)
 	case "setup-qga-audit":
 		return setupQGA(args[1:], out)
 	case "import-evidence":

@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
@@ -94,19 +96,42 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	digest := flags.String("sha256", "", "approved package SHA-256")
 	taskName := flags.String("task", "", "registered task name")
 	version := flags.Uint("version", 1, "task schema version")
-	revoke := flags.Bool("revoke", false, "revoke this package and task")
+	revoke := flags.Bool("revoke", false, "revoke this package and the listed tasks")
+	var keys []pluginjob.TaskKey
+	flags.Func("task-ref", "registered task in name@version form, repeatable", func(raw string) error {
+		name, rawVersion, found := strings.Cut(raw, "@")
+		number, err := strconv.ParseUint(rawVersion, 10, 32)
+		key := pluginjob.TaskKey{Name: name, Version: uint32(number)}
+		if _, registered := pluginjob.ByKey(key); !found || err != nil || !registered || slices.Contains(keys, key) {
+			return errors.New("provide a unique registered task in name@version form")
+		}
+		keys = append(keys, key)
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	task, ok := pluginjob.ByKey(pluginjob.TaskKey{Name: *taskName, Version: uint32(*version)})
-	if flags.NArg() != 0 || *path == "" || uint64(*version) > uint64(^uint32(0)) || !ok {
-		return errors.New("provide --manifest, --plugin, --sha256 and a registered --task from a direct SSH session")
+	if flags.NArg() != 0 || *path == "" {
+		return errors.New("provide --manifest, --plugin, --sha256 and a registered --task or --task-ref from a direct SSH session")
 	}
-	var id [16]byte
-	rand.Read(id[:])
-	grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, TaskName: task.Name, TaskVersion: task.Version, ID: hex.EncodeToString(id[:])}
-	if err := pluginprobe.ValidateGrant(grant); err != nil {
-		return err
+	if len(keys) == 0 {
+		key := pluginjob.TaskKey{Name: *taskName, Version: uint32(*version)}
+		if _, ok := pluginjob.ByKey(key); !ok || uint64(*version) > uint64(^uint32(0)) {
+			return errors.New("provide a registered --task and --version")
+		}
+		keys = append(keys, key)
+	} else if *taskName != "" || *version != 1 {
+		return errors.New("use either --task and --version or --task-ref")
+	}
+	grants := make([]pluginprobe.Grant, 0, len(keys))
+	for _, key := range keys {
+		var id [16]byte
+		rand.Read(id[:])
+		grant := pluginprobe.Grant{PluginID: *pluginID, SHA256: *digest, TaskName: key.Name, TaskVersion: key.Version, ID: hex.EncodeToString(id[:])}
+		if err := pluginprobe.ValidateGrant(grant); err != nil {
+			return err
+		}
+		grants = append(grants, grant)
 	}
 	m, err := hostops.ReadManifest(*path)
 	if err != nil {
@@ -116,8 +141,13 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · %s v%d · revoke=%t\n", trust.AgentID, grant.PluginID, grant.SHA256, task.Name, task.Version, *revoke); err != nil {
+	if _, err := fmt.Fprintf(out, "Agent %s · plugin %s · SHA-256 %s · revoke=%t\n", trust.AgentID, *pluginID, *digest, *revoke); err != nil {
 		return err
+	}
+	for _, key := range keys {
+		if _, err := fmt.Fprintf(out, "  %s@%d\n", key.Name, key.Version); err != nil {
+			return err
+		}
 	}
 	if _, err := authenticate(true); err != nil {
 		return err
@@ -127,27 +157,36 @@ func authorizePluginJob(args []string, out io.Writer) error {
 		return err
 	}
 	defer unlock()
-	trust, err = pluginprobe.HostTrust(m)
+	m, err = hostops.ReadManifest(*path)
 	if err != nil {
 		return err
 	}
-	policy, err := pluginprobe.ReadLocalPolicy(m, trust)
+	currentTrust, err := pluginprobe.HostTrust(m)
+	if err != nil {
+		return err
+	}
+	if currentTrust.AgentID != trust.AgentID || currentTrust.ServiceID != trust.ServiceID {
+		return errors.New("Agent identity changed during approval")
+	}
+	policy, err := pluginprobe.ReadLocalPolicy(m, currentTrust)
 	if err != nil {
 		return err
 	}
 	matches := func(prior pluginprobe.Grant) bool {
 		priorTask, _ := prior.RegisteredTask()
-		return prior.PluginID == grant.PluginID && prior.SHA256 == grant.SHA256 && priorTask.Key() == task.Key()
+		return prior.PluginID == *pluginID && prior.SHA256 == *digest && slices.Contains(keys, priorTask.Key())
 	}
 	policy.Grants = slices.DeleteFunc(policy.Grants, matches)
 	if !*revoke {
-		if len(policy.Grants) >= pluginprobe.MaxGrants {
+		if len(policy.Grants)+len(grants) > pluginprobe.MaxGrants {
 			return errors.New("too many local plugin approvals")
 		}
-		if err := pluginprobe.CheckTaskSandbox(context.Background(), m, task.Key()); err != nil {
-			return err
+		for _, key := range keys {
+			if err := pluginprobe.CheckTaskSandbox(context.Background(), m, key); err != nil {
+				return fmt.Errorf("%s@%d: %w", key.Name, key.Version, err)
+			}
 		}
-		policy.Grants = append(policy.Grants, grant)
+		policy.Grants = append(policy.Grants, grants...)
 	}
 	if err := hostops.WriteJSON(pluginprobe.PolicyPath(m), policy, 0600); err != nil {
 		return err

@@ -14,3 +14,7 @@ func authorizePluginJob([]string, io.Writer) error {
 func setupPluginSandbox([]string, io.Writer) error {
 	return errors.New("plugin sandbox setup requires a root Linux systemd Agent")
 }
+
+func syncIPQAExport([]string, io.Writer) error {
+	return errors.New("IPQA export requires a root Linux systemd Agent")
+}
