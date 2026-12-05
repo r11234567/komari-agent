@@ -195,15 +195,9 @@ func dialMediaUnlock(ctx context.Context, host string, port uint16, family uint3
 	if err != nil {
 		return nil, err
 	}
-	interfaces, err := net.InterfaceAddrs()
+	local, err := localProbeIPs()
 	if err != nil {
 		return nil, err
-	}
-	local := make(map[netip.Addr]bool, len(interfaces))
-	for _, iface := range interfaces {
-		if prefix, err := netip.ParsePrefix(iface.String()); err == nil {
-			local[prefix.Addr().Unmap()] = true
-		}
 	}
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	for _, candidate := range addresses {

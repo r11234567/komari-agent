@@ -94,18 +94,23 @@ func (e *pluginJobReportError) Error() string {
 func (e *pluginJobReportError) Unwrap() error { return e.cause }
 
 func (c *Client) pluginJobStream(parent context.Context) error {
-	err := c.pluginJobStreamWithProbes(parent, true)
-	var rpcErr *connect.Error
-	if errors.As(err, &rpcErr) && rpcErr.Code() == connect.CodeInvalidArgument &&
-		rpcErr.Message() == "invalid versioned plugin capability report" && c.pluginProbeSettings().Enabled {
-		// A pre-probe panel rejects unknown capability fields. Keep its existing
-		// local grants usable, without advertising or accepting policy tasks.
-		return c.pluginJobStreamWithProbes(parent, false)
+	err := c.pluginJobStreamWithProbes(parent, true, true)
+	if rejectsPluginCapabilities(err) {
+		err = c.pluginJobStreamWithProbes(parent, true, false)
+	}
+	if rejectsPluginCapabilities(err) && c.pluginProbeSettings().Enabled {
+		return c.pluginJobStreamWithProbes(parent, false, false)
 	}
 	return err
 }
 
-func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProbes bool) (result error) {
+func rejectsPluginCapabilities(err error) bool {
+	var rpcErr *connect.Error
+	return errors.As(err, &rpcErr) && rpcErr.Code() == connect.CodeInvalidArgument &&
+		rpcErr.Message() == "invalid versioned plugin capability report"
+}
+
+func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProbes, advertiseDiagnostics bool) (result error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	refresh := &pluginStreamRefresh{cancel: cancel}
@@ -131,7 +136,9 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 			const fallbackInterval = 500 * time.Millisecond
 			interval := fallbackInterval
 			if probeChanges != nil {
-				interval = time.Second
+				// Config writes are handled immediately by inotify. This also
+				// rechecks export directories whose changes aren't watched.
+				interval = 20 * time.Second
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -187,10 +194,22 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		}
 		request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
 	}
-	if _, ok := c.pluginProbeIdentity(); ok && advertiseProbes && settings.Enabled {
-		request.Msg.Versioned.ExportNames = exports
-		for _, key := range c.policyPluginTasks(len(exports) != 0) {
-			request.Msg.Versioned.PolicyTasks = append(request.Msg.Versioned.PolicyTasks, key.Ref())
+	if advertiseProbes {
+		_, hasPanelKey := c.pluginProbeIdentity()
+		diagnostic := pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED
+		switch {
+		case !settings.Enabled:
+			diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED
+		case !hasPanelKey:
+			diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED
+		default:
+			request.Msg.Versioned.ExportNames = exports
+			for _, key := range c.policyPluginTasks(len(exports) != 0) {
+				request.Msg.Versioned.PolicyTasks = append(request.Msg.Versioned.PolicyTasks, key.Ref())
+			}
+		}
+		if advertiseDiagnostics {
+			request.Msg.Versioned.ProbePolicyState = diagnostic
 		}
 	}
 	c.authorize(request.Header())

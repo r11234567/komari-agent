@@ -168,7 +168,7 @@ func TestPluginStreamRetriesWithoutPolicyTasksForOlderPanel(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	requests := make(chan *pluginjobv1.LeasePluginJobsRequest, 2)
+	requests := make(chan *pluginjobv1.LeasePluginJobsRequest, 3)
 	handler := connect.NewServerStreamHandler(pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
 		func(_ context.Context, request *connect.Request[pluginjobv1.LeasePluginJobsRequest], stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse]) error {
 			requests <- request.Msg
@@ -186,13 +186,17 @@ func TestPluginStreamRetriesWithoutPolicyTasksForOlderPanel(t *testing.T) {
 	if err := c.pluginJobStream(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(requests) != 2 {
-		t.Fatalf("expected a probe offer and one compatibility retry, got %d requests", len(requests))
+	if len(requests) != 3 {
+		t.Fatalf("expected a probe offer, a retry without diagnostics, and a legacy retry, got %d requests", len(requests))
 	}
-	first, second := <-requests, <-requests
-	if len(first.GetVersioned().GetPolicyTasks()) == 0 || len(second.GetVersioned().GetPolicyTasks()) != 0 ||
-		bytes.Equal(first.StreamChallenge, second.StreamChallenge) {
-		t.Fatal("compatibility retry must drop policy tasks and use a new challenge")
+	first, second, third := <-requests, <-requests, <-requests
+	if len(first.GetVersioned().GetPolicyTasks()) == 0 ||
+		first.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED ||
+		len(second.GetVersioned().GetPolicyTasks()) == 0 ||
+		second.GetVersioned().GetProbePolicyState() != pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_UNSPECIFIED ||
+		len(third.GetVersioned().GetPolicyTasks()) != 0 ||
+		bytes.Equal(first.StreamChallenge, second.StreamChallenge) || bytes.Equal(second.StreamChallenge, third.StreamChallenge) {
+		t.Fatal("compatibility retries must drop diagnostics before dropping policy tasks and use fresh challenges")
 	}
 }
 

@@ -43,6 +43,29 @@ func TestProbeBlocksSpecialAddresses(t *testing.T) {
 	}
 }
 
+func TestProbeRejectsLocalPublicAddressesInEitherFamily(t *testing.T) {
+	local := map[netip.Addr]bool{
+		netip.MustParseAddr("8.8.4.4"):              true,
+		netip.MustParseAddr("2001:4860:4860::8844"): true,
+	}
+	for _, test := range []struct {
+		family uint32
+		remote string
+		local  string
+	}{
+		{4, "1.1.1.1", "::ffff:8.8.4.4"},
+		{6, "2606:4700:4700::1111", "2001:4860:4860::8844"},
+	} {
+		remote, self := netip.MustParseAddr(test.remote), netip.MustParseAddr(test.local)
+		if err := checkProbeDestinations([]netip.Addr{remote}, test.family, local); err != nil {
+			t.Fatalf("public remote address: %v", err)
+		}
+		if err := checkProbeDestinations([]netip.Addr{remote, self}, test.family, local); err != errProbePolicy {
+			t.Fatalf("address set containing a local interface was not rejected: %v", err)
+		}
+	}
+}
+
 func TestProbeHTTPBatchSessionsAndPolicy(t *testing.T) {
 	steps := []*pluginjobv1.HttpProbeStep{
 		{Id: "source", Url: "https://test.example/auth", Method: "GET", IpFamily: 4, Session: "probe", ExtractTokenField: "token"},
@@ -108,7 +131,10 @@ func TestProbeHTTPBatchCountsRedirectsAndBoundsConcurrency(t *testing.T) {
 					}
 					time.Sleep(time.Millisecond)
 					if r.URL.Path == "/start" {
-						return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/end"}}, Body: http.NoBody}, nil
+						return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/end#step%201"}}, Body: http.NoBody}, nil
+					}
+					if r.URL.Path != "/end" || r.URL.Fragment != "" {
+						t.Errorf("unexpected redirect request: %s", r.URL)
 					}
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(strings.Repeat("a", pluginjob.MaxHTTPBody)))}, nil
 				})

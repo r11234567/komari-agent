@@ -47,7 +47,7 @@ func (c *Client) pluginProbeSettings() pluginProbeSettings {
 }
 
 func advertisedProbeExports(settings pluginProbeSettings) []string {
-	if runtime.GOOS != "linux" || len(settings.Exports) > 32 {
+	if runtime.GOOS != "linux" || !settings.Enabled || len(settings.Exports) > 32 {
 		return nil
 	}
 	var names []string

@@ -56,6 +56,31 @@ var probeNonpublic = []netip.Prefix{
 	netip.MustParsePrefix("fec0::/10"),
 }
 
+func localProbeIPs() (map[netip.Addr]bool, error) {
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	local := make(map[netip.Addr]bool, len(interfaces))
+	for _, iface := range interfaces {
+		prefix, err := netip.ParsePrefix(iface.String())
+		if err != nil {
+			return nil, err
+		}
+		local[prefix.Addr().Unmap()] = true
+	}
+	return local, nil
+}
+
+func checkProbeDestinations(addresses []netip.Addr, family uint32, local map[netip.Addr]bool) error {
+	for _, addr := range addresses {
+		if !PublicProbeIP(addr) || addr.Unmap().Is4() != (family == 4) || local[addr.Unmap()] {
+			return errProbePolicy
+		}
+	}
+	return nil
+}
+
 func dialPublicProbe(ctx context.Context, family uint32, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -72,10 +97,12 @@ func dialPublicProbe(ctx context.Context, family uint32, address string) (net.Co
 	if len(addresses) > 64 {
 		return nil, errProbePolicy
 	}
-	for _, addr := range addresses {
-		if !PublicProbeIP(addr) || addr.Unmap().Is4() != (family == 4) {
-			return nil, errProbePolicy
-		}
+	local, err := localProbeIPs()
+	if err != nil {
+		return nil, errProbePolicy
+	}
+	if err := checkProbeDestinations(addresses, family, local); err != nil {
+		return nil, err
 	}
 	dialer := &net.Dialer{}
 	for _, addr := range addresses {
@@ -262,6 +289,7 @@ func runHTTPProbeStep(ctx context.Context, step *pluginjobv1.HttpProbeStep, tran
 				item.Error = "redirect"
 				return item
 			}
+			next.Fragment, next.RawFragment = "", "" // Fragments are never sent over HTTP.
 			// A caller's POST body is scoped to the original origin.
 			if (token != "" || len(body) != 0 && (res.StatusCode == 307 || res.StatusCode == 308)) &&
 				!pluginjob.SameProbeOrigin(step.Url, next.String()) {
