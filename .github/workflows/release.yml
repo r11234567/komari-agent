@@ -109,18 +109,27 @@ jobs:
         env:
           KOMARI_RELEASE_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_SIGNING_KEY }}
           KOMARI_RELEASE_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_SIGNING_PUBLIC_JSON }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_PQ_SIGNING_KEY }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p ci-artifacts
           trap 'echo "$?" > ci-artifacts/preflight-exit.txt' EXIT
-          go run scripts/sign-helper-release.go --check 2>&1 | tee ci-artifacts/signing-preflight.log
+          go run scripts/sign-helper-release.go --check publisher-pins 2>&1 | tee ci-artifacts/signing-preflight.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: release-signing-preflight-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-artifacts/
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-publisher-pins
+          path: publisher-pins/
+          if-no-files-found: error
 
   build-and-attach:
     needs: signing-preflight
@@ -165,6 +174,10 @@ jobs:
         env:
           KOMARI_RELEASE_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_SIGNING_KEY }}
           KOMARI_RELEASE_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_SIGNING_PUBLIC_JSON }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY: ${{ secrets.KOMARI_RELEASE_PQ_SIGNING_KEY }}
+          KOMARI_RELEASE_PQ_SIGNING_KEY_ID: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_KEY_ID }}
+          KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON: ${{ vars.KOMARI_RELEASE_PQ_SIGNING_PUBLIC_JSON }}
           RELEASE_TAG: ${{ needs.signing-preflight.outputs.version }}
           RELEASE_OS: ${{ matrix.goos }}
           RELEASE_ARCH: ${{ matrix.goarch }}
@@ -249,6 +262,17 @@ jobs:
           pattern: release-binaries-*
           path: release-assets
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-publisher-pins
+          path: release-assets
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - name: Verify release signatures against the preflight publisher pins
+        env:
+          RELEASE_TAG: ${{ needs.signing-preflight.outputs.version }}
+        run: node scripts/ci/snapshot-assets.cjs release-assets "$RELEASE_TAG" --all-components
       - name: Publish only after every target builds and signs successfully
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -260,12 +284,8 @@ jobs:
           mkdir -p ci-artifacts
           trap 'echo "$?" > ci-artifacts/publish-exit.txt' EXIT
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
-            gh release upload "$RELEASE_TAG" release-assets/* docs/release-signing-key.json --repo "$RELEASE_REPOSITORY" --clobber 2>&1 | tee ci-artifacts/publish.log
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$RELEASE_REPOSITORY" --clobber 2>&1 | tee ci-artifacts/publish.log
           fi
-      - uses: actions/setup-node@v7
-        if: github.event_name == 'workflow_run'
-        with:
-          node-version-file: .node-version
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: github.event_name == 'workflow_run'
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -291,17 +311,11 @@ jobs:
           [[ "$(node "$gate" latest komari-proto "$proto" contracts.tar.gz SHA256SUMS)" == "$PROTO_TAG" ]]
           jq -n --arg source "$SOURCE_SHA" --arg tag "$TAG" --arg proto "$proto" --arg proto_tag "$PROTO_TAG" --arg image "$DIGEST" \
             '{source_sha:$source,tag:$tag,dependencies:{proto:{sha:$proto,tag:$proto_tag}},features:{qga:true},image_digest:$image}' > release-pins.json
-          for target in $(node scripts/ci/build-matrix.cjs | sed -n 's/^individual=//p' | jq -r '.[] | "\(.goos)-\(.goarch)\(if .goos == "windows" then ".exe" else "" end)"'); do
-            for component in komari-agent komari-agent-rescue komari-host; do
-              test -s "release-assets/$component-$target"
-              test -s "release-assets/$component-$target.release.json"
-            done
-          done
           bash scripts/ci/read-changelog.sh "$TAG" > notes.md
-          gh release create "$TAG" release-assets/* docs/release-signing-key.json release-pins.json \
+          gh release create "$TAG" release-assets/* release-pins.json \
             --draft --target "$SOURCE_SHA" --title "$TAG" --notes-file notes.md
           node "$gate" main komari-agent "$SOURCE_SHA" build.yml codeql.yml
-          node "$gate" draft komari-agent "$SOURCE_SHA" "$TAG" release-assets/* docs/release-signing-key.json release-pins.json
+          node "$gate" draft komari-agent "$SOURCE_SHA" "$TAG" release-assets/* release-pins.json
           bash third_party/komari-proto/scripts/ci/publish-stable-image.sh "$TAG" "ghcr.io/$GITHUB_REPOSITORY" "$DIGEST"
           test "$(node "$gate" latest komari-agent "$SOURCE_SHA" release-signing-key.json release-pins.json)" = "$TAG"
       - uses: actions/upload-artifact@v4

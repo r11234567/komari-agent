@@ -124,7 +124,8 @@ func validateUpgradeConfig(m *hostops.Manifest, t *hostops.Trust, cfg rescue.Con
 		return fmt.Errorf("installed rescue manifest: %w", err)
 	}
 	helperManifest.ManifestPath = m.ManifestPath
-	if *helperManifest != *m || cfg.CredentialsFile != m.CredentialsFile || cfg.AgentID != t.AgentID || cfg.Endpoint != t.Endpoint || cfg.Action.ServiceName != m.ServiceName || cfg.Action.AgentPath != m.Executable {
+	if *helperManifest != *m || cfg.CredentialsFile != m.CredentialsFile || cfg.AgentID != t.AgentID ||
+		(t.AgentCAFile == "" && t.AgentPinFile == "" && cfg.Endpoint != t.Endpoint) || cfg.Action.ServiceName != m.ServiceName || cfg.Action.AgentPath != m.Executable {
 		return errors.New("installed rescue configuration belongs to a different installation")
 	}
 	return nil

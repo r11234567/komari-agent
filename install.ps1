@@ -117,7 +117,7 @@ function Get-ReleaseVersion {
     $Version = $InstallVersion
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$ReleaseRepository/releases?per_page=10" -TimeoutSec 30
-        $Manifest = "komari-agent-windows-$Arch.exe.release.json"
+        $Manifest = "komari-agent-windows-$Arch.exe$ReleaseManifestSuffix"
         $Candidates = @($Releases | Where-Object { -not $_.draft -and $_.assets.name -contains $Manifest })
         $Version = $Candidates | Where-Object { -not $_.prerelease } | Select-Object -First 1 -ExpandProperty tag_name
         if (-not $Version) {
@@ -175,6 +175,44 @@ function Assert-NoReparsePoint([string]$Path) {
     if ($Item -and ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Installation path is a reparse point: $Path"
     }
+}
+
+function Read-PQPublisher([string]$Path) {
+    $Path = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+    if ($Path.StartsWith('\\')) { throw "Choose a local path for the ML-DSA-65 publisher pin." }
+    $Item = Get-Item -LiteralPath $Path -Force
+    if ($Item -isnot [IO.FileInfo] -or $Item.Length -lt 1 -or $Item.Length -gt 8192) {
+        throw "The ML-DSA-65 publisher pin must be a regular file of at most 8 KiB."
+    }
+    $Trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    $Root = [IO.Path]::GetPathRoot($Path)
+    for ($Entry = $Path; $Entry; $Entry = [IO.Path]::GetDirectoryName($Entry)) {
+        Assert-NoReparsePoint $Entry
+        $Acl = Get-Acl -LiteralPath $Entry
+        if ($Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $Trusted) {
+            throw "Publisher pin path has an untrusted owner: $Entry"
+        }
+        $Rights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        if ($Entry -eq $Root) {
+            $Rights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+        }
+        foreach ($Rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($Rule.AccessControlType -eq 'Allow' -and $Rule.IdentityReference.Value -notin $Trusted -and
+                -not ($Rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($Rule.FileSystemRights -band $Rights)) {
+                throw "Publisher pin has an untrusted writable path: $Entry"
+            }
+        }
+    }
+    $Pin = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($Pin.algorithm -cne 'ML-DSA-65' -or -not $Pin.key_id) {
+        throw "Expected an independently installed ML-DSA-65 publisher key."
+    }
+    if ([Convert]::FromBase64String($Pin.public_key).Length -ne 1952) {
+        throw "Invalid ML-DSA-65 public key length."
+    }
+    return $Pin
 }
 
 function Initialize-ProtectedInstallDirectory([string]$Path, [string]$ServiceSid) {
@@ -335,7 +373,7 @@ if ($UninstallOnly) {
     exit 0
 }
 
-function Assert-AgentRelease([string]$Binary, [string]$Manifest, [string]$Version, [string]$Stage) {
+function Get-ReleaseOpenSSL {
     $GitRoots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
         Where-Object { $_ } | Select-Object -Unique
     $OpenSSL = $GitRoots | ForEach-Object { Join-Path $_ 'Git\usr\bin\openssl.exe' } |
@@ -343,16 +381,35 @@ function Assert-AgentRelease([string]$Binary, [string]$Manifest, [string]$Versio
     if (-not $OpenSSL) { throw "Install Git for Windows (system installation) to verify Agent release signatures." }
     Assert-NoReparsePoint (Split-Path -Parent $OpenSSL)
     Assert-NoReparsePoint $OpenSSL
+    if ($env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+        $Algorithms = & $OpenSSL list -signature-algorithms
+        if ($LASTEXITCODE -ne 0 -or -not ($Algorithms -match '\bML-DSA-65\b')) {
+            throw "Post-quantum release verification requires a system Git for Windows with OpenSSL 3.5 or newer and ML-DSA-65 enabled."
+        }
+    }
+    return $OpenSSL
+}
+
+function Assert-AgentRelease([string]$Binary, [string]$Manifest, [string]$Version, [string]$Stage) {
     if ((Get-Item -LiteralPath $Manifest).Length -gt 16384) { throw "Agent release manifest exceeds 16 KiB." }
     $Signed = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-    if ($Signed.key_id -cne 'komari-release-8372cfc532b8f1bf') { throw "Unexpected Agent release publisher key." }
     $Payload = [Convert]::FromBase64String($Signed.payload)
     $Signature = [Convert]::FromBase64String($Signed.signature)
-    if ($Signature.Length -ne 64) { throw "Invalid Agent release signature length." }
+    $KeyId = 'komari-release-8372cfc532b8f1bf'
+    $SignatureSize = 64
+    $Key = [Convert]::FromBase64String('MCowBQYDK2VwAyEABii7plda32t+iJAWXT2zBoy3uOiUuLqZa8dLqwmBQ6o=')
+    if ($Publisher) {
+        $Public = [Convert]::FromBase64String($Publisher.public_key)
+        $KeyId = $Publisher.key_id
+        $SignatureSize = 3309
+        $Prefix = [byte[]]@(0x30,0x82,0x07,0xb2,0x30,0x0b,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x03,0x12,0x03,0x82,0x07,0xa1,0x00)
+        $Key = $Prefix + $Public
+    }
+    if ($Signed.key_id -cne $KeyId -or $Signature.Length -ne $SignatureSize) { throw "Invalid Agent release publisher key or signature." }
     $KeyFile = Join-Path $Stage 'publisher.der'
     $PayloadFile = Join-Path $Stage 'release.payload'
     $SignatureFile = Join-Path $Stage 'release.signature'
-    [IO.File]::WriteAllBytes($KeyFile, [Convert]::FromBase64String('MCowBQYDK2VwAyEABii7plda32t+iJAWXT2zBoy3uOiUuLqZa8dLqwmBQ6o='))
+    [IO.File]::WriteAllBytes($KeyFile, $Key)
     [IO.File]::WriteAllBytes($PayloadFile, $Payload)
     [IO.File]::WriteAllBytes($SignatureFile, $Signature)
     & $OpenSSL pkeyutl -verify -pubin -keyform DER -inkey $KeyFile -rawin -in $PayloadFile -sigfile $SignatureFile | Out-Null
@@ -402,12 +459,38 @@ function Get-VerifiedNssm([string]$Stage) {
     return $Binary
 }
 
-$Version = Get-ReleaseVersion
 $AgentPath = Join-Path $InstallDir "komari-agent.exe"
 $RuntimeStateDir = Join-Path $env:ProgramData "Komari"
 if ($ServiceName -ne "komari-agent") { $RuntimeStateDir = Join-Path $RuntimeStateDir $ServiceName }
 $RuntimeStatePath = Get-AgentOption "--runtime-state-file" (Join-Path $RuntimeStateDir "runtime-config.json")
 $CredentialsPath = Get-AgentOption "--credentials-file" (Join-Path $RuntimeStateDir "credentials.json")
+$PanelPin = $null
+if ($env:KOMARI_AGENT_PQ_PIN_FILE) {
+    if ($env:KOMARI_AGENT_PQ_CA) { throw "Choose only one of KOMARI_AGENT_PQ_PIN_FILE and KOMARI_AGENT_PQ_CA." }
+    $PinSource = Get-Item -LiteralPath $env:KOMARI_AGENT_PQ_PIN_FILE -Force
+    if ($PinSource -isnot [IO.FileInfo] -or $PinSource.Length -lt 1 -or $PinSource.Length -gt 8192) {
+        throw "KOMARI_AGENT_PQ_PIN_FILE must identify a readable panel public key of at most 8 KiB."
+    }
+    $PanelPin = (Get-Content -LiteralPath $PinSource.FullName -Raw).Trim()
+    if ([Convert]::FromBase64String($PanelPin).Length -ne 1952) { throw "Invalid ML-DSA-65 panel public key." }
+}
+$ReleaseManifestSuffix = '.release.json'
+$Publisher = $null
+if (-not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+    $InstalledAlgorithm = $null
+    if (Test-Path -LiteralPath $CredentialsPath -PathType Leaf) {
+        Assert-NoReparsePoint $CredentialsPath
+        $InstalledAlgorithm = (Get-Content -LiteralPath $CredentialsPath -Raw | ConvertFrom-Json).key_algorithm
+    }
+    if ($PanelPin -or $env:KOMARI_AGENT_PQ_CA -or $InstalledAlgorithm -eq 6) {
+        throw "Post-quantum Agent installation requires KOMARI_RELEASE_PQ_PUBLIC_FILE."
+    }
+} else {
+    $Publisher = Read-PQPublisher $env:KOMARI_RELEASE_PQ_PUBLIC_FILE
+    $ReleaseManifestSuffix = '.release.pq.json'
+}
+$OpenSSL = Get-ReleaseOpenSSL
+$Version = Get-ReleaseVersion
 $PrivilegedStatePath = Get-AgentOption "--privileged-state-file" (Join-Path $RuntimeStateDir "privileged.json")
 $ReplayStatePath = Get-AgentOption "--replay-state-file" (Join-Path $RuntimeStateDir "nonces.json")
 $ServiceConfigPath = Join-Path $InstallDir "service-config.json"
@@ -432,6 +515,14 @@ foreach ($Path in @($AgentPath, $Nssm, $ServiceConfigPath, $LogDir, $LegacyRunti
     (Join-Path $InstallDir 'privileged.json'))) {
     Assert-NoReparsePoint $Path
 }
+$PanelPinPath = Join-Path $InstallDir 'panel-pq.pub'
+if ($PanelPin) {
+    Assert-NoReparsePoint $PanelPinPath
+    if ((Test-Path -LiteralPath $PanelPinPath) -and
+        (Get-Content -LiteralPath $PanelPinPath -Raw).Trim() -cne $PanelPin) {
+        throw "The installed panel-pq.pub contains another key. Review and replace it before enrolling."
+    }
+}
 $Stage = Join-Path $InstallDir ".staging-$([Guid]::NewGuid().ToString('N'))"
 $LockPath = Join-Path $InstallDir '.installer.lock'
 Assert-NoReparsePoint $LockPath
@@ -446,11 +537,12 @@ $PreviousService = $null
 $InstalledService = $false
 $Replacing = $false
 $KeepStage = $false
+$CreatedPanelPin = $false
 $Backups = @{}
 try {
     New-Item -ItemType Directory -Path $Stage | Out-Null
     Invoke-WebRequest -Uri (Get-ReleaseUrl $Version $AgentFile) -OutFile $StagedAgentPath -UseBasicParsing
-    Invoke-WebRequest -Uri (Get-ReleaseUrl $Version "$AgentFile.release.json") -OutFile $ManifestPath -UseBasicParsing
+    Invoke-WebRequest -Uri (Get-ReleaseUrl $Version "$AgentFile$ReleaseManifestSuffix") -OutFile $ManifestPath -UseBasicParsing
     Assert-AgentRelease $StagedAgentPath $ManifestPath $Version $Stage
     $StagedNssm = Get-VerifiedNssm $Stage
 
@@ -534,6 +626,12 @@ try {
     $AgentReady = (Test-Path -LiteralPath $CredentialsPath) -or -not [string]::IsNullOrWhiteSpace($AgentToken) -or $LegacyDiscoveryRequested -or
         (@($KomariArgs | Where-Object { $_ -like '--token=?*' -or
             $_ -like '-t=?*' -or $_ -eq '--config' -or $_ -like '--config=?*' }).Count -gt 0)
+    if (-not $AgentReady -and $PanelPin -and -not (Test-Path -LiteralPath $PanelPinPath)) {
+        $StagedPin = Join-Path $Stage 'panel-pq.pub'
+        Set-Content -LiteralPath $StagedPin -Value $PanelPin -Encoding ASCII
+        [IO.File]::Move($StagedPin, $PanelPinPath)
+        $CreatedPanelPin = $true
+    }
     if ($AgentReady) {
         try { Start-ServiceAndWait $ServiceName }
         catch {
@@ -561,6 +659,7 @@ catch {
                 if ($Backups.ContainsKey($Path)) { Copy-Item -LiteralPath $Backups[$Path] -Destination $Path -Force }
                 elseif (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
             }
+            if ($CreatedPanelPin) { Remove-Item -LiteralPath $PanelPinPath -Force }
             if ($PreviousService) {
                 & $Reg delete $ParametersKey /f | Out-Null
                 Assert-NativeCommand "Clearing incomplete service parameters"
@@ -590,6 +689,10 @@ Log-Info "Credentials file: $CredentialsPath"
 if (-not $AgentReady) {
     $LoginEndpoint = if ($AgentEndpoint) { $AgentEndpoint } else { "https://panel.example.com" }
     Log-Info "Enroll in Administrator PowerShell:"
-    Log-Info ("  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") + "'")
+    if ($PanelPin) {
+        Log-Info ('  $env:KOMARI_AGENT_PQ_PIN_FILE = ' + "'" + $PanelPinPath.Replace("'", "''") + "'")
+    }
+    Log-Info ("  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") +
+        "' --credentials-file '" + $CredentialsPath.Replace("'", "''") + "'")
     Log-Info "Then start the service: Restart-Service -Name '$ServiceName'"
 }

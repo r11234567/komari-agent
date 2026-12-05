@@ -10,7 +10,6 @@ package cmd
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -24,16 +23,22 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/enrollment"
+	"github.com/komari-monitor/komari-agent/core/privileged"
+	"github.com/komari-monitor/komari-agent/core/statelock"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/requestheaders"
 	"github.com/komari-monitor/komari-agent/update"
-	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/agenttransport"
+	"github.com/r11234567/komari-proto/signatures"
 	"github.com/spf13/cobra"
 )
 
 const enrollmentTimeout = 15 * time.Minute
 
 var (
-	loginNoPin bool
+	loginNoPin                bool
+	reauthPostQuantumEndpoint string
+	reauthPostQuantum         bool
 )
 
 // credentialsPath resolves where credentials live.
@@ -80,7 +85,12 @@ is the step where a human decides this machine may join.`,
 			return err
 		}
 
-		client, err := enrollment.New(endpoint, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
+		base := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+		client, err := enrollment.New(endpoint, base)
+		postQuantum := os.Getenv(agenttransport.RootFileEnv) != "" || os.Getenv(agenttransport.PinFileEnv) != ""
+		if postQuantum {
+			client, err = enrollment.NewPostQuantum(endpoint, base)
+		}
 		if err != nil {
 			return err
 		}
@@ -103,7 +113,7 @@ is the step where a human decides this machine may join.`,
 		// Trust is established here, on first contact. The operator typed the
 		// panel's address by hand, so recording which keys answered is what
 		// allows a later substitution to be noticed rather than accepted.
-		if !loginNoPin {
+		if !loginNoPin && !postQuantum {
 			if err := pinTrust(ctx, client, store, identity); err != nil {
 				fmt.Fprintf(os.Stderr, "\nWarning: could not pin the panel's signing keys: %v\n", err)
 				fmt.Fprintln(os.Stderr, "Enrollment succeeded. Obtain the panel public key from the approval page and run 'komari-agent trust refresh --public-key'.")
@@ -152,7 +162,7 @@ a human to approve in the panel again. That is the point of an expiry.`,
 		// The server may have just approved an expired identity. Only its signed
 		// refresh response, not a stale local deadline, decides whether it can renew.
 
-		client, err := enrollment.New(identity.Endpoint, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
+		client, err := enrollment.NewForIdentity(identity, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
 		if err != nil {
 			return err
 		}
@@ -304,7 +314,7 @@ var trustRefreshCmd = &cobra.Command{
 	Short: "Refresh panel signing trust or install a verified local pin",
 	Long: `Refresh a signed trust bundle anchored to the existing local pin.
 
-Use --public-key to install an Ed25519 key obtained through a trusted panel
+Use --public-key to install a signing key obtained through a trusted panel
 session. Root-managed installations also use a separate local host trust policy.`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -321,7 +331,7 @@ session. Root-managed installations also use a separate local host trust policy.
 			if !ok || len(identity.ControlPlaneKeys) == 0 {
 				return errors.New("no panel signing key is pinned; supply the verified key using --public-key")
 			}
-			client, err := enrollment.New(identity.Endpoint, dnsresolver.GetHTTPClientWithPreference(10*time.Second, flags.PreferIPVersion))
+			client, err := enrollment.NewForIdentity(identity, dnsresolver.GetHTTPClientWithPreference(10*time.Second, flags.PreferIPVersion))
 			if err != nil {
 				return err
 			}
@@ -348,11 +358,12 @@ session. Root-managed installations also use a separate local host trust policy.
 
 func pinLocalPanelKey(store *credentials.Store, value string) (credentials.PinnedKey, error) {
 	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(value))
-	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return credentials.PinnedKey{}, errors.New("--public-key requires a base64-encoded Ed25519 public key from the panel")
+	identity, ok := store.Identity()
+	if err != nil || !ok || signatures.PublicAlgorithm(raw) != identity.Algorithm() {
+		return credentials.PinnedKey{}, errors.New("--public-key must match the signing algorithm of the stored enrollment")
 	}
 	digest := sha256.Sum256(raw)
-	algorithm := int32(securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519)
+	algorithm := int32(identity.Algorithm())
 	key := credentials.PinnedKey{
 		Algorithm: algorithm,
 		Value:     base64.StdEncoding.EncodeToString(raw),
@@ -386,11 +397,47 @@ and configuration in the panel.`,
 		if !ok || identity.AgentID == "" {
 			return errors.New("this machine is not enrolled; run 'komari-agent login' instead")
 		}
+		var privilegeState *privileged.Store
+		if reauthPostQuantumEndpoint != "" && (reauthPostQuantum || os.Getenv(agenttransport.PinFileEnv) != "") {
+			return errors.New("--pq-endpoint uses the dedicated CA; unset KOMARI_AGENT_PQ_PIN_FILE and omit --post-quantum")
+		}
+		if reauthPostQuantum && requestheaders.AgentPinFile(identity) == "" {
+			return errors.New("set KOMARI_AGENT_PQ_PIN_FILE to the independently verified panel public key")
+		}
+		if (reauthPostQuantum || reauthPostQuantumEndpoint != "") && identity.Algorithm() != signatures.MLDSA65 {
+			state, err := privileged.Open(flags.PrivilegedStateFile)
+			if err != nil {
+				return fmt.Errorf("open privileged state for post-quantum migration: %w", err)
+			}
+			release, err := statelock.Acquire(state.Path() + ".daemon.lock")
+			if err != nil {
+				return fmt.Errorf("stop the Agent before reauthenticating on the post-quantum endpoint: %w", err)
+			}
+			defer release()
+			privilegeState, err = privileged.Open(state.Path())
+			if err != nil {
+				return err
+			}
+		}
 		// A local refresh expiry timestamp cannot tell whether the panel has
 		// revoked or rejected the stored refresh token, so never block reauth on
 		// a local deadline.
 
-		client, err := enrollment.New(identity.Endpoint, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
+		target := identity
+		if reauthPostQuantum {
+			target.KeyAlgorithm = signatures.MLDSA65
+			target.AgentPinFile = requestheaders.AgentPinFile(identity)
+			target.AgentCAFile = ""
+			if cmd.Flags().Changed("endpoint") {
+				target.Endpoint = flags.Endpoint
+			}
+		}
+		if reauthPostQuantumEndpoint != "" {
+			target.Endpoint = reauthPostQuantumEndpoint
+			target.KeyAlgorithm = signatures.MLDSA65
+			target.AgentPinFile = ""
+		}
+		client, err := enrollment.NewForIdentity(target, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
 		if err != nil {
 			return err
 		}
@@ -407,6 +454,13 @@ and configuration in the panel.`,
 		})
 		if err != nil {
 			return err
+		}
+
+		if privilegeState != nil {
+			if err := privilegeState.ResetForReenrollment(); err != nil {
+				return fmt.Errorf("reset privileged approval for post-quantum migration: %w", err)
+			}
+			fmt.Fprintln(out, "Privileged settings require fresh approval after changing the Agent signing key.")
 		}
 
 		if err := store.Save(renewed); err != nil {
@@ -436,18 +490,22 @@ func printPanelSigningKeys(out io.Writer, keys []credentials.PinnedKey) {
 	now := time.Now()
 	for _, key := range keys {
 		raw, err := base64.StdEncoding.DecodeString(key.Value)
-		if key.Algorithm != int32(securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519) ||
-			len(raw) != ed25519.PublicKeySize || err != nil || key.KeyID == "" ||
+		algorithm := signatures.PublicAlgorithm(raw)
+		if algorithm == 0 || key.Algorithm != int32(algorithm) || err != nil || key.KeyID == "" ||
 			now.Before(key.NotBefore) || (key.NotAfter != nil && !now.Before(*key.NotAfter)) {
 			continue
 		}
-		fmt.Fprintf(out, "Panel signing key ID: %s\nPanel Ed25519 public key (base64): %s\n", key.KeyID, key.Value)
+		if algorithm == signatures.Ed25519 {
+			fmt.Fprintf(out, "Panel signing key ID: %s\nPanel Ed25519 public key (base64): %s\n", key.KeyID, key.Value)
+		} else {
+			fmt.Fprintf(out, "Panel signing key ID: %s\nPanel ML-DSA-65 public key (base64): %s\n", key.KeyID, key.Value)
+		}
 		shown = true
 	}
 	if shown {
 		fmt.Fprintln(out, "Compare these public keys with the signing keys shown on the panel's approval page before configuring root host trust.")
 	} else {
-		fmt.Fprintln(out, "No current Ed25519 panel pin is available. View the panel's approval page for its signing keys.")
+		fmt.Fprintln(out, "No current panel signing pin is available. View the panel's approval page for its signing keys.")
 	}
 }
 
@@ -490,7 +548,10 @@ func printInstructionTo(out io.Writer, instruction enrollment.Instruction) {
 
 func init() {
 	loginCmd.Flags().BoolVar(&loginNoPin, "no-pin", false, "Skip pinning the panel signing keys during enrollment")
-	trustRefreshCmd.Flags().String("public-key", "", "Verified panel Ed25519 public key in base64")
+	reauthCmd.Flags().StringVar(&reauthPostQuantumEndpoint, "pq-endpoint", "", "Reapprove this Agent with an ML-DSA-65 identity on the dedicated HTTPS endpoint")
+	reauthCmd.Flags().BoolVar(&reauthPostQuantum, "post-quantum", false, "Reapprove this Agent with an ML-DSA-65 identity on its existing HTTPS origin")
+	reauthCmd.MarkFlagsMutuallyExclusive("post-quantum", "pq-endpoint")
+	trustRefreshCmd.Flags().String("public-key", "", "Verified panel signing public key in base64")
 	trustCmd.AddCommand(trustShowCmd, trustRefreshCmd)
 	RootCmd.AddCommand(loginCmd, refreshCmd, reauthCmd, statusCmd, logoutCmd, trustCmd)
 }

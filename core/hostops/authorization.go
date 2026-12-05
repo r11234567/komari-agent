@@ -2,9 +2,9 @@ package hostops
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"time"
@@ -12,9 +12,11 @@ import (
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/signing"
+	"github.com/r11234567/komari-proto/agenttransport"
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	hostv1 "github.com/r11234567/komari-proto/gen/go/komari/host/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -29,6 +31,8 @@ type Trust struct {
 	PanelKeys        []credentials.PinnedKey `json:"panel_keys"`
 	ReleaseKeys      []credentials.PinnedKey `json:"release_keys"`
 	AccessConfigFile string                  `json:"access_config_file,omitempty"`
+	AgentCAFile      string                  `json:"agent_ca_file,omitempty"`
+	AgentPinFile     string                  `json:"agent_pin_file,omitempty"`
 }
 
 // Access credentials are local transport settings, never signing authority.
@@ -65,7 +69,34 @@ func HelperStatusPath(m *Manifest) string {
 	return filepath.Join("/run/komari", m.ServiceName+".helper.json")
 }
 func (t Trust) Identity() credentials.Identity {
-	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{1}, PolicyMinimumSignatures: 1}
+	algorithm := signatures.Ed25519
+	if t.AgentCAFile != "" || t.AgentPinFile != "" {
+		algorithm = signatures.MLDSA65
+	}
+	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
+}
+
+func (t Trust) PanelHTTPClient(base *http.Client) (*http.Client, error) {
+	if t.AgentPinFile != "" {
+		if err := TrustedPath(t.AgentPinFile); err != nil {
+			return nil, err
+		}
+		access, err := ReadAccess(&t)
+		if err != nil {
+			return nil, err
+		}
+		header := make(http.Header)
+		header.Set("Cf-Access-Client-Id", access.ClientID)
+		header.Set("Cf-Access-Client-Secret", access.ClientSecret)
+		return agenttransport.NewSameOriginClient(base, t.Endpoint, t.AgentPinFile, header)
+	}
+	if t.AgentCAFile == "" {
+		return base, nil
+	}
+	if err := TrustedPath(t.AgentCAFile); err != nil {
+		return nil, err
+	}
+	return agenttransport.NewClient(base, t.Endpoint, t.AgentCAFile)
 }
 func ReadTrust(m *Manifest) (*Trust, error) {
 	var t Trust
@@ -88,11 +119,18 @@ func (t Trust) Validate() error {
 	if t.Version != 2 || t.AgentID == "" || !ValidService(t.ServiceID) || !ValidService(t.ServiceUser) || len(t.PanelKeys) == 0 {
 		return errors.New("incomplete host trust")
 	}
+	if t.AgentCAFile != "" && (u.Scheme != "https" || !filepath.IsAbs(t.AgentCAFile) || t.AccessConfigFile != "") {
+		return errors.New("post-quantum Host trust requires direct HTTPS and an absolute local CA file")
+	}
+	if t.AgentPinFile != "" && (u.Scheme != "https" || !filepath.IsAbs(t.AgentPinFile) || t.AgentCAFile != "") {
+		return errors.New("same-origin post-quantum Host trust requires HTTPS and an absolute local pin file")
+	}
+	algorithm := t.Identity().Algorithm()
 	for _, keys := range [][]credentials.PinnedKey{t.PanelKeys, t.ReleaseKeys} {
 		for _, k := range keys {
 			b, err := base64.StdEncoding.DecodeString(k.Value)
-			if err != nil || len(b) != ed25519.PublicKeySize || k.KeyID == "" || k.Algorithm != 1 {
-				return errors.New("host trust requires named Ed25519 public keys")
+			if err != nil || signatures.PublicAlgorithm(b) != algorithm || k.KeyID == "" || k.Algorithm != int32(algorithm) {
+				return errors.New("host trust requires named public keys matching the installed security profile")
 			}
 		}
 	}

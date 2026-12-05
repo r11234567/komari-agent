@@ -52,6 +52,22 @@ func TestNormalizeEndpointRejectsNonHTTPTransport(t *testing.T) {
 	}
 }
 
+func TestPostQuantumRescueUsesDirectEndpointForRequestsAndFirewall(t *testing.T) {
+	config := Config{
+		Endpoint:             "https://legacy.example",
+		Action:               ActionConfig{ControlPlaneURL: "https://legacy.example"},
+		IgnoreUnsafeCert:     true,
+		CFAccessClientID:     "legacy-id",
+		CFAccessClientSecret: "legacy-secret",
+	}
+	const endpoint = "https://agent.example:25874"
+	config.UsePostQuantumEndpoint(endpoint)
+	if config.Endpoint != endpoint || config.Action.ControlPlaneURL != endpoint ||
+		config.IgnoreUnsafeCert || config.CFAccessClientID != "" || config.CFAccessClientSecret != "" {
+		t.Fatal("Rescue migration retained legacy transport settings")
+	}
+}
+
 func TestFinalOutputIsBoundedAndMarksStderr(t *testing.T) {
 	result := finalOutput(ActionResult{Stdout: []byte("ok"), Stderr: []byte("warning")}, 7)
 	if len(result) > maximumEventOutput || !strings.Contains(string(result), "[stderr]\nwarning") {

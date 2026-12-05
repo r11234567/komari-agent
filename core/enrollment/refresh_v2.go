@@ -2,6 +2,7 @@ package enrollment
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -42,15 +43,23 @@ func signRefreshV2(identity credentials.Identity) (*securityv1.SignedEnvelope, e
 	if _, err := uuid.Parse(identity.PendingRefresh.RequestID); err != nil {
 		return nil, errors.New("invalid pending refresh ID")
 	}
-	key, err := identity.SigningKey()
+	signer, _, err := identity.Signer()
 	if err != nil {
 		return nil, err
+	}
+	if ed, ok := signer.(ed25519.PrivateKey); ok {
+		defer clear(ed)
 	}
 	payload, err := json.Marshal(refreshV2Request{Protocol: 2, AgentID: identity.AgentID, RefreshToken: identity.RefreshToken, RequestID: identity.PendingRefresh.RequestID, Generation: identity.Generation, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Nonce: uuid.NewString()})
 	if err != nil {
 		return nil, err
 	}
-	return &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{Algorithm: securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519, Value: ed25519.Sign(key, payload), KeyId: identity.KeyID}}}, nil
+	algorithm := identity.Algorithm()
+	signature, err := signer.Sign(nil, payload, crypto.Hash(0))
+	if err != nil {
+		return nil, err
+	}
+	return &securityv1.SignedEnvelope{Payload: payload, Signatures: []*securityv1.Signature{{Algorithm: algorithm, Value: signature, KeyId: identity.KeyID}}}, nil
 }
 
 func verifyRefreshV2Response(envelope *securityv1.SignedEnvelope, identity credentials.Identity, issued *enrollmentv1.AgentCredentials) (uint64, error) {

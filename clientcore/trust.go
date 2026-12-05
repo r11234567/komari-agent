@@ -19,7 +19,7 @@ func (c *Client) runVerifiedTrustRenewal(ctx context.Context) {
 	if !ok || len(before.ControlPlaneKeys) == 0 {
 		return
 	}
-	client, err := enrollment.New(before.Endpoint, dnsresolver.GetHTTPClientWithPreference(5*time.Second, flags.GlobalConfig.PreferIPVersion))
+	client, err := enrollment.NewForIdentity(before, dnsresolver.GetHTTPClientWithPreference(5*time.Second, flags.GlobalConfig.PreferIPVersion))
 	if err != nil {
 		return
 	}

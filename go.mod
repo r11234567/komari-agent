@@ -1,13 +1,13 @@
 module github.com/komari-monitor/komari-agent
 
-go 1.26.0
+go 1.27.4
 
 require (
 	connectrpc.com/connect v1.21.1
 	github.com/UserExistsError/conpty v0.1.4
 	github.com/cilium/ebpf v0.22.0
 	github.com/creack/pty v1.1.24
-	github.com/go-ole/go-ole v1.2.6
+	github.com/go-ole/go-ole v1.3.0
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/prometheus-community/pro-bing v0.9.1
@@ -24,7 +24,7 @@ require (
 )
 
 require (
-	github.com/cloudflare/circl v1.6.4 // indirect
+	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect

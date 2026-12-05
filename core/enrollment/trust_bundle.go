@@ -3,7 +3,6 @@ package enrollment
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -15,10 +14,11 @@ import (
 	"github.com/komari-monitor/komari-agent/core/signing"
 	enrollmentv1 "github.com/r11234567/komari-proto/gen/go/komari/enrollment/v1"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
-const trustAlgorithm = securityv1.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519
+const trustAlgorithm = signatures.Ed25519
 
 // FetchVerifiedTrustBundle advances trust only from an existing local pin.
 func (c *Client) FetchVerifiedTrustBundle(ctx context.Context, identity credentials.Identity) (credentials.Identity, error) {
@@ -37,6 +37,7 @@ func (c *Client) FetchVerifiedTrustBundle(ctx context.Context, identity credenti
 }
 
 func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope *securityv1.SignedEnvelope, now time.Time) (credentials.Identity, error) {
+	algorithm := identity.Algorithm()
 	var instruction securityv1.SignedInstruction
 	if len(envelope.GetPayload()) == 0 || len(envelope.GetPayload()) > 256<<10 || len(envelope.GetSignatures()) != 1 ||
 		proto.Unmarshal(envelope.GetPayload(), &instruction) != nil {
@@ -49,6 +50,9 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 	}
 	anchors := make(map[string]credentials.PinnedKey, len(identity.ControlPlaneKeys))
 	for _, key := range identity.ControlPlaneKeys {
+		if key.Algorithm != int32(algorithm) {
+			continue
+		}
 		if identity.TrustSigningKeyID != "" {
 			if key.KeyID == identity.TrustSigningKeyID {
 				anchors[key.KeyID] = key
@@ -73,7 +77,7 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 			!validTrustSignature(key, proof) {
 			return identity, errors.New("panel key rotation is not authorized by the preceding key")
 		}
-		next, err := trustKey(rotation.GetKey())
+		next, err := trustKey(rotation.GetKey(), algorithm)
 		if err != nil || next.NotBefore.After(now) || next.NotAfter != nil {
 			return identity, errors.New("panel key rotation has an invalid successor")
 		}
@@ -85,7 +89,7 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 	if !ok || (revision != 0 && revision != bundle.GetRevision()) {
 		return identity, errors.New("trust bundle signer is outside the locally trusted rotation chain")
 	}
-	anchor := credentials.Identity{AgentID: identity.AgentID, ControlPlaneKeys: []credentials.PinnedKey{key}}
+	anchor := credentials.Identity{AgentID: identity.AgentID, KeyAlgorithm: algorithm, ControlPlaneKeys: []credentials.PinnedKey{key}}
 	verified, err := signing.New(anchor, nil).Verify(envelope)
 	if err != nil {
 		return identity, err
@@ -97,14 +101,14 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 		return identity, errors.New("trust bundle is outside its authorization window")
 	}
 	policy := bundle.GetPolicy()
-	if len(policy.GetAcceptedAlgorithms()) != 1 || policy.GetAcceptedAlgorithms()[0] != trustAlgorithm || policy.GetMinimumSignatures() != 1 {
+	if len(policy.GetAcceptedAlgorithms()) != 1 || policy.GetAcceptedAlgorithms()[0] != algorithm || policy.GetMinimumSignatures() != 1 {
 		return identity, errors.New("trust bundle contains an unsupported verification policy")
 	}
 	keys := make([]credentials.PinnedKey, 0, len(bundle.GetSigningKeys()))
 	currentFound := false
 	seen := make(map[string]bool)
 	for _, candidate := range bundle.GetSigningKeys() {
-		pinned, err := trustKey(candidate)
+		pinned, err := trustKey(candidate, algorithm)
 		if err != nil || seen[pinned.KeyID] {
 			return identity, errors.New("trust bundle contains an invalid key")
 		}
@@ -122,7 +126,7 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 	identity.ControlPlaneKeys = keys
 	identity.TrustRevision = bundle.GetRevision()
 	identity.TrustSigningKeyID = signer
-	identity.PolicyAlgorithms = []int32{int32(trustAlgorithm)}
+	identity.PolicyAlgorithms = []int32{int32(algorithm)}
 	identity.PolicyRequireAll = policy.GetRequireAll()
 	identity.PolicyMinimumSignatures = policy.GetMinimumSignatures()
 	return identity, nil
@@ -134,22 +138,23 @@ func trustKeyActiveAt(key credentials.PinnedKey, now time.Time) bool {
 
 func validTrustSignature(key credentials.PinnedKey, envelope *securityv1.SignedEnvelope) bool {
 	raw, err := base64.StdEncoding.DecodeString(key.Value)
-	if err != nil || len(raw) != ed25519.PublicKeySize || key.Algorithm != int32(trustAlgorithm) || len(envelope.GetSignatures()) != 1 {
+	algorithm := securityv1.SignatureAlgorithm(key.Algorithm)
+	if err != nil || signatures.PublicAlgorithm(raw) != algorithm || len(envelope.GetSignatures()) != 1 {
 		return false
 	}
 	signature := envelope.GetSignatures()[0]
-	return signature.GetKeyId() == key.KeyID && signature.GetAlgorithm() == trustAlgorithm &&
-		ed25519.Verify(raw, envelope.GetPayload(), signature.GetValue())
+	return signature.GetKeyId() == key.KeyID && signature.GetAlgorithm() == algorithm &&
+		signatures.Verify(algorithm, raw, envelope.GetPayload(), signature.GetValue())
 }
 
-func trustKey(key *securityv1.PublicKey) (credentials.PinnedKey, error) {
+func trustKey(key *securityv1.PublicKey, algorithm securityv1.SignatureAlgorithm) (credentials.PinnedKey, error) {
 	raw := key.GetValue()
 	digest := sha256.Sum256(raw)
-	if len(raw) != ed25519.PublicKeySize || key.GetAlgorithm() != trustAlgorithm ||
+	if signatures.PublicAlgorithm(raw) != algorithm || key.GetAlgorithm() != algorithm ||
 		key.GetKeyId() != base64.RawURLEncoding.EncodeToString(digest[:16]) || !key.GetNotBefore().IsValid() {
 		return credentials.PinnedKey{}, errors.New("invalid panel public key")
 	}
-	pinned := credentials.PinnedKey{KeyID: key.GetKeyId(), Algorithm: int32(trustAlgorithm), Value: base64.StdEncoding.EncodeToString(raw), NotBefore: key.GetNotBefore().AsTime()}
+	pinned := credentials.PinnedKey{KeyID: key.GetKeyId(), Algorithm: int32(algorithm), Value: base64.StdEncoding.EncodeToString(raw), NotBefore: key.GetNotBefore().AsTime()}
 	if expiry := key.GetNotAfter(); expiry != nil {
 		if !expiry.IsValid() || expiry.AsTime().Before(pinned.NotBefore) {
 			return credentials.PinnedKey{}, errors.New("invalid panel key expiry")

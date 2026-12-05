@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	rescuev1 "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1"
 	rescuev1connect "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1/rescuev1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -54,7 +56,17 @@ type Config struct {
 	Action               ActionConfig
 }
 
+// UsePostQuantumEndpoint updates both the request and firewall destinations.
+func (c *Config) UsePostQuantumEndpoint(endpoint string) {
+	c.Endpoint = endpoint
+	c.Action.ControlPlaneURL = endpoint
+	c.IgnoreUnsafeCert = false
+	c.CFAccessClientID, c.CFAccessClientSecret = "", ""
+}
+
 type Helper struct {
+	authorizationMu      sync.Mutex
+	authorizationBase    *http.Client
 	manifest             *hostops.Manifest
 	hostTrust            *hostops.Trust
 	credentialsPath      string
@@ -114,17 +126,19 @@ func New(config Config) (*Helper, error) {
 		if err != nil {
 			return nil, err
 		}
-		if identity.AgentID != trust.AgentID || identity.Endpoint != trust.Endpoint || config.CredentialsFile != manifest.CredentialsFile {
+		if identity.AgentID != trust.AgentID || identity.Endpoint != trust.Endpoint || identity.Algorithm() != trust.Identity().Algorithm() || config.CredentialsFile != manifest.CredentialsFile {
 			return nil, errors.New("helper enrollment does not match root-pinned host identity")
 		}
 		identity.ControlPlaneKeys = trust.PanelKeys
-		identity.PolicyAlgorithms = []int32{1}
+		identity.PolicyAlgorithms = trust.Identity().PolicyAlgorithms
 		identity.PolicyMinimumSignatures = 1
 		identity.PolicyRequireAll = false
 		config.Endpoint = trust.Endpoint
 		config.AgentID = trust.AgentID
 		config.IgnoreUnsafeCert = false
-		if trust.AccessConfigFile != "" {
+		if trust.AgentCAFile != "" {
+			config.UsePostQuantumEndpoint(trust.Endpoint)
+		} else if trust.AccessConfigFile != "" {
 			access, err := hostops.ReadAccess(trust)
 			if err != nil {
 				return nil, err
@@ -136,6 +150,14 @@ func New(config Config) (*Helper, error) {
 	baseURL, err := normalizeEndpoint(config.Endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if identity.Algorithm() == signatures.MLDSA65 {
+		if requestheaders.AgentPinFile(identity) == "" {
+			config.UsePostQuantumEndpoint(baseURL)
+		} else {
+			config.Endpoint, config.Action.ControlPlaneURL = baseURL, baseURL
+			config.IgnoreUnsafeCert = false
+		}
 	}
 	if strings.TrimSpace(config.Token) == "" {
 		return nil, errors.New("Agent token is required")
@@ -159,6 +181,14 @@ func New(config Config) (*Helper, error) {
 	guard := signing.NewReplayGuard(config.ReplayFile)
 
 	baseClient := &http.Client{Transport: transport}
+	if trust != nil {
+		baseClient, err = trust.PanelHTTPClient(baseClient)
+	} else {
+		baseClient, err = requestheaders.PanelHTTPClient(baseClient, baseURL, identity)
+	}
+	if err != nil {
+		return nil, err
+	}
 	var httpClient *http.Client
 	if identity.PrivateKey != "" {
 		httpClient = requestheaders.WrapWithStaticDPoP(baseClient, identity)
@@ -202,6 +232,7 @@ func DefaultInstanceIDPath() string {
 }
 
 func (h *Helper) Run(ctx context.Context) error {
+	defer h.closeAuthorizationConnections()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if h.hostTrust != nil {
