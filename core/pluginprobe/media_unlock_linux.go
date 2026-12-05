@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -188,6 +189,10 @@ func mediaUnlockSandbox(ctx context.Context, m *hostops.Manifest, input mediaUnl
 		"--size", "1048576", "--tmpfs", "/tmp", "--setenv", "HOME", "/tmp", "--setenv", "SSL_CERT_FILE", "/ca.pem", "--setenv", "LC_ALL", "C"}
 	output, err := runSandboxWithFiles(ctx, m, MediaUnlockProbeCommand, mounts, bytes.NewReader(encoded), mediaUnlockOutputLimit,
 		[]*os.File{artifact, ca, broker.socket})
+	if blocked := broker.denials.snapshot(); len(blocked) != 0 {
+		log.Printf("Plugin media unlock on %s (IPv%d) blocked by local destination policy: %s",
+			m.ServiceName, input.Family, strings.Join(blocked, ", "))
+	}
 	if err != nil {
 		return nil, err
 	}

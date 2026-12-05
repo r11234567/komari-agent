@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -75,7 +76,7 @@ func runIPQAArchive(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1
 	if err != nil || len(encoded) > maxIPQASandboxInput {
 		return nil, errors.New("IPQA export exceeds sandbox input limits")
 	}
-	mounts := []string{"--ro-bind-try", "/etc/localtime", "/etc/localtime"}
+	mounts := ipqaTimezoneArgs(os.Getenv("TZ"))
 	output, err := runSandbox(ctx, m, IPQAArchiveProbeCommand, mounts, bytes.NewReader(encoded), pluginjob.MaxResultBytes)
 	if err != nil {
 		return nil, err
@@ -89,6 +90,23 @@ func runIPQAArchive(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1
 		return nil, errors.New("unexpected IPQA sandbox result")
 	}
 	return result, nil
+}
+
+var ipqaTimezoneName = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
+
+func ipqaTimezoneArgs(tz string) []string {
+	args := []string{"--ro-bind-try", "/etc/localtime", "/etc/localtime"}
+	if tz == "UTC" {
+		return append(args, "--setenv", "TZ", tz)
+	}
+	if len(tz) > 128 || !ipqaTimezoneName.MatchString(tz) {
+		return args
+	}
+	zone := filepath.Join("/usr/share/zoneinfo", tz)
+	if info, err := os.Stat(zone); err != nil || !info.Mode().IsRegular() {
+		return args
+	}
+	return append(args, "--ro-bind", zone, zone, "--setenv", "TZ", tz)
 }
 
 func prepareIPQAArchive(root *os.Root, request *pluginjobv1.IpqaArchiveRequest) (ipqaSandboxInput, error) {

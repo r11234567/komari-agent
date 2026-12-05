@@ -11,8 +11,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,15 +27,40 @@ var mediaUnlockNonpublic = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("168.63.129.16/32"),
 	netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("fec0::/10"),
 }
 
 type mediaUnlockBroker struct {
-	socket *os.File
-	nonce  string
-	stop   context.CancelFunc
-	close  func()
+	socket  *os.File
+	nonce   string
+	stop    context.CancelFunc
+	close   func()
+	denials mediaUnlockDenials
+}
+
+type mediaUnlockDenials struct {
+	mu    sync.Mutex
+	hosts []string
+}
+
+func (d *mediaUnlockDenials) record(host string, port uint16) {
+	if len(host) > 253 || !mediaUnlockDNSName.MatchString(host) {
+		return
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.hosts) < 8 && !slices.Contains(d.hosts, target) {
+		d.hosts = append(d.hosts, target)
+	}
+}
+
+func (d *mediaUnlockDenials) snapshot() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.hosts)
 }
 
 func (broker *mediaUnlockBroker) Close() {
@@ -83,6 +110,7 @@ func startMediaUnlockBroker(parent context.Context, hosts map[string]struct{}, f
 	}
 	ctx, stop := context.WithCancel(parent)
 	nonce := rand.Text()
+	broker := &mediaUnlockBroker{socket: os.NewFile(uintptr(fd), path), nonce: nonce, stop: stop, close: cleanup}
 	go func() {
 		slots := make(chan struct{}, maxMediaUnlockTunnels)
 		for {
@@ -105,17 +133,17 @@ func startMediaUnlockBroker(parent context.Context, hosts map[string]struct{}, f
 						_, _ = conn.Write([]byte{1})
 						return
 					}
-					serveMediaUnlockTunnel(ctx, conn, hosts, family)
+					serveMediaUnlockTunnel(ctx, conn, hosts, family, &broker.denials)
 				}()
 			default:
 				_ = conn.Close()
 			}
 		}
 	}()
-	return &mediaUnlockBroker{socket: os.NewFile(uintptr(fd), path), nonce: nonce, stop: stop, close: cleanup}, nil
+	return broker, nil
 }
 
-func serveMediaUnlockTunnel(ctx context.Context, conn net.Conn, hosts map[string]struct{}, family uint32) {
+func serveMediaUnlockTunnel(ctx context.Context, conn net.Conn, hosts map[string]struct{}, family uint32, denials *mediaUnlockDenials) {
 	_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
 	host, port, err := readMediaUnlockSOCKS(conn)
 	if err != nil {
@@ -123,6 +151,7 @@ func serveMediaUnlockTunnel(ctx context.Context, conn net.Conn, hosts map[string
 	}
 	response := []byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0}
 	if _, permitted := hosts[host]; !permitted || (port != 80 && port != 443) {
+		denials.record(host, port)
 		_, _ = conn.Write(response)
 		return
 	}

@@ -3,7 +3,9 @@ package clientcore
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -11,6 +13,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -45,14 +48,16 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	if manifest == nil {
 		return result
 	}
-	changes, watchErr := credentials.WatchLocalFiles(runCtx, manifest.ManifestPath,
-		hostops.TrustPath(manifest), manifest.HostPolicyFile, pluginprobe.PolicyPath(manifest))
+	paths := []string{manifest.ManifestPath, hostops.TrustPath(manifest), manifest.HostPolicyFile, pluginprobe.PolicyPath(manifest)}
+	changes, watchErr := credentials.WatchLocalFiles(runCtx, paths...)
+	checkedPaths := pluginAuthorizationPaths(paths)
+	checked, metadataOK := pluginAuthorizationMetadata(checkedPaths)
 	if !approved() {
 		return result
 	}
 
-	// File events cover changes and atomic replacement. A periodic full
-	// check also covers lost events and changes outside the watched directory.
+	// File events trigger full validation. The fallback also checks ancestors
+	// for changes the watch on the immediate parent may not see.
 	interval := time.Second
 	if watchErr != nil {
 		interval = 200 * time.Millisecond
@@ -65,6 +70,7 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 		finished <- sandboxResult{value, err}
 	}()
 	for {
+		periodic := false
 		select {
 		case <-ctx.Done():
 			cancel()
@@ -76,6 +82,7 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 				ticker.Reset(200 * time.Millisecond)
 			}
 		case <-ticker.C:
+			periodic = true
 		case probe := <-finished:
 			if !approved() {
 				return result
@@ -97,12 +104,49 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 			result.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
 			return result
 		}
+		next, valid := pluginAuthorizationMetadata(checkedPaths)
+		if periodic && changes != nil && metadataOK && valid && slices.Equal(checked, next) {
+			continue
+		}
 		if !approved() {
 			cancel()
 			<-finished
 			return result
 		}
+		checked, metadataOK = next, valid
 	}
+}
+
+type pluginAuthorizationFile struct {
+	device, inode uint64
+	mode, uid     uint32
+	changed       unix.Timespec
+}
+
+func pluginAuthorizationPaths(paths []string) []string {
+	seen := make(map[string]bool)
+	var checked []string
+	for _, path := range paths {
+		for path = filepath.Clean(path); !seen[path]; path = filepath.Dir(path) {
+			seen[path] = true
+			checked = append(checked, path)
+		}
+	}
+	return checked
+}
+
+func pluginAuthorizationMetadata(paths []string) ([]pluginAuthorizationFile, bool) {
+	files := make([]pluginAuthorizationFile, 0, len(paths))
+	for _, path := range paths {
+		var stat unix.Stat_t
+		if unix.Lstat(path, &stat) != nil {
+			return nil, false
+		}
+		files = append(files, pluginAuthorizationFile{
+			device: uint64(stat.Dev), inode: stat.Ino, mode: stat.Mode, uid: stat.Uid, changed: stat.Ctim,
+		})
+	}
+	return files, true
 }
 
 type sandboxResult struct {

@@ -41,7 +41,7 @@ sudo komari-host authorize-plugin-job --manifest /etc/komari/services/komari-age
 {"hosts":["unlock.icmp.ing","chatgpt.com","claude.ai","copilot.microsoft.com","gemini.google.com","grok.com"]}
 ```
 
-按需要检测的服务添加完整的小写域名，包括探测实际使用的跳转目的地。节点的出站代理只连接列表内域名解析出的公网地址，并且只放行 TCP 80 和 443。目标未列出、节点缺少对应的 IPv4 或 IPv6 出口、上游超时均可能显示为探测错误。工具或配置缺失、版本不符、沙箱自检失败时，该任务不可用。
+按需要检测的服务添加完整的小写域名，包括探测实际使用的跳转目的地。节点的出站代理只连接列表内域名解析出的公网地址，并且只放行 TCP 80 和 443。遇到策略拒绝时，运行 `sudo journalctl -u komari-agent -g 'blocked by local destination policy'` 查看实际被拦截的目标和 IP 版本，服务名不同的节点请替换命令里的 `komari-agent`。工具或配置缺失、版本不符、沙箱自检失败时，该任务不可用。
 
 原版 `unlock-test` 26.1024.1 的授权示例。
 
