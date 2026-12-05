@@ -54,6 +54,7 @@ func trust(args []string, out io.Writer) error {
 	denyHelper := fs.Bool("deny-rescue-helper", false, "prohibit rescue installation, including locally approved tasks")
 	access := fs.String("access-config", "", "absolute root-owned JSON file with paired Cloudflare Access credentials")
 	caFile := fs.String("pq-ca", "", "absolute root-owned PEM file with the post-quantum Agent CA")
+	pinFile := fs.String("pq-pin-file", "", "absolute root-owned file with the verified ML-DSA-65 panel transport public key")
 	migrate := fs.Bool("migrate-pq", false, "replace existing host trust for the same Agent with verified post-quantum trust")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -97,7 +98,14 @@ func trust(args []string, out io.Writer) error {
 		}
 		algorithm = signatures.MLDSA65
 	}
-	t := hostops.Trust{Version: 2, AgentID: *agent, Endpoint: strings.TrimRight(*endpoint, "/"), ServiceID: m.ServiceName, ServiceUser: *account, AgentCAFile: *caFile, PanelKeys: []credentials.PinnedKey{{Algorithm: int32(algorithm), KeyID: *kid, Value: *key}}}
+	if *pinFile != "" {
+		*pinFile = filepath.Clean(*pinFile)
+		if err := hostops.TrustedPath(*pinFile); err != nil {
+			return err
+		}
+		algorithm = signatures.MLDSA65
+	}
+	t := hostops.Trust{Version: 2, AgentID: *agent, Endpoint: strings.TrimRight(*endpoint, "/"), ServiceID: m.ServiceName, ServiceUser: *account, AgentCAFile: *caFile, AgentPinFile: *pinFile, PanelKeys: []credentials.PinnedKey{{Algorithm: int32(algorithm), KeyID: *kid, Value: *key}}}
 	t.AccessConfigFile = *access
 	if _, err = hostops.ReadAccess(&t); err != nil {
 		return err

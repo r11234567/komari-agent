@@ -110,7 +110,7 @@ func (h *Helper) authorizationClientBase() (*http.Client, error) {
 func (h *Helper) closeAuthorizationConnections() {
 	h.authorizationMu.Lock()
 	defer h.authorizationMu.Unlock()
-	if h.authorizationBase != nil && h.hostTrust.AgentCAFile != "" {
+	if h.authorizationBase != nil && (h.hostTrust.AgentCAFile != "" || h.hostTrust.AgentPinFile != "") {
 		h.authorizationBase.CloseIdleConnections()
 	}
 }

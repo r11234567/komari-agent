@@ -299,8 +299,8 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 		}
 		return nil, fmt.Errorf("%w; no usable credentials at %s (login must use the same --credentials-file and service account)", ErrUnconfigured, path)
 	}
-	if os.Getenv(agenttransport.RootFileEnv) != "" && identity.Algorithm() != signatures.MLDSA65 {
-		return nil, errors.New("the configured Agent CA requires a post-quantum enrollment; use reauth --pq-endpoint")
+	if (os.Getenv(agenttransport.RootFileEnv) != "" || os.Getenv(agenttransport.PinFileEnv) != "") && identity.Algorithm() != signatures.MLDSA65 {
+		return nil, errors.New("the configured post-quantum transport requires an ML-DSA-65 enrollment")
 	}
 
 	config.Endpoint = endpoint
@@ -375,6 +375,9 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 					if err := hostops.TrustedPath(trust.AgentCAFile); err != nil {
 						return nil, err
 					}
+				}
+				if trust.AgentPinFile != requestheaders.AgentPinFile(identity) {
+					return nil, errors.New("configured Agent transport pin differs from protected host trust")
 				}
 				c.hostTrust = trust
 				if err := c.validatePersistedPrivileged(); err != nil {

@@ -50,9 +50,10 @@ type Identity struct {
 	// Endpoint is the control plane this identity belongs to. It is recorded
 	// so an Agent pointed at a different panel does not silently present
 	// credentials minted elsewhere.
-	Endpoint    string `json:"endpoint"`
-	AgentID     string `json:"agent_id"`
-	AgentCAFile string `json:"agent_ca_file,omitempty"`
+	Endpoint     string `json:"endpoint"`
+	AgentID      string `json:"agent_id"`
+	AgentCAFile  string `json:"agent_ca_file,omitempty"`
+	AgentPinFile string `json:"agent_pin_file,omitempty"`
 
 	// PrivateKey and PublicKey are the Agent's own keypair, base64
 	// standard encoding. The private key never leaves this file.

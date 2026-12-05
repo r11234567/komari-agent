@@ -92,15 +92,24 @@ func newWorkerTransferRelay(ctx context.Context, args map[string]any, options ..
 			return
 		}
 		defer response.Body.Close()
-		for _, name := range []string{"Content-Type", "Content-Length", "Content-Range"} {
+		// A chunked loopback response carries the upstream completion result.
+		// A fixed length would let the worker finish before we verify EOF.
+		for _, name := range []string{"Content-Type", "Content-Range"} {
 			if value := response.Header.Get(name); value != "" {
 				w.Header().Set(name, value)
 			}
 		}
 		w.WriteHeader(response.StatusCode)
+		controller := http.NewResponseController(w)
+		if err := controller.Flush(); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		buffer := fileStreamBufferPool.Get().([]byte)
-		_, _ = io.CopyBuffer(w, response.Body, buffer)
+		_, err = io.CopyBuffer(w, response.Body, buffer)
 		fileStreamBufferPool.Put(buffer)
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	})
 	go func() { _ = server.Serve(listener) }()
 	return "http://" + listener.Addr().String() + path, func() {

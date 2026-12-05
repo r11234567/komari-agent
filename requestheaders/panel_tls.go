@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	flags_pkg "github.com/komari-monitor/komari-agent/cmd/flags"
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/r11234567/komari-proto/agenttransport"
@@ -23,7 +24,28 @@ func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity
 			base = &configured
 		}
 	}
+	if pin := AgentPinFile(id); pin != "" {
+		access := make(http.Header)
+		if flags_pkg.GlobalConfig.CFAccessClientID != "" && flags_pkg.GlobalConfig.CFAccessClientSecret != "" {
+			access.Set("Cf-Access-Client-Id", flags_pkg.GlobalConfig.CFAccessClientID)
+			access.Set("Cf-Access-Client-Secret", flags_pkg.GlobalConfig.CFAccessClientSecret)
+		}
+		return agenttransport.NewSameOriginClient(base, endpoint, pin, access)
+	}
 	return agenttransport.NewClient(base, endpoint, AgentCAFile(id))
+}
+
+func AgentPinFile(id credentials.Identity) string {
+	if id.AgentPinFile != "" {
+		return id.AgentPinFile
+	}
+	if path := os.Getenv(agenttransport.PinFileEnv); path != "" {
+		if absolute, err := filepath.Abs(path); err == nil {
+			return absolute
+		}
+		return path
+	}
+	return ""
 }
 
 func AgentCAFile(id credentials.Identity) string {

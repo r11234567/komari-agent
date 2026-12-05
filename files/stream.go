@@ -145,7 +145,9 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 		}
 		return nil, fmt.Errorf("download_stream: file transfer endpoint returned %s: %s", response.Status, strings.TrimSpace(string(message)))
 	}
-	_, _ = io.Copy(io.Discard, response.Body)
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		return nil, fmt.Errorf("download_stream: read transfer confirmation: %w", err)
+	}
 	return json.Marshal(map[string]any{"sent": length})
 }
 
@@ -487,6 +489,14 @@ func writeUploadStreamChunk(spec uploadStreamSpec, source io.Reader) (json.RawMe
 	if written != spec.Expected {
 		_ = file.Close()
 		return nil, fmt.Errorf("upload stream ended after %d of %d bytes", written, spec.Expected)
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(source, extra[:]); n != 0 || err != io.EOF {
+		_ = file.Close()
+		if n != 0 {
+			return nil, fmt.Errorf("upload stream exceeds %d bytes", spec.Expected)
+		}
+		return nil, err
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()

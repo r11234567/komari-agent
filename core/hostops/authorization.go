@@ -32,6 +32,7 @@ type Trust struct {
 	ReleaseKeys      []credentials.PinnedKey `json:"release_keys"`
 	AccessConfigFile string                  `json:"access_config_file,omitempty"`
 	AgentCAFile      string                  `json:"agent_ca_file,omitempty"`
+	AgentPinFile     string                  `json:"agent_pin_file,omitempty"`
 }
 
 // Access credentials are local transport settings, never signing authority.
@@ -69,13 +70,26 @@ func HelperStatusPath(m *Manifest) string {
 }
 func (t Trust) Identity() credentials.Identity {
 	algorithm := signatures.Ed25519
-	if t.AgentCAFile != "" {
+	if t.AgentCAFile != "" || t.AgentPinFile != "" {
 		algorithm = signatures.MLDSA65
 	}
-	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
+	return credentials.Identity{AgentID: t.AgentID, Endpoint: t.Endpoint, AgentCAFile: t.AgentCAFile, AgentPinFile: t.AgentPinFile, KeyAlgorithm: algorithm, ControlPlaneKeys: t.PanelKeys, PolicyAlgorithms: []int32{int32(algorithm)}, PolicyMinimumSignatures: 1}
 }
 
 func (t Trust) PanelHTTPClient(base *http.Client) (*http.Client, error) {
+	if t.AgentPinFile != "" {
+		if err := TrustedPath(t.AgentPinFile); err != nil {
+			return nil, err
+		}
+		access, err := ReadAccess(&t)
+		if err != nil {
+			return nil, err
+		}
+		header := make(http.Header)
+		header.Set("Cf-Access-Client-Id", access.ClientID)
+		header.Set("Cf-Access-Client-Secret", access.ClientSecret)
+		return agenttransport.NewSameOriginClient(base, t.Endpoint, t.AgentPinFile, header)
+	}
 	if t.AgentCAFile == "" {
 		return base, nil
 	}
@@ -107,6 +121,9 @@ func (t Trust) Validate() error {
 	}
 	if t.AgentCAFile != "" && (u.Scheme != "https" || !filepath.IsAbs(t.AgentCAFile) || t.AccessConfigFile != "") {
 		return errors.New("post-quantum Host trust requires direct HTTPS and an absolute local CA file")
+	}
+	if t.AgentPinFile != "" && (u.Scheme != "https" || !filepath.IsAbs(t.AgentPinFile) || t.AgentCAFile != "") {
+		return errors.New("same-origin post-quantum Host trust requires HTTPS and an absolute local pin file")
 	}
 	algorithm := t.Identity().Algorithm()
 	for _, keys := range [][]credentials.PinnedKey{t.PanelKeys, t.ReleaseKeys} {
