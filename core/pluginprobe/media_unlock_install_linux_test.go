@@ -1,13 +1,19 @@
 package pluginprobe
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/komari-monitor/komari-agent/core/credentials"
+	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/r11234567/komari-proto/signatures"
 )
 
 func TestMediaUnlockInstallerOnlyPublishesVerifiedBytes(t *testing.T) {
@@ -47,5 +53,52 @@ func TestMediaUnlockInstallerOnlyPublishesVerifiedBytes(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0755 {
 		t.Fatalf("unexpected executable mode: %v, %v", info, err)
+	}
+}
+
+func TestMediaUnlockPresetPreservesExistingDestinations(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("KOMARI_TEST_TRUSTED_TEMP") != "1" {
+		t.Skip("requires root and a private root-owned TMPDIR")
+	}
+	dir := t.TempDir()
+	m := &hostops.Manifest{
+		Version: hostops.ManifestVersion, ServiceName: "media-lab", ServiceUser: "root", InitSystem: "systemd",
+		ManifestPath: filepath.Join(dir, "manifest.json"), HostPolicyFile: filepath.Join(dir, "policy.json"),
+	}
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := hostops.Trust{
+		Version: 2, AgentID: "media-node", ServiceID: m.ServiceName, ServiceUser: "daemon", Endpoint: "http://127.0.0.1",
+		PanelKeys: []credentials.PinnedKey{{KeyID: "media-test", Algorithm: int32(signatures.Ed25519), Value: base64.StdEncoding.EncodeToString(pub)}},
+	}
+	for path, data := range map[string]any{
+		m.ManifestPath: m, m.HostPolicyFile: hostops.Policy{Version: hostops.ManifestVersion, ServiceID: m.ServiceName},
+		hostops.TrustPath(m): trust,
+	} {
+		if err := hostops.WriteJSON(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created, err := InitializeMediaUnlockPreset(m, "ai")
+	if !created || err != nil {
+		t.Fatalf("initializing preset: created=%t, err=%v", created, err)
+	}
+	hosts, err := loadMediaUnlockPolicy(m)
+	if _, ok := hosts["chatgpt.com"]; !ok || err != nil {
+		t.Fatalf("expected preset domains: %v, %v", hosts, err)
+	}
+	path := mediaUnlockPolicyPath(m)
+	if err := hostops.WriteJSON(path, mediaUnlockPolicy{Hosts: []string{"example.org"}}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	created, err = InitializeMediaUnlockPreset(m, "ai")
+	if created || err != nil {
+		t.Fatalf("reapplying preset: created=%t, err=%v", created, err)
+	}
+	hosts, err = loadMediaUnlockPolicy(m)
+	if _, ok := hosts["example.org"]; !ok || len(hosts) != 1 || err != nil {
+		t.Fatalf("existing destination policy changed: %v, %v", hosts, err)
 	}
 }
