@@ -215,7 +215,7 @@ PY
 # all staged components. An invalid signature never triggers an algorithm retry.
 resolve_release_version() {
     local platform="$1" arch="$2" version="$3" host_required="$4"
-    local profile_required="${5:-}" url selection
+    local profile_required="${5:-}" needs_fingerprint="${6:-}" url selection
     if [ -n "$version" ] && [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ || "$version" = latest ]]; then
         log_error "A concrete release tag is required." >&2
         return 1
@@ -261,7 +261,7 @@ for release in stable_releases + previews:
             print(tag, profile)
             sys.exit(0)
 sys.exit("No compatible signed Agent release found for this platform. SHA-256 enrollment requires a release with fingerprint support.")
-' "$platform" "$arch" "$host_required" "$release_manifest_suffix" "$profile_required" "$panel_fingerprint") || return 1
+' "$platform" "$arch" "$host_required" "$release_manifest_suffix" "$profile_required" "$needs_fingerprint") || return 1
     read -r resolved_version release_manifest_suffix <<< "$selection"
     if [[ "$resolved_version" == Snapshot-* && -z "$version" ]]; then
         log_warning "Using signed preview $resolved_version because no compatible stable release is available."
@@ -952,7 +952,13 @@ if [ "$init_system" = systemd ]; then
         fi
         release_manifest_suffix=$rescue_profile
     fi
-    resolve_release_version linux "$arch" "$install_version" true "${rescue_profile:-${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}}" || exit 1
+    needs_fingerprint="$panel_fingerprint"
+    if [ "$legacy_enrollment" != true ] && [ "$install_mode" = fresh ] && [ "$register_only" != true ]; then
+        needs_fingerprint=true
+    elif [ "$rescue_profile" = .release.pq.json ]; then
+        needs_fingerprint=true
+    fi
+    resolve_release_version linux "$arch" "$install_version" true "${rescue_profile:-${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}}" "$needs_fingerprint" || exit 1
     install_version=$resolved_version
     release_path="download/${install_version}"
     ensure_root_dir /var/cache/komari-installer
@@ -980,7 +986,7 @@ if [ "$init_system" = systemd ]; then
         [ "$component" != komari-agent ] || agent_digest="$expected"
         [ "$component" != komari-host ] || host_digest="$expected"
     done
-    if [ -n "$panel_fingerprint" ] && ! "$staging/komari-agent" login --help | grep -F -- --panel-fingerprint >/dev/null; then
+    if [ -n "$needs_fingerprint" ] && ! "$staging/komari-agent" login --help | grep -F -- --panel-fingerprint >/dev/null; then
         log_error "The verified Agent release does not support SHA-256 enrollment. Choose a newer signed release."
         exit 1
     fi
@@ -1700,7 +1706,7 @@ if [ "$rescue_enabled" = true ]; then
     log_error "Rescue installation requires Linux with a running systemd service manager."
     exit 1
 fi
-resolve_release_version "$os_name" "$arch" "$install_version" false "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" || exit 1
+resolve_release_version "$os_name" "$arch" "$install_version" false "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" "$panel_fingerprint" || exit 1
 version_to_install=$resolved_version
 file_name="komari-agent-${os_name}-${arch}"
 release_base="https://github.com/${release_repository}/releases"

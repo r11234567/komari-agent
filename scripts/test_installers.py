@@ -56,8 +56,8 @@ class UnixInstallerTests(unittest.TestCase):
         script = (f'python3() {{ {interpreter} "$@"; }}; '
                   'curl() { cat; }; log_error() { echo "$1" >&2; }; '
                   'log_warning() { :; }; ' + resolver +
-                  '\nrelease_manifest_suffix="$3"; panel_fingerprint="$5"; ' +
-                  'resolve_release_version linux amd64 "$1" "$2" "$4" && '
+                  '\nrelease_manifest_suffix="$3"; ' +
+                  'resolve_release_version linux amd64 "$1" "$2" "$4" "$5" && '
                   'printf "%s %s\\n" "$resolved_version" "$release_manifest_suffix"')
         for requested, host_required, suffix, required, fingerprint, expected in [
             ("", "true", ".release.json", "", "", "Snapshot-2611250101 .release.json"),
