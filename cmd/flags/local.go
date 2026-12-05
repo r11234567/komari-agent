@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -18,6 +19,9 @@ func RegisterLocalFlags(fs *pflag.FlagSet, config *Config) {
 	fs.StringVar(&config.ServerName, "server-name", "", "Accepted for legacy configurations only")
 	fs.BoolVar(&config.DisableAutoUpdate, "disable-auto-update", false, "Accepted for legacy configurations only; update installed agents with komari-host")
 	fs.BoolVar(&config.DisableRemoteControl, "disable-remote-control", false, "Locally deny all remote control; online approval cannot override this restriction")
+	if runtime.GOOS == "linux" {
+		fs.BoolVar(&config.EnablePluginProbes, "enable-plugin-probes", false, "Allow built-in, bounded plugin probes on this Agent")
+	}
 	fs.BoolVar(&config.WindowsAllowServiceExec, "windows-allow-service-exec", false, "Permit remote execution as the Windows service account when remote control is enabled")
 	fs.StringVar(&config.PingProbeAllowIPs, "ping-probe-allow-ips", "", "Exact local IP addresses allowed for ping probes, comma separated")
 	fs.StringVar(&config.WorkspaceUsers, "workspace-users", "", "Locally approved OS accounts for WebSSH and files, comma separated")

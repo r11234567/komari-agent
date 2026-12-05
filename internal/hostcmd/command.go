@@ -6,8 +6,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/komari-monitor/komari-agent/core/hostops"
 	"io"
+
+	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/komari-monitor/komari-agent/core/pluginprobe"
 )
 
 // ReleaseVersion is set by release builds. Never resolve "latest" during a
@@ -16,9 +18,23 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-plugin-job|install-media-unlock|sync-ipqa-export|import-evidence")
+	}
+	if pluginprobe.IsSandboxCommand(args[0]) {
+		if len(args) != 1 {
+			return errors.New("plugin probe accepts no arguments")
+		}
+		return pluginprobe.SandboxProbe(out, args[0])
 	}
 	switch args[0] {
+	case "setup-plugin-sandbox":
+		return setupPluginSandbox(args[1:], out)
+	case "authorize-plugin-job":
+		return authorizePluginJob(args[1:], out)
+	case "install-media-unlock":
+		return installMediaUnlock(args[1:], out)
+	case "sync-ipqa-export":
+		return syncIPQAExport(args[1:], out)
 	case "setup-qga-audit":
 		return setupQGA(args[1:], out)
 	case "import-evidence":
@@ -29,7 +45,7 @@ func Run(args []string, out io.Writer) error {
 		}
 		return qgaServe()
 	case "version":
-		_, err := fmt.Fprintf(out, "komari-host release=%s protocol=2; host actions require Linux systemd, protected trust and fresh PAM authentication; %s %s\n", ReleaseVersion, hostops.RootExecutionApprovalFeature, hostops.QGAInstallFeature)
+		_, err := fmt.Fprintf(out, "komari-host release=%s protocol=2; host actions require Linux systemd, protected trust and fresh PAM authentication; %s %s %s\n", ReleaseVersion, hostops.RootExecutionApprovalFeature, hostops.QGAInstallFeature, pluginprobe.HostToolFeatures())
 		return err
 	case "apply":
 		return apply(args[1:], out)

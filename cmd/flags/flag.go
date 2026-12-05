@@ -40,6 +40,8 @@ type Config struct {
 	ReplayStateFile         string  `json:"replay_state_file" env:"AGENT_REPLAY_STATE_FILE"`             // 已执行指令 nonce 记录路径，防重放
 	CredentialsFile         string  `json:"credentials_file" env:"AGENT_CREDENTIALS_FILE"`               // 注册凭据持久化路径
 
+	EnablePluginProbes bool              `json:"enable_plugin_probes"`
+	PluginExports      map[string]string `json:"plugin_exports,omitempty"`
 }
 
 var GlobalConfig = &Config{Interval: 3}
