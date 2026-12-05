@@ -14,6 +14,39 @@ import (
 	"github.com/komari-monitor/komari-agent/core/hostops"
 )
 
+// MediaUnlockPreset returns the exact DNS destinations used by the pinned
+// release's AI group and the common IP metadata endpoint.
+func MediaUnlockPreset(name string) []string {
+	if name != "ai" {
+		return nil
+	}
+	return []string{
+		"chat.mistral.ai", "chatgpt.com", "claude.ai", "copilot.microsoft.com",
+		"gemini.google.com", "grok.com", "poe.com", "unlock.icmp.ing",
+		"www.coze.com", "www.dola.com", "www.kimi.com", "www.perplexity.ai",
+	}
+}
+
+// InitializeMediaUnlockPreset preserves existing site policy when restarting a
+// setup. The caller serializes local host operations.
+func InitializeMediaUnlockPreset(m *hostops.Manifest, name string) (bool, error) {
+	if _, err := HostTrust(m); err != nil {
+		return false, err
+	}
+	hosts := MediaUnlockPreset(name)
+	if len(hosts) == 0 {
+		return false, errors.New("unknown MediaUnlockTest destination preset")
+	}
+	path := mediaUnlockPolicyPath(m)
+	if _, err := os.Lstat(path); err == nil {
+		_, err := loadMediaUnlockPolicy(m)
+		return false, err
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, hostops.WriteJSON(path, mediaUnlockPolicy{Hosts: hosts}, 0600)
+}
+
 // InstallMediaUnlock installs the release approved by this Agent build.
 // alreadyInstalled reports whether the existing artifact was reused.
 func InstallMediaUnlock(ctx context.Context, m *hostops.Manifest, arm string, client *http.Client) (alreadyInstalled bool, err error) {

@@ -17,11 +17,21 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	flags.SetOutput(out)
 	manifest := flags.String("manifest", "", "protected systemd manifest")
 	arm := flags.String("arm", "", "32-bit ARM release variant (5, 6 or 7)")
+	preset := flags.String("preset", "", "initialize a missing destination policy with the ai preset")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || *manifest == "" {
 		return errors.New("provide --manifest from a direct SSH session")
+	}
+	if *preset != "" {
+		hosts := pluginprobe.MediaUnlockPreset(*preset)
+		if len(hosts) == 0 {
+			return errors.New("supported MediaUnlockTest destination preset: ai")
+		}
+		if _, err := fmt.Fprintf(out, "Destination preset %s (only for a missing policy): %v\n", *preset, hosts); err != nil {
+			return err
+		}
 	}
 	if err := requireRoot(); err != nil {
 		return err
@@ -51,7 +61,20 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	if already {
 		status = "already installed and verified"
 	}
-	_, err = fmt.Fprintf(out, "MediaUnlockTest %s %s for %s. Configure destinations and authorize mediaUnlock.probe before running it.\n",
+	if *preset != "" {
+		created, err := pluginprobe.InitializeMediaUnlockPreset(m, *preset)
+		if err != nil {
+			return err
+		}
+		message := "Existing destination policy kept."
+		if created {
+			message = "Destination policy initialized."
+		}
+		if _, err := fmt.Fprintln(out, message); err != nil {
+			return err
+		}
+	}
+	_, err = fmt.Fprintf(out, "MediaUnlockTest %s %s for %s. Review destinations and authorize mediaUnlock.probe before running it.\n",
 		pluginprobe.MediaUnlockRelease, status, m.ServiceName)
 	return err
 }

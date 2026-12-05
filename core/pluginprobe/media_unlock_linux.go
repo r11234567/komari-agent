@@ -52,10 +52,13 @@ type mediaUnlockPolicy struct {
 	Hosts []string `json:"hosts"`
 }
 
+func mediaUnlockPolicyPath(m *hostops.Manifest) string {
+	return filepath.Join(filepath.Dir(m.HostPolicyFile), m.ServiceName+".media-unlock.json")
+}
+
 func loadMediaUnlockPolicy(m *hostops.Manifest) (map[string]struct{}, error) {
-	path := filepath.Join(filepath.Dir(m.HostPolicyFile), m.ServiceName+".media-unlock.json")
 	var policy mediaUnlockPolicy
-	if err := hostops.ReadJSON(path, &policy, true); err != nil || len(policy.Hosts) == 0 || len(policy.Hosts) > 512 {
+	if err := hostops.ReadJSON(mediaUnlockPolicyPath(m), &policy, true); err != nil || len(policy.Hosts) == 0 || len(policy.Hosts) > 512 {
 		return nil, errors.New("local media unlock destination policy is unavailable")
 	}
 	hosts := make(map[string]struct{}, len(policy.Hosts))

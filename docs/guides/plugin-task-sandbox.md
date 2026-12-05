@@ -31,6 +31,8 @@ sudo komari-host install-media-unlock --manifest /etc/komari/services/komari-age
 
 命令从上游下载 Agent 配套的固定版本（当前为 `v1.9.10-1788951725`），核对 SHA-256 后原子安装。重复运行会复用已验证的文件。32 位 ARM 节点按 CPU 加上 `--arm 5`、`--arm 6` 或 `--arm 7`。该任务需要支持 `--ro-bind-fd` 的 Bubblewrap，Debian 13 上验证过 0.12.0。
 
+主要检测 AI 服务的节点可以加 `--preset ai`，命令会在 PAM 前列出该版本使用的精确 DNS 域名。只有节点还没有策略文件时才会用预设初始化。固定版本中的 DeepSeek 探测直接使用 IP 字面量，仍会被节点代理拦截。上游新增的跳转域名可根据 Agent 日志显式补充。
+
 离线节点可按下表验证发布文件，然后将它以 `root:root`、权限 `0755` 安装为 `media-unlock-test`，放在清单中 `host_tool` 所在的受保护目录。
 
 | Agent 架构 | 可执行文件 SHA-256 |
