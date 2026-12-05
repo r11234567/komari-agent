@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"time"
 
 	"connectrpc.com/connect"
@@ -27,11 +28,20 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 	var retry retryPolicy
 	for ctx.Err() == nil {
 		err := c.pluginJobStream(ctx)
-		if isUnsupported(err) || !retry.Wait(ctx, err) {
+		var reportErr *pluginJobReportError
+		if (!errors.As(err, &reportErr) && isUnsupported(err)) || !retry.Wait(ctx, err) {
 			return
 		}
 	}
 }
+
+type pluginJobReportError struct{ cause error }
+
+func (e *pluginJobReportError) Error() string {
+	return fmt.Sprintf("report plugin job: %v", e.cause)
+}
+
+func (e *pluginJobReportError) Unwrap() error { return e.cause }
 
 func (c *Client) pluginJobStream(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
@@ -166,7 +176,7 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 				report.Error = pluginjobv1.JobError_JOB_ERROR_UNSPECIFIED
 			}
 			if err := c.reportPluginJob(ctx, report); err != nil && ctx.Err() == nil {
-				reportFailure <- err
+				reportFailure <- &pluginJobReportError{cause: err}
 				cancelStream()
 			}
 		}()
