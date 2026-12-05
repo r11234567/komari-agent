@@ -119,7 +119,7 @@ func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, c
 		return b, err
 	}
 	manifestSuffix := ".release.json"
-	if trust.Identity().Algorithm() == signatures.MLDSA65 {
+	if trust.ReleaseAlgorithm() == signatures.MLDSA65 {
 		manifestSuffix = ".release.pq.json"
 	}
 	metadata, err := download(base+manifestSuffix, 16<<10)

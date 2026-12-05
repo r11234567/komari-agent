@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/enrollment"
+	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/statelock"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
@@ -429,6 +431,11 @@ and configuration in the panel.`,
 	Example: `  komari-agent reauth`,
 	Args:    cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if managed, err := managedPQReauth(); err != nil {
+			return err
+		} else if managed {
+			return runManagedPQReauth(cmd)
+		}
 		store, err := credentials.Open(credentialsPath())
 		if err != nil {
 			return err
@@ -540,6 +547,46 @@ and configuration in the panel.`,
 		}
 		return nil
 	},
+}
+
+func managedPQReauth() (bool, error) {
+	if installedService == nil || installedService.Version != hostops.ManifestVersion || installedService.InitSystem != "systemd" ||
+		(reauthPostQuantumEndpoint == "" && !reauthPostQuantum && reauthFingerprint == "") {
+		return false, nil
+	}
+	m := hostops.Manifest(*installedService)
+	_, err := hostops.ReadTrust(&m)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func runManagedPQReauth(cmd *cobra.Command) error {
+	if reauthPostQuantumEndpoint != "" {
+		return errors.New("use komari-host migrate-pq --endpoint with the panel's public HTTPS origin for a managed node")
+	}
+	m := hostops.Manifest(*installedService)
+	args := []string{"migrate-pq", "--manifest", m.ManifestPath}
+	if cmd.Flags().Changed("endpoint") {
+		args = append(args, "--endpoint", flags.Endpoint)
+	}
+	if reauthFingerprint != "" {
+		args = append(args, "--panel-fingerprint", reauthFingerprint)
+	}
+	if os.Geteuid() != 0 {
+		quoted := []string{"sudo", "komari-host"}
+		for _, arg := range args {
+			quoted = append(quoted, shellQuote(arg))
+		}
+		return fmt.Errorf("this Agent uses protected Host trust; migrate the credentials and Host trust together with %s", strings.Join(quoted, " "))
+	}
+	if err := hostops.TrustedPath(m.HostTool); err != nil {
+		return err
+	}
+	child := exec.CommandContext(cmd.Context(), m.HostTool, args...)
+	child.Stdin, child.Stdout, child.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+	return child.Run()
 }
 
 func printPanelSigningKeys(out io.Writer, keys []credentials.PinnedKey) {

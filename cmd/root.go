@@ -51,6 +51,12 @@ var RootCmd = &cobra.Command{
 		if installedService != nil {
 			flags.ServiceManifestFile = installedService.ManifestPath
 		}
+		if cmd == reauthCmd {
+			managed, err := managedPQReauth()
+			if err != nil || managed {
+				return err
+			}
+		}
 		forceDeny := flags.DisableRemoteControl
 		loadFromEnv()
 		forceDeny = forceDeny || flags.DisableRemoteControl

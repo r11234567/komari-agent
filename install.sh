@@ -1279,7 +1279,7 @@ IDENTITY_FIELDS
             if [ -e "$trust_path" ] || [ -L "$trust_path" ]; then
                 ensure_root_file "$trust_path"
                 # Reuse trust only for this node/endpoint. Never silently rotate keys.
-                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" "$node_pin" "$node_panel" <<'CHECK_TRUST' || exit 1
+                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" "$node_pin" "$node_panel" "$install_mode" "$installed_manifest" <<'CHECK_TRUST' || exit 1
 import json, sys
 with open(sys.argv[1]) as f:
     t = json.load(f)
@@ -1292,6 +1292,9 @@ if sys.argv[6] and t.get('service_user') != sys.argv[6]:
 if sys.argv[7] and t.get('access_config_file') != sys.argv[7]:
     raise SystemExit('Access configuration differs from existing trust')
 if t.get('agent_ca_file', '') != sys.argv[8] or t.get('agent_pin_file', '') != sys.argv[9] or t.get('agent_panel_key', '') != sys.argv[10]:
+    if sys.argv[11] == 'update' and sys.argv[10] and not t.get('agent_panel_key'):
+        print('The previous Agent switched to post-quantum credentials before Host trust was updated. The signed software upgrade can proceed. To reconnect, run: sudo komari-host migrate-pq --manifest ' + sys.argv[12], file=sys.stderr)
+        raise SystemExit(0)
     raise SystemExit('Agent CA or panel pin differs from installed Host trust; explicit reviewed rotation required')
 CHECK_TRUST
             else
@@ -1423,6 +1426,7 @@ ALLOW_HELPER
         log_warning "Automatic Host panel key renewal could not be enabled. Check the Host output above."
     fi
     log_success "$install_mode complete: $install_version. Node identity and existing state retained."
+    [ "$install_mode" != update ] || log_info 'Check the panel for a fresh Agent report to verify that the node is online.'
     if [ "$setup_qga_audit" = true ]; then
         # Core installation and health checks have committed. An optional PAM
         # cancellation must not roll back a successfully upgraded service.

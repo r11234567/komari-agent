@@ -70,6 +70,18 @@ type Instruction struct {
 	ExpiresAt               time.Time
 }
 
+// PendingReauth contains the local signing key and the outstanding grant. It
+// must be stored with the same protections as issued credentials.
+type PendingReauth struct {
+	Instruction Instruction
+	DeviceCode  string
+	Interval    time.Duration
+	Identity    credentials.Identity
+}
+
+var ErrEnrollmentExpired = errors.New("enrollment request expired before credentials could be recovered")
+var ErrEnrollmentDenied = errors.New("enrollment was denied in the control plane")
+
 // New builds a client for one control plane endpoint.
 func New(endpoint string, httpClient connect.HTTPClient) (*Client, error) {
 	baseURL, err := normalizeEndpoint(endpoint)
@@ -134,6 +146,21 @@ func NewForIdentity(identity credentials.Identity, base *http.Client) (*Client, 
 	return New(identity.Endpoint, base)
 }
 
+// NewForPinnedHost enrolls over the transport already verified by komari-host.
+func NewForPinnedHost(endpoint, panelKey string, transport *http.Client) (*Client, error) {
+	key, err := base64.StdEncoding.Strict().DecodeString(panelKey)
+	if err != nil || signatures.PublicAlgorithm(key) != signatures.MLDSA65 || transport == nil {
+		return nil, errors.New("verified ML-DSA-65 panel key and transport required")
+	}
+	c, err := New(endpoint, transport)
+	if err != nil {
+		return nil, err
+	}
+	c.postQuantum = true
+	c.agentPanelKey = panelKey
+	return c, nil
+}
+
 // Endpoint reports the normalized control plane URL this client enrolls with.
 func (c *Client) Endpoint() string { return c.endpoint }
 
@@ -176,18 +203,46 @@ func (c *Client) Reauth(ctx context.Context, identity credentials.Identity, prog
 }
 
 func (c *Client) enroll(ctx context.Context, scopes []string, existing *credentials.Identity, progress Progress) (credentials.Identity, error) {
+	pending, err := c.beginEnrollment(ctx, scopes, existing)
+	if err != nil {
+		return credentials.Identity{}, err
+	}
+	if progress != nil {
+		progress(pending.Instruction)
+	}
+	return c.finishEnrollment(ctx, pending)
+}
+
+// BeginPinnedReauth stages a same-origin reapproval for an installed Agent.
+// The caller saves the grant before asking the panel to issue credentials.
+func (c *Client) BeginPinnedReauth(ctx context.Context, existing credentials.Identity) (PendingReauth, error) {
+	if c.agentPanelKey == "" || existing.AgentID == "" {
+		return PendingReauth{}, errors.New("pinned transport and existing Agent ID are required")
+	}
+	return c.beginEnrollment(ctx, existing.Scopes, &existing)
+}
+
+func (c *Client) FinishPinnedReauth(ctx context.Context, pending PendingReauth) (credentials.Identity, error) {
+	id := pending.Identity
+	if c.agentPanelKey == "" || id.AgentPanelKey != c.agentPanelKey || id.Endpoint != c.endpoint || id.Algorithm() != signatures.MLDSA65 || id.AgentID == "" || pending.DeviceCode == "" {
+		return credentials.Identity{}, errors.New("pending reapproval differs from the pinned transport or lacks an Agent ID")
+	}
+	return c.finishEnrollment(ctx, pending)
+}
+
+func (c *Client) beginEnrollment(ctx context.Context, scopes []string, existing *credentials.Identity) (PendingReauth, error) {
 	algorithm := signatures.Ed25519
 	if c.postQuantum {
 		algorithm = signatures.MLDSA65
 	}
 	if existing != nil && existing.Algorithm() == signatures.MLDSA65 && !c.postQuantum {
-		return credentials.Identity{}, errors.New("post-quantum identity requires the post-quantum enrollment endpoint")
+		return PendingReauth{}, errors.New("post-quantum identity requires the post-quantum enrollment endpoint")
 	}
 	var pins credentials.Identity
 	if c.postQuantum && (existing == nil || existing.Algorithm() != algorithm || (c.agentPanelKey != "" && c.agentPanelKey != existing.AgentPanelKey)) {
 		keys, algorithms, all, minimum, err := c.FetchTrustBundle(ctx, "")
 		if err != nil {
-			return credentials.Identity{}, fmt.Errorf("load the Agent endpoint trust bundle: %w", err)
+			return PendingReauth{}, fmt.Errorf("load the Agent endpoint trust bundle: %w", err)
 		}
 		pins.ControlPlaneKeys, pins.PolicyAlgorithms = keys, algorithms
 		pins.PolicyRequireAll, pins.PolicyMinimumSignatures = all, minimum
@@ -199,23 +254,23 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 				}
 			}
 			if pins.TrustSigningKeyID == "" {
-				return credentials.Identity{}, errors.New("verified panel key is absent from the post-quantum trust bundle")
+				return PendingReauth{}, errors.New("verified panel key is absent from the post-quantum trust bundle")
 			}
 		}
 	}
 	publicKey, privateKey, keyID, err := credentials.GenerateKeypairFor(algorithm)
 	if err != nil {
-		return credentials.Identity{}, err
+		return PendingReauth{}, err
 	}
 	if existing != nil && existing.Algorithm() == algorithm {
 		if _, err := existing.SigningKey(); err != nil {
-			return credentials.Identity{}, err
+			return PendingReauth{}, err
 		}
 		publicKey, privateKey, keyID = existing.PublicKey, existing.PrivateKey, existing.KeyID
 	}
 	rawPublic, err := base64.StdEncoding.DecodeString(publicKey)
 	if err != nil {
-		return credentials.Identity{}, fmt.Errorf("encode agent public key: %w", err)
+		return PendingReauth{}, fmt.Errorf("encode agent public key: %w", err)
 	}
 
 	req := &enrollmentv1.BeginEnrollmentRequest{
@@ -232,7 +287,7 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 	}
 	begin, err := c.service.BeginEnrollment(ctx, connect.NewRequest(req))
 	if err != nil {
-		return credentials.Identity{}, fmt.Errorf("begin enrollment: %w", err)
+		return PendingReauth{}, fmt.Errorf("begin enrollment: %w", err)
 	}
 
 	instruction := Instruction{
@@ -243,22 +298,25 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 	if expires := begin.Msg.GetExpiresAt(); expires.IsValid() {
 		instruction.ExpiresAt = expires.AsTime()
 	}
-	if progress != nil {
-		progress(instruction)
-	}
-
-	interval := boundInterval(begin.Msg.GetPollInterval().AsDuration())
 	deviceCode := begin.Msg.GetDeviceCode()
 	if strings.TrimSpace(deviceCode) == "" {
-		return credentials.Identity{}, errors.New("control plane did not issue a device code")
+		return PendingReauth{}, errors.New("control plane did not issue a device code")
 	}
+	pins.Endpoint, pins.AgentID = c.endpoint, req.GetExistingAgentId()
+	pins.AgentCAFile, pins.AgentPinFile, pins.AgentPanelKey = c.agentCAFile, c.agentPinFile, c.agentPanelKey
+	pins.PrivateKey, pins.PublicKey, pins.KeyID, pins.KeyAlgorithm = privateKey, publicKey, keyID, algorithm
+	return PendingReauth{Instruction: instruction, DeviceCode: deviceCode, Interval: boundInterval(begin.Msg.GetPollInterval().AsDuration()), Identity: pins}, nil
+}
+
+func (c *Client) finishEnrollment(ctx context.Context, pending PendingReauth) (credentials.Identity, error) {
+	interval, deviceCode, identity := boundInterval(pending.Interval), pending.DeviceCode, pending.Identity
 	var keyProof []byte
 	if c.postQuantum {
-		private, err := base64.StdEncoding.DecodeString(privateKey)
+		private, err := identity.SigningKey()
 		if err != nil {
 			return credentials.Identity{}, err
 		}
-		keyProof, err = signatures.Sign(algorithm, private, signatures.EnrollmentPollMessage(deviceCode))
+		keyProof, err = signatures.Sign(identity.Algorithm(), private, signatures.EnrollmentPollMessage(deviceCode))
 		clear(private)
 		if err != nil {
 			return credentials.Identity{}, err
@@ -302,33 +360,21 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 			if issued == nil {
 				return credentials.Identity{}, errors.New("control plane approved enrollment without issuing credentials")
 			}
-			identity := credentials.Identity{
-				Endpoint:                c.endpoint,
-				AgentCAFile:             c.agentCAFile,
-				AgentPinFile:            c.agentPinFile,
-				AgentPanelKey:           c.agentPanelKey,
-				AgentID:                 issued.GetAgentId(),
-				PrivateKey:              privateKey,
-				PublicKey:               publicKey,
-				KeyID:                   keyID,
-				KeyAlgorithm:            algorithm,
-				AccessToken:             issued.GetAccessToken(),
-				AccessTokenExpiresAt:    timeOrZero(issued.GetAccessTokenExpiresAt()),
-				RefreshToken:            issued.GetRefreshToken(),
-				RefreshTokenExpiresAt:   timeOrZero(issued.GetRefreshTokenExpiresAt()),
-				Scopes:                  issued.GetScopes(),
-				EnrolledAt:              time.Now().UTC(),
-				ControlPlaneKeys:        pins.ControlPlaneKeys,
-				TrustSigningKeyID:       pins.TrustSigningKeyID,
-				PolicyAlgorithms:        pins.PolicyAlgorithms,
-				PolicyRequireAll:        pins.PolicyRequireAll,
-				PolicyMinimumSignatures: pins.PolicyMinimumSignatures,
+			if identity.AgentID != "" && issued.GetAgentId() != identity.AgentID {
+				return credentials.Identity{}, errors.New("reapproval selected a different machine; bind to the original Agent ID")
 			}
+			if c.postQuantum && (issued.GetAgentId() == "" || issued.GetAccessToken() == "" || issued.GetRefreshToken() == "") {
+				return credentials.Identity{}, errors.New("control plane returned incomplete post-quantum credentials")
+			}
+			identity.AgentID = issued.GetAgentId()
+			identity.AccessToken, identity.RefreshToken = issued.GetAccessToken(), issued.GetRefreshToken()
+			identity.AccessTokenExpiresAt, identity.RefreshTokenExpiresAt = timeOrZero(issued.GetAccessTokenExpiresAt()), timeOrZero(issued.GetRefreshTokenExpiresAt())
+			identity.Scopes, identity.EnrolledAt = issued.GetScopes(), time.Now().UTC()
 			return identity, nil
 		case enrollmentv1.EnrollmentState_ENROLLMENT_STATE_DENIED:
-			return credentials.Identity{}, errors.New("enrollment was denied in the control plane")
+			return credentials.Identity{}, ErrEnrollmentDenied
 		case enrollmentv1.EnrollmentState_ENROLLMENT_STATE_EXPIRED:
-			return credentials.Identity{}, errors.New("enrollment request expired before it was approved")
+			return credentials.Identity{}, ErrEnrollmentExpired
 		default:
 			if detail := poll.Msg.GetError(); detail != nil {
 				return credentials.Identity{}, fmt.Errorf("enrollment failed: %s", detail.GetMessage())

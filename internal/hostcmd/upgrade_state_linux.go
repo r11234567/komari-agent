@@ -37,6 +37,16 @@ func upgradePaths(m *hostops.Manifest) []string {
 }
 
 func noPendingHostTransaction(m *hostops.Manifest) error {
+	if _, err := os.Lstat(filepath.Join(journalDir(m), "pq-migration.json")); !os.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("post-quantum migration is pending; run komari-host migrate-pq --manifest %s to resume", m.ManifestPath)
+	}
+	return noPendingPrivilegeTransaction(m)
+}
+
+func noPendingPrivilegeTransaction(m *hostops.Manifest) error {
 	path := filepath.Join(journalDir(m), "transaction.json")
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		if err != nil {

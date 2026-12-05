@@ -29,6 +29,10 @@ func renewPanelTrust([]string, io.Writer) error {
 }
 
 func trust([]string, io.Writer) error { return errors.New("host trust setup requires Linux systemd") }
+func migratePQ([]string, io.Writer) error {
+	return errors.New("Host PQ migration requires Linux systemd")
+}
+func writePQEnrollment([]string) error { return errors.New("Host PQ migration requires Linux systemd") }
 func resume([]string, io.Writer, bool) error {
 	return errors.New("host recovery requires Linux systemd")
 }

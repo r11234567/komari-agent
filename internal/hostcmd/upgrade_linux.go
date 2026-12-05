@@ -83,7 +83,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err != nil {
 		return fmt.Errorf("Host preflight: %w", err)
 	}
-	releaseAlgorithm, releaseKeys := t.Identity().Algorithm(), t.ReleaseKeys
+	releaseAlgorithm, releaseKeys := t.ReleaseAlgorithm(), t.ReleaseKeys
 	if releaseAlgorithm == signatures.Ed25519 && *pqPublisher != "" {
 		publisher, err := readUpgradePublisher(*pqPublisher)
 		if err != nil {

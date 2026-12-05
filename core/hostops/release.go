@@ -49,8 +49,15 @@ func VerifyRelease(t *Trust, m ReleaseManifest, binary []byte) (ReleasePayload, 
 	return VerifyComponentRelease(t, m, binary, "komari-agent-rescue")
 }
 
+func (t Trust) ReleaseAlgorithm() securityv1.SignatureAlgorithm {
+	if len(t.ReleaseKeys) == 0 {
+		return t.Identity().Algorithm()
+	}
+	return securityv1.SignatureAlgorithm(t.ReleaseKeys[0].Algorithm)
+}
+
 func VerifyComponentRelease(t *Trust, m ReleaseManifest, binary []byte, component string) (ReleasePayload, error) {
-	return VerifyComponentReleaseWithPublisher(t.Identity().Algorithm(), t.ReleaseKeys, m, binary, component)
+	return VerifyComponentReleaseWithPublisher(t.ReleaseAlgorithm(), t.ReleaseKeys, m, binary, component)
 }
 
 // VerifyComponentReleaseWithPublisher allows the privileged installer to check

@@ -11,9 +11,15 @@
 
 在 Agent 实际连接的面板 HTTPS 地址打开 `/bind`。完成管理员认证后复制 SHA-256 指纹，在安装器提示时粘贴，或运行 `komari-agent login --endpoint https://panel.example.com`。自动安装接受 `--panel-fingerprint`。登记仍需由管理员在绑定页批准；单次绑定只需输入完整指纹，无需分发公钥文件或打开额外端口。
 
-已有登记的机器先停止 Agent 和已安装的 Rescue，再以服务账号运行 `komari-agent reauth --post-quantum`。已有专用端口部署追加 `--endpoint https://panel.example.com`。绑定原节点后会保留 UUID 和历史。用 root 执行 `komari-host trust --migrate-pq --manifest /etc/komari/services/komari-agent.json --endpoint https://panel.example.com --agent-id "$NODE_UUID" --panel-fingerprint "$PANEL_SHA256"` 更新独立的 Host 信任，再重新批准特权和 Rescue。
+受 Host 管理的 Linux systemd 节点运行以下命令，粘贴指纹，在网页批准绑定原节点。Host 协调凭据、受保护的信任以及 Agent 和 Rescue 的启停。已有专用端口部署追加 `--endpoint https://panel.example.com`。
 
-安装器内置官方 ML-DSA-65 发布者公钥，自动选择有签名的正式版。预览版需要显式指定 `--install-version`。验签器需要支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。在旧面板开启传统兼容后，可用 `komari-agent login --legacy` 明确登记为传统节点。
+```sh
+sudo komari-host migrate-pq --manifest /etc/komari/services/komari-agent.json
+```
+
+迁移中断时用同一条命令继续。若旧版 `reauth` 已完成但日志显示 `enrollment identity differs from protected host trust`，命令会在核对原 UUID 和指纹后补齐 Host 信任。迁移完成后，在面板核对节点有新上报并重新批准所需特权。已有且经本机授权的 Rescue 可直接从面板重新批准，保留已安装组件。原本停止的 Rescue 若需重新使用，请按需启动并核对心跳。
+
+无 Host 的节点先停止 Agent，以原服务账号运行 `komari-agent reauth --post-quantum`，批准后启动。传统登记仍可在面板允许时使用 `komari-agent login --legacy`。
 
 本机权限可直接在服务的 `service-config.json` 设置 `windows_allow_service_exec`、`ping_probe_allow_ips`、`workspace_users` 和 `traffic_evidence_inbox`。使用与服务相同的账号及配置路径。Windows 服务账号远程执行仍需本机管理员授权，Ping 私网目标仍需逐项允许。
 

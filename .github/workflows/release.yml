@@ -13,9 +13,8 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
   actions: read
-  packages: write
 
 jobs:
   release-intent:
@@ -28,15 +27,24 @@ jobs:
       tag: ${{ steps.intent.outputs.tag }}
       sha: ${{ steps.intent.outputs.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Select the checked release commit
         id: intent
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci/release-intent.cjs
+        run: |
+          set -euo pipefail
+          # workflow_run checks out the default branch event commit. Require
+          # it to be the same main push that passed the release gates.
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          node scripts/ci/release-intent.cjs
+          selected=$(sed -n 's/^sha=//p' "$GITHUB_OUTPUT")
+          if [[ -n "$selected" && "$selected" != "$GITHUB_SHA" ]]; then
+            echo "Checked release commit differs from the workflow event commit." >&2
+            exit 1
+          fi
 
   signing-preflight:
     needs: release-intent
@@ -51,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-intent.outputs.sha || github.sha }}
+          persist-credentials: false
           submodules: recursive
       - uses: actions/setup-node@v7
         with:
@@ -144,7 +152,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.signing-preflight.outputs.source_sha }}
+          persist-credentials: false
           submodules: recursive
 
       - name: Set up Go
@@ -154,12 +162,14 @@ jobs:
 
       - name: Build Agent, rescue and Host
         env:
+          SOURCE_SHA: ${{ needs.signing-preflight.outputs.source_sha }}
           GOOS: ${{ matrix.goos }}
           TARGET_ARCHES: ${{ matrix.goarch }}
           CGO_ENABLED: '0'
           VERSION: ${{ needs.signing-preflight.outputs.version }}
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           mkdir -p ci-artifacts
           trap 'echo "$?" > ci-artifacts/build-exit.txt' EXIT
           bash scripts/ci/build-targets.sh
@@ -209,6 +219,9 @@ jobs:
           retention-days: 30
 
   stage-stable-image:
+    permissions:
+      contents: read
+      packages: write
     if: github.event_name == 'workflow_run'
     needs: [signing-preflight, build-and-attach]
     runs-on: ubuntu-latest
@@ -217,8 +230,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.signing-preflight.outputs.source_sha }}
           persist-credentials: false
+      - name: Verify the checked release commit
+        env:
+          SOURCE_SHA: ${{ needs.signing-preflight.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/download-artifact@v4
         with:
           pattern: release-binaries-linux-*
@@ -249,14 +265,22 @@ jobs:
           done
 
   publish:
+    permissions:
+      contents: write
+      actions: read
+      packages: write
     if: ${{ !cancelled() && needs.build-and-attach.result == 'success' && (github.event_name == 'release' || needs.stage-stable-image.result == 'success') }}
     needs: [signing-preflight, build-and-attach, stage-stable-image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.signing-preflight.outputs.source_sha }}
+          persist-credentials: false
           submodules: recursive
+      - name: Verify the checked release commit
+        env:
+          SOURCE_SHA: ${{ needs.signing-preflight.outputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/download-artifact@v4
         with:
           pattern: release-binaries-*

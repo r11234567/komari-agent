@@ -422,6 +422,9 @@ func apply(args []string, out io.Writer) error {
 	if err = rejectPendingSoftwareUpgrade(m); err != nil {
 		return err
 	}
+	if err = noPendingHostTransaction(m); err != nil {
+		return err
+	}
 	p, err := hostops.ReadPolicy(m)
 	if err != nil {
 		return err
@@ -438,9 +441,6 @@ func apply(args []string, out io.Writer) error {
 		return err
 	}
 	journalPath := filepath.Join(dir, "transaction.json")
-	if _, err = os.Lstat(journalPath); !os.IsNotExist(err) {
-		return fmt.Errorf("transaction journal exists; reconcile with %s or recover with %s before starting another operation", hostRecoveryCommand(m, "resume"), hostRecoveryCommand(m, "restore"))
-	}
 	panel, err := newPanel(m, t)
 	if err != nil {
 		return err

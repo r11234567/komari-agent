@@ -49,6 +49,10 @@ func captureBootstrap(m *hostops.Manifest, o serviceObservation, t *hostops.Trus
 // parseLegacyBootstrap is used only by the administrator's offline migration.
 // Retired flags are never registered on the public daemon CLI.
 func parseLegacyBootstrap(args []string) (*flags.Config, error) {
+	return readLegacyBootstrap(args, hostops.ReadCandidate)
+}
+
+func readLegacyBootstrap(args []string, readConfig func(string) ([]byte, error)) (*flags.Config, error) {
 	c := &flags.Config{Interval: 3, InfoReportInterval: 5, ReconnectInterval: 5, MaxRetries: 3}
 	v := reflect.ValueOf(c).Elem()
 	typ := v.Type()
@@ -119,7 +123,7 @@ func parseLegacyBootstrap(args []string) (*flags.Config, error) {
 	}
 	localDeny := c.DisableRemoteControl
 	if c.ConfigFile != "" {
-		data, err := hostops.ReadCandidate(c.ConfigFile)
+		data, err := readConfig(c.ConfigFile)
 		if err != nil {
 			return nil, err
 		}
