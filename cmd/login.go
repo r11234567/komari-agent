@@ -26,6 +26,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/privileged"
 	"github.com/komari-monitor/komari-agent/core/statelock"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
+	"github.com/komari-monitor/komari-agent/requestheaders"
 	"github.com/komari-monitor/komari-agent/update"
 	"github.com/r11234567/komari-proto/agenttransport"
 	"github.com/r11234567/komari-proto/signatures"
@@ -37,6 +38,7 @@ const enrollmentTimeout = 15 * time.Minute
 var (
 	loginNoPin                bool
 	reauthPostQuantumEndpoint string
+	reauthPostQuantum         bool
 )
 
 // credentialsPath resolves where credentials live.
@@ -83,10 +85,11 @@ is the step where a human decides this machine may join.`,
 			return err
 		}
 
-		client, err := enrollment.New(endpoint, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
-		postQuantum := os.Getenv(agenttransport.RootFileEnv) != ""
+		base := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
+		client, err := enrollment.New(endpoint, base)
+		postQuantum := os.Getenv(agenttransport.RootFileEnv) != "" || os.Getenv(agenttransport.PinFileEnv) != ""
 		if postQuantum {
-			client, err = enrollment.NewPostQuantum(endpoint, nil)
+			client, err = enrollment.NewPostQuantum(endpoint, base)
 		}
 		if err != nil {
 			return err
@@ -395,7 +398,13 @@ and configuration in the panel.`,
 			return errors.New("this machine is not enrolled; run 'komari-agent login' instead")
 		}
 		var privilegeState *privileged.Store
-		if reauthPostQuantumEndpoint != "" && identity.Algorithm() != signatures.MLDSA65 {
+		if reauthPostQuantumEndpoint != "" && (reauthPostQuantum || os.Getenv(agenttransport.PinFileEnv) != "") {
+			return errors.New("--pq-endpoint uses the dedicated CA; unset KOMARI_AGENT_PQ_PIN_FILE and omit --post-quantum")
+		}
+		if reauthPostQuantum && requestheaders.AgentPinFile(identity) == "" {
+			return errors.New("set KOMARI_AGENT_PQ_PIN_FILE to the independently verified panel public key")
+		}
+		if (reauthPostQuantum || reauthPostQuantumEndpoint != "") && identity.Algorithm() != signatures.MLDSA65 {
 			state, err := privileged.Open(flags.PrivilegedStateFile)
 			if err != nil {
 				return fmt.Errorf("open privileged state for post-quantum migration: %w", err)
@@ -415,9 +424,18 @@ and configuration in the panel.`,
 		// a local deadline.
 
 		target := identity
+		if reauthPostQuantum {
+			target.KeyAlgorithm = signatures.MLDSA65
+			target.AgentPinFile = requestheaders.AgentPinFile(identity)
+			target.AgentCAFile = ""
+			if cmd.Flags().Changed("endpoint") {
+				target.Endpoint = flags.Endpoint
+			}
+		}
 		if reauthPostQuantumEndpoint != "" {
 			target.Endpoint = reauthPostQuantumEndpoint
 			target.KeyAlgorithm = signatures.MLDSA65
+			target.AgentPinFile = ""
 		}
 		client, err := enrollment.NewForIdentity(target, dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion))
 		if err != nil {
@@ -531,6 +549,8 @@ func printInstructionTo(out io.Writer, instruction enrollment.Instruction) {
 func init() {
 	loginCmd.Flags().BoolVar(&loginNoPin, "no-pin", false, "Skip pinning the panel signing keys during enrollment")
 	reauthCmd.Flags().StringVar(&reauthPostQuantumEndpoint, "pq-endpoint", "", "Reapprove this Agent with an ML-DSA-65 identity on the dedicated HTTPS endpoint")
+	reauthCmd.Flags().BoolVar(&reauthPostQuantum, "post-quantum", false, "Reapprove this Agent with an ML-DSA-65 identity on its existing HTTPS origin")
+	reauthCmd.MarkFlagsMutuallyExclusive("post-quantum", "pq-endpoint")
 	trustRefreshCmd.Flags().String("public-key", "", "Verified panel signing public key in base64")
 	trustCmd.AddCommand(trustShowCmd, trustRefreshCmd)
 	RootCmd.AddCommand(loginCmd, refreshCmd, reauthCmd, statusCmd, logoutCmd, trustCmd)

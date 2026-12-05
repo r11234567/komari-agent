@@ -152,7 +152,12 @@ func New(config Config) (*Helper, error) {
 		return nil, err
 	}
 	if identity.Algorithm() == signatures.MLDSA65 {
-		config.UsePostQuantumEndpoint(baseURL)
+		if requestheaders.AgentPinFile(identity) == "" {
+			config.UsePostQuantumEndpoint(baseURL)
+		} else {
+			config.Endpoint, config.Action.ControlPlaneURL = baseURL, baseURL
+			config.IgnoreUnsafeCert = false
+		}
 	}
 	if strings.TrimSpace(config.Token) == "" {
 		return nil, errors.New("Agent token is required")

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -87,6 +89,38 @@ func TestWorkerTransferRelayRedactsUpstreamErrors(t *testing.T) {
 	body, _ := io.ReadAll(response.Body)
 	if response.StatusCode != http.StatusBadGateway || strings.Contains(string(body), "agent-token") || strings.Contains(string(body), upstream.URL) {
 		t.Fatalf("upstream failure was not safely reported: %d %s", response.StatusCode, body)
+	}
+}
+
+func TestWorkerTransferRelayRejectsMissingUploadCompletion(t *testing.T) {
+	const chunk = "received in full before upstream aborted"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(chunk)+1))
+		_, _ = io.WriteString(w, chunk)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(upstream.Close)
+	preserveAgentConfig(t, upstream.URL)
+	resetUploadStreamState(t)
+	endpoint, closeRelay, err := newWorkerTransferRelay(t.Context(), map[string]any{"transfer_id": "fixture", "transfer_token": "scoped-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRelay)
+	_, err = receiveUploadStream(map[string]any{
+		workerTransferURL: endpoint, "transfer_id": "fixture", "path": filepath.Join(t.TempDir(), "incomplete.bin"),
+		"upload_id": "incomplete-upload", "chunk_index": int64(0), "chunk_count": int64(1),
+		"total_size": int64(len(chunk)), "chunk_size": int64(len(chunk)), "first": true,
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("incomplete transfer was accepted: %v", err)
+	}
+	uploadChunksMu.Lock()
+	_, complete := uploadChunks["incomplete-upload"].Parts[0]
+	uploadChunksMu.Unlock()
+	if complete {
+		t.Fatal("incomplete upload was committed")
 	}
 }
 

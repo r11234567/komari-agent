@@ -49,10 +49,11 @@ const (
 // credentials, so nothing here requires authentication except the refresh
 // call, which authenticates with the refresh token itself.
 type Client struct {
-	service     enrollmentv1connect.EnrollmentServiceClient
-	endpoint    string
-	postQuantum bool
-	agentCAFile string
+	service      enrollmentv1connect.EnrollmentServiceClient
+	endpoint     string
+	postQuantum  bool
+	agentCAFile  string
+	agentPinFile string
 }
 
 // Progress reports what the operator should do. It is a callback rather than
@@ -102,7 +103,10 @@ func newPostQuantum(endpoint string, base *http.Client, identity credentials.Ide
 	c, err := New(endpoint, client)
 	if err == nil {
 		c.postQuantum = true
-		c.agentCAFile = requestheaders.AgentCAFile(identity)
+		c.agentPinFile = requestheaders.AgentPinFile(identity)
+		if c.agentPinFile == "" {
+			c.agentCAFile = requestheaders.AgentCAFile(identity)
+		}
 	}
 	return c, err
 }
@@ -274,6 +278,7 @@ func (c *Client) enroll(ctx context.Context, scopes []string, existing *credenti
 			identity := credentials.Identity{
 				Endpoint:                c.endpoint,
 				AgentCAFile:             c.agentCAFile,
+				AgentPinFile:            c.agentPinFile,
 				AgentID:                 issued.GetAgentId(),
 				PrivateKey:              privateKey,
 				PublicKey:               publicKey,

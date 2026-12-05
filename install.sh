@@ -111,6 +111,16 @@ prepare_release_verification() {
         'OpenSSL '[3-9].*|'OpenSSL '[1-9][0-9].*) ;;
         *) log_error "OpenSSL 3 or newer is required for release verification."; return 1 ;;
     esac
+    if [ -n "${KOMARI_AGENT_PQ_PIN_FILE:-}" ] && [ -n "${KOMARI_AGENT_PQ_CA:-}" ]; then
+        log_error "Choose only one of KOMARI_AGENT_PQ_PIN_FILE and KOMARI_AGENT_PQ_CA."; return 1
+    fi
+    if [ -n "${KOMARI_AGENT_PQ_PIN_FILE:-}" ]; then
+        KOMARI_AGENT_PQ_PIN_FILE=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$KOMARI_AGENT_PQ_PIN_FILE") || return 1
+        if [ ! -f "$KOMARI_AGENT_PQ_PIN_FILE" ] || [ ! -r "$KOMARI_AGENT_PQ_PIN_FILE" ]; then
+            log_error "KOMARI_AGENT_PQ_PIN_FILE must identify a readable panel public key."; return 1
+        fi
+        export KOMARI_AGENT_PQ_PIN_FILE
+    fi
     if [ -n "${KOMARI_AGENT_PQ_CA:-}" ]; then
         KOMARI_AGENT_PQ_CA=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$KOMARI_AGENT_PQ_CA") || return 1
         if [ ! -f "$KOMARI_AGENT_PQ_CA" ] || [ ! -r "$KOMARI_AGENT_PQ_CA" ]; then
@@ -182,10 +192,12 @@ try:
     policy = service.get("host_policy_file")
     if policy:
         trust = pathlib.Path(policy).with_name(service["service_name"] + ".trust.json")
-        if load(trust).get("agent_ca_file"):
+        host = load(trust)
+        if host.get("agent_ca_file") or host.get("agent_pin_file"):
             sys.exit("Existing post-quantum Host requires KOMARI_RELEASE_PQ_PUBLIC_FILE")
     credentials = service.get("credentials_file") or credentials_path
-    if os.environ.get("KOMARI_AGENT_PQ_CA") or (credentials and load(credentials).get("key_algorithm") == 6):
+    if (os.environ.get("KOMARI_AGENT_PQ_CA") or os.environ.get("KOMARI_AGENT_PQ_PIN_FILE")
+            or (credentials and load(credentials).get("key_algorithm") == 6)):
         sys.exit("Post-quantum Agent installation requires KOMARI_RELEASE_PQ_PUBLIC_FILE")
 except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(f"Could not check the installation's release profile: {error}")
@@ -1122,16 +1134,21 @@ try:
     if not isinstance(endpoint, str) or not endpoint or any(c in endpoint for c in '\x00\r\n'):
         raise ValueError()
     ca = i.get('agent_ca_file', '')
+    pin = i.get('agent_pin_file', '')
     pq = i.get('key_algorithm') == 6
-    if not isinstance(ca, str) or any(c in ca for c in '\x00\r\n') or pq != bool(ca):
+    if sum(bool(path) for path in (ca, pin)) != int(pq):
         raise ValueError()
-    if pq and (not os.path.isabs(ca) or not os.path.isfile(ca) or not os.access(ca, os.R_OK)):
-        raise ValueError()
+    for path in (ca, pin):
+        if not isinstance(path, str) or any(c in path for c in '\x00\r\n'):
+            raise ValueError()
+        if path and (not os.path.isabs(path) or not os.path.isfile(path) or not os.access(path, os.R_OK)):
+            raise ValueError()
 except Exception:
     raise SystemExit('Existing credentials cannot be read; preserve them and use reauth/recovery instead of reinstalling')
 print(agent)
 print(endpoint)
 print(ca)
+print(pin)
 IDENTITY_FIELDS
         }
         read_identity || exit 1
@@ -1142,20 +1159,27 @@ IDENTITY_FIELDS
             fi
             [ -n "$rescue_endpoint" ] || { log_error "Enrollment needs --endpoint https://your-panel; rerun this command with it. Registration is retained."; exit 1; }
             log_info "Opening browser approval enrollment as $service_user (no system password is requested)."
-            runuser -u "$service_user" -- env "KOMARI_AGENT_PQ_CA=${KOMARI_AGENT_PQ_CA:-}" "$agent_path" login --credentials-file "$credentials_path" --endpoint "$rescue_endpoint"
+            runuser -u "$service_user" -- env "KOMARI_AGENT_PQ_CA=${KOMARI_AGENT_PQ_CA:-}" \
+                "KOMARI_AGENT_PQ_PIN_FILE=${KOMARI_AGENT_PQ_PIN_FILE:-}" \
+                "AGENT_CF_ACCESS_CLIENT_ID=$cf_access_client_id" "AGENT_CF_ACCESS_CLIENT_SECRET=$cf_access_client_secret" \
+                "$agent_path" login --credentials-file "$credentials_path" --endpoint "$rescue_endpoint" || exit 1
             read_identity || exit 1
             mapfile -t identity_fields < "$staging/identity-fields"
-            [ "${#identity_fields[@]}" -eq 3 ] || { log_error "Enrollment did not create a node identity"; exit 1; }
+            [ "${#identity_fields[@]}" -eq 4 ] || { log_error "Enrollment did not create a node identity"; exit 1; }
             enrolled_now=true
         fi
         node_id="${identity_fields[0]}"
         node_endpoint="${identity_fields[1]}"
         node_ca="${identity_fields[2]}"
-        if [ -n "$node_ca" ] && [ -z "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
+        node_pin="${identity_fields[3]}"
+        if { [ -n "$node_ca" ] || [ -n "$node_pin" ]; } && [ -z "${KOMARI_RELEASE_PQ_PUBLIC_FILE:-}" ]; then
             log_error "Post-quantum credentials require KOMARI_RELEASE_PQ_PUBLIC_FILE."; exit 1
         fi
         if [ -n "${KOMARI_AGENT_PQ_CA:-}" ] && [ "$KOMARI_AGENT_PQ_CA" != "$node_ca" ]; then
             log_error "KOMARI_AGENT_PQ_CA differs from the enrolled Agent CA path. Use the saved path or perform an explicit migration."; exit 1
+        fi
+        if [ -n "${KOMARI_AGENT_PQ_PIN_FILE:-}" ] && [ "$KOMARI_AGENT_PQ_PIN_FILE" != "$node_pin" ]; then
+            log_error "KOMARI_AGENT_PQ_PIN_FILE differs from the enrolled panel pin path. Use the saved path or run explicit reauth."; exit 1
         fi
         # Agent login stores an HTTPS URL when given a bare panel address.
         requested_endpoint="${rescue_endpoint#"${rescue_endpoint%%[![:space:]]*}"}"
@@ -1170,7 +1194,7 @@ IDENTITY_FIELDS
             if [ -e "$trust_path" ] || [ -L "$trust_path" ]; then
                 ensure_root_file "$trust_path"
                 # Reuse trust only for this node/endpoint. Never silently rotate keys.
-                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" <<'CHECK_TRUST'
+                python3 - "$trust_path" "$node_id" "$node_endpoint" "$panel_key_id" "$panel_public_key" "$host_service_user" "$host_access_config" "$node_ca" "$node_pin" <<'CHECK_TRUST' || exit 1
 import json, sys
 with open(sys.argv[1]) as f:
     t = json.load(f)
@@ -1182,8 +1206,8 @@ if sys.argv[6] and t.get('service_user') != sys.argv[6]:
     raise SystemExit('Demotion account differs from existing trust')
 if sys.argv[7] and t.get('access_config_file') != sys.argv[7]:
     raise SystemExit('Access configuration differs from existing trust')
-if t.get('agent_ca_file', '') != sys.argv[8]:
-    raise SystemExit('Agent CA differs from installed Host trust; explicit reviewed rotation required')
+if t.get('agent_ca_file', '') != sys.argv[8] or t.get('agent_pin_file', '') != sys.argv[9]:
+    raise SystemExit('Agent CA or panel pin differs from installed Host trust; explicit reviewed rotation required')
 CHECK_TRUST
             else
                 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
@@ -1208,17 +1232,22 @@ CHECK_TRUST
                 host_trust_args=(--manifest "$installed_manifest" --endpoint "$node_endpoint" --agent-id "$node_id"
                     --panel-key-id "$panel_key_id" --panel-public-key "$panel_public_key"
                     --service-user "$host_service_user")
-                if [ -n "$node_ca" ]; then
+                if [ -n "$node_ca" ] || [ -n "$node_pin" ]; then
                     publisher_fields=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p["key_id"]); print(p["public_key"])' "$KOMARI_RELEASE_PQ_PUBLIC_FILE") || exit 1
                     mapfile -t publisher <<< "$publisher_fields"
-                    host_trust_args+=(--pq-ca "$node_ca" --release-key-id "${publisher[0]}" --release-public-key "${publisher[1]}")
+                    if [ -n "$node_pin" ]; then
+                        host_trust_args+=(--pq-pin-file "$node_pin")
+                    else
+                        host_trust_args+=(--pq-ca "$node_ca")
+                    fi
+                    host_trust_args+=(--release-key-id "${publisher[0]}" --release-public-key "${publisher[1]}")
                 else
                     host_trust_args+=(--release-key-id komari-release-8372cfc532b8f1bf
                         --release-public-key Bii7plda32t+iJAWXT2zBoy3uOiUuLqZa8dLqwmBQ6o=)
                 fi
                 [ -z "$host_access_config" ] || host_trust_args+=(--access-config "$host_access_config")
                 [ "$rescue_enabled" != true ] || host_trust_args+=(--allow-rescue-helper)
-                "$host_path" trust "${host_trust_args[@]}"
+                "$host_path" trust "${host_trust_args[@]}" || exit 1
             fi
             if [ "$rescue_enabled" = true ]; then
                 log_info "Verifying and caching the signed rescue release; the rescue service will be installed only by a separately approved host action."
@@ -2058,14 +2087,22 @@ if [ "$agent_ready" != true ]; then
         log_step "This machine is not enrolled yet."
         echo ""
         log_info "Enrol it by running:"
+        login_command=(sudo)
         if [ "$runtime_identity" = "service-account" ]; then
             # The credentials file belongs to the service account, so writing it
             # as anyone else would leave the daemon unable to read its own
             # identity.
-            printf '    sudo -u %s %s login --endpoint %s\n' "$service_user" "$(shell_quote "$komari_agent_path")" "$(shell_quote "${rescue_endpoint:-panel.example.com}")"
-        else
-            printf '    sudo %s login --endpoint %s\n' "$(shell_quote "$komari_agent_path")" "$(shell_quote "${rescue_endpoint:-panel.example.com}")"
+            login_command+=(-u "$service_user")
         fi
+        if [ -n "${KOMARI_AGENT_PQ_PIN_FILE:-}" ]; then
+            login_command+=(env "KOMARI_AGENT_PQ_PIN_FILE=$KOMARI_AGENT_PQ_PIN_FILE")
+        elif [ -n "${KOMARI_AGENT_PQ_CA:-}" ]; then
+            login_command+=(env "KOMARI_AGENT_PQ_CA=$KOMARI_AGENT_PQ_CA")
+        fi
+        login_command+=("$komari_agent_path" login --endpoint "${rescue_endpoint:-panel.example.com}" --credentials-file "$credentials_path")
+        printf '   '
+        for arg in "${login_command[@]}"; do printf ' %s' "$(shell_quote "$arg")"; done
+        printf '\n'
         echo ""
         log_info "That prints a link. Open it, sign in to the panel, and approve this machine."
         case "$init_system" in

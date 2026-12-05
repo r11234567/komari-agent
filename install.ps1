@@ -464,6 +464,16 @@ $RuntimeStateDir = Join-Path $env:ProgramData "Komari"
 if ($ServiceName -ne "komari-agent") { $RuntimeStateDir = Join-Path $RuntimeStateDir $ServiceName }
 $RuntimeStatePath = Get-AgentOption "--runtime-state-file" (Join-Path $RuntimeStateDir "runtime-config.json")
 $CredentialsPath = Get-AgentOption "--credentials-file" (Join-Path $RuntimeStateDir "credentials.json")
+$PanelPin = $null
+if ($env:KOMARI_AGENT_PQ_PIN_FILE) {
+    if ($env:KOMARI_AGENT_PQ_CA) { throw "Choose only one of KOMARI_AGENT_PQ_PIN_FILE and KOMARI_AGENT_PQ_CA." }
+    $PinSource = Get-Item -LiteralPath $env:KOMARI_AGENT_PQ_PIN_FILE -Force
+    if ($PinSource -isnot [IO.FileInfo] -or $PinSource.Length -lt 1 -or $PinSource.Length -gt 8192) {
+        throw "KOMARI_AGENT_PQ_PIN_FILE must identify a readable panel public key of at most 8 KiB."
+    }
+    $PanelPin = (Get-Content -LiteralPath $PinSource.FullName -Raw).Trim()
+    if ([Convert]::FromBase64String($PanelPin).Length -ne 1952) { throw "Invalid ML-DSA-65 panel public key." }
+}
 $ReleaseManifestSuffix = '.release.json'
 $Publisher = $null
 if (-not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
@@ -472,7 +482,7 @@ if (-not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
         Assert-NoReparsePoint $CredentialsPath
         $InstalledAlgorithm = (Get-Content -LiteralPath $CredentialsPath -Raw | ConvertFrom-Json).key_algorithm
     }
-    if ($env:KOMARI_AGENT_PQ_CA -or $InstalledAlgorithm -eq 6) {
+    if ($PanelPin -or $env:KOMARI_AGENT_PQ_CA -or $InstalledAlgorithm -eq 6) {
         throw "Post-quantum Agent installation requires KOMARI_RELEASE_PQ_PUBLIC_FILE."
     }
 } else {
@@ -505,6 +515,14 @@ foreach ($Path in @($AgentPath, $Nssm, $ServiceConfigPath, $LogDir, $LegacyRunti
     (Join-Path $InstallDir 'privileged.json'))) {
     Assert-NoReparsePoint $Path
 }
+$PanelPinPath = Join-Path $InstallDir 'panel-pq.pub'
+if ($PanelPin) {
+    Assert-NoReparsePoint $PanelPinPath
+    if ((Test-Path -LiteralPath $PanelPinPath) -and
+        (Get-Content -LiteralPath $PanelPinPath -Raw).Trim() -cne $PanelPin) {
+        throw "The installed panel-pq.pub contains another key. Review and replace it before enrolling."
+    }
+}
 $Stage = Join-Path $InstallDir ".staging-$([Guid]::NewGuid().ToString('N'))"
 $LockPath = Join-Path $InstallDir '.installer.lock'
 Assert-NoReparsePoint $LockPath
@@ -519,6 +537,7 @@ $PreviousService = $null
 $InstalledService = $false
 $Replacing = $false
 $KeepStage = $false
+$CreatedPanelPin = $false
 $Backups = @{}
 try {
     New-Item -ItemType Directory -Path $Stage | Out-Null
@@ -607,6 +626,12 @@ try {
     $AgentReady = (Test-Path -LiteralPath $CredentialsPath) -or -not [string]::IsNullOrWhiteSpace($AgentToken) -or $LegacyDiscoveryRequested -or
         (@($KomariArgs | Where-Object { $_ -like '--token=?*' -or
             $_ -like '-t=?*' -or $_ -eq '--config' -or $_ -like '--config=?*' }).Count -gt 0)
+    if (-not $AgentReady -and $PanelPin -and -not (Test-Path -LiteralPath $PanelPinPath)) {
+        $StagedPin = Join-Path $Stage 'panel-pq.pub'
+        Set-Content -LiteralPath $StagedPin -Value $PanelPin -Encoding ASCII
+        [IO.File]::Move($StagedPin, $PanelPinPath)
+        $CreatedPanelPin = $true
+    }
     if ($AgentReady) {
         try { Start-ServiceAndWait $ServiceName }
         catch {
@@ -634,6 +659,7 @@ catch {
                 if ($Backups.ContainsKey($Path)) { Copy-Item -LiteralPath $Backups[$Path] -Destination $Path -Force }
                 elseif (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
             }
+            if ($CreatedPanelPin) { Remove-Item -LiteralPath $PanelPinPath -Force }
             if ($PreviousService) {
                 & $Reg delete $ParametersKey /f | Out-Null
                 Assert-NativeCommand "Clearing incomplete service parameters"
@@ -663,6 +689,10 @@ Log-Info "Credentials file: $CredentialsPath"
 if (-not $AgentReady) {
     $LoginEndpoint = if ($AgentEndpoint) { $AgentEndpoint } else { "https://panel.example.com" }
     Log-Info "Enroll in Administrator PowerShell:"
-    Log-Info ("  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") + "'")
+    if ($PanelPin) {
+        Log-Info ('  $env:KOMARI_AGENT_PQ_PIN_FILE = ' + "'" + $PanelPinPath.Replace("'", "''") + "'")
+    }
+    Log-Info ("  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") +
+        "' --credentials-file '" + $CredentialsPath.Replace("'", "''") + "'")
     Log-Info "Then start the service: Restart-Service -Name '$ServiceName'"
 }
