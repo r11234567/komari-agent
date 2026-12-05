@@ -19,6 +19,7 @@ import (
 	configv1 "github.com/r11234567/komari-proto/gen/go/komari/config/v1"
 	configconnect "github.com/r11234567/komari-proto/gen/go/komari/config/v1/configv1connect"
 	securityv1 "github.com/r11234567/komari-proto/gen/go/komari/security/v1"
+	"github.com/r11234567/komari-proto/signatures"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -110,7 +111,7 @@ func (h *Helper) authorizationClientBase() (*http.Client, error) {
 func (h *Helper) closeAuthorizationConnections() {
 	h.authorizationMu.Lock()
 	defer h.authorizationMu.Unlock()
-	if h.authorizationBase != nil && (h.hostTrust.AgentCAFile != "" || h.hostTrust.AgentPinFile != "") {
+	if h.authorizationBase != nil && h.hostTrust.Identity().Algorithm() == signatures.MLDSA65 {
 		h.authorizationBase.CloseIdleConnections()
 	}
 }

@@ -56,17 +56,22 @@ class UnixInstallerTests(unittest.TestCase):
                   'curl() { cat; }; log_error() { echo "$1" >&2; }; ' + resolver +
                   '\nrelease_manifest_suffix="$3" resolve_release_version linux amd64 "$1" "$2"')
         for requested, host_required, suffix, expected in [
-            ("", "true", ".release.json", "Snapshot-2611250101"),
+            ("", "true", ".release.json", None),
             ("", "false", ".release.json", "1.2.91"),
-            ("", "true", ".release.pq.json", "Snapshot-2611250103"),
+            ("", "true", ".release.pq.json", None),
             ("", "false", ".release.pq.json", "1.2.92"),
             ("1.2.89", "true", ".release.json", "1.2.89"),
+            ("Snapshot-2611250103", "true", ".release.pq.json", "Snapshot-2611250103"),
         ]:
             with self.subTest(requested=requested, host_required=host_required, suffix=suffix):
                 result = subprocess.run([BASH, "-c", script, "resolver", requested, host_required, suffix],
                                         input=json.dumps(releases), text=True, capture_output=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), expected)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("No signed stable release", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
 
     def render(self, manager, extra=(), enrolled=False, running=True):
         temporary = tempfile.TemporaryDirectory()
@@ -258,13 +263,16 @@ function Invoke-RestMethod {
         [PSCustomObject]@{tag_name='Snapshot-2611250102'; prerelease=$true; draft=$false; assets=$classic}
     )
 }
-Get-ReleaseVersion
+try { Get-ReleaseVersion } catch { $_.Exception.Message }
 $ReleaseManifestSuffix = '.release.pq.json'
 Get-ReleaseVersion
 $InstallVersion = '1.2.89'
 Get-ReleaseVersion
 """
-        self.assertEqual(self.run_ps(script).splitlines(), ["Snapshot-2611250102", "1.2.90", "1.2.89"])
+        self.assertEqual(self.run_ps(script).splitlines(), [
+            "No signed stable Windows release found. To use a preview, specify its signed tag with --install-version.",
+            "1.2.90", "1.2.89",
+        ])
 
     def test_nssm_running_with_failed_child_is_rejected(self):
         function = ps_function("Start-ServiceAndWait")

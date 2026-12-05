@@ -126,6 +126,9 @@ func verifyTrustBundle(identity credentials.Identity, challenge []byte, envelope
 	identity.ControlPlaneKeys = keys
 	identity.TrustRevision = bundle.GetRevision()
 	identity.TrustSigningKeyID = signer
+	if identity.AgentPanelKey != "" {
+		identity.AgentPanelKey = key.Value
+	}
 	identity.PolicyAlgorithms = []int32{int32(algorithm)}
 	identity.PolicyRequireAll = policy.GetRequireAll()
 	identity.PolicyMinimumSignatures = policy.GetMinimumSignatures()

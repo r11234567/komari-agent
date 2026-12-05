@@ -15,7 +15,7 @@ try {
     # Exercise the same in-memory invocation and release selection as users.
     # The installed binary must be a real, signed published Agent.
     $Installer = [scriptblock]::Create((Get-Content ./install.ps1 -Raw))
-    $Options = @('--install-dir', $InstallDir, '--install-service-name', $ServiceName, '-e', 'http://127.0.0.1:9')
+    $Options = @('--install-dir', $InstallDir, '--install-service-name', $ServiceName, '--install-legacy-release', '-e', 'http://127.0.0.1:9')
     & $Installer @Options
     Assert-Condition ((Get-Service $ServiceName).Status -eq 'Stopped') 'Unenrolled service must wait for login'
     $AgentPath = Join-Path $InstallDir 'komari-agent.exe'

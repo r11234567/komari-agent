@@ -16,6 +16,8 @@ $InstallRescue = $false
 $InstallDir = ""
 $KomariArgs = @()
 $AgentEndpoint = ""
+$PanelFingerprint = ""
+$LegacyRelease = $false
 $AgentToken = ""
 $IgnoreUnsafeCert = $false
 $RemoteControlDisabled = $false
@@ -29,6 +31,12 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         "--install-service-name" { $ServiceName = $args[++$i]; continue }
         "--install-ghproxy" { $GitHubProxy = $args[++$i]; continue }
         "--install-version" { $InstallVersion = $args[++$i]; continue }
+        "--install-legacy-release" { $LegacyRelease = $true; continue }
+        "--panel-fingerprint" {
+            $PanelFingerprint = $args[++$i]
+            if ($PanelFingerprint -notmatch '^[a-fA-F0-9]{64}$') { throw "--panel-fingerprint needs the complete SHA-256 shown on /bind." }
+            continue
+        }
         "--install-runtime-identity" { $RuntimeIdentity = $args[++$i]; continue }
         "--uninstall" { $UninstallOnly = $true; continue }
         "--install-rescue" { $InstallRescue = $true; continue }
@@ -120,11 +128,7 @@ function Get-ReleaseVersion {
         $Manifest = "komari-agent-windows-$Arch.exe$ReleaseManifestSuffix"
         $Candidates = @($Releases | Where-Object { -not $_.draft -and $_.assets.name -contains $Manifest })
         $Version = $Candidates | Where-Object { -not $_.prerelease } | Select-Object -First 1 -ExpandProperty tag_name
-        if (-not $Version) {
-            $Version = $Candidates | Where-Object { $_.prerelease -and $_.tag_name -cmatch '^Snapshot-[0-9]{10}$' } |
-                Select-Object -ExpandProperty tag_name | Sort-Object -Descending | Select-Object -First 1
-        }
-        if (-not $Version) { throw "No signed Windows release found. Specify a signed tag with --install-version." }
+        if (-not $Version) { throw "No signed stable Windows release found. To use a preview, specify its signed tag with --install-version." }
     }
     if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' -or $Version -eq "latest") {
         throw "A concrete release tag is required."
@@ -381,7 +385,7 @@ function Get-ReleaseOpenSSL {
     if (-not $OpenSSL) { throw "Install Git for Windows (system installation) to verify Agent release signatures." }
     Assert-NoReparsePoint (Split-Path -Parent $OpenSSL)
     Assert-NoReparsePoint $OpenSSL
-    if ($env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+    if ($Publisher) {
         $Algorithms = & $OpenSSL list -signature-algorithms
         if ($LASTEXITCODE -ne 0 -or -not ($Algorithms -match '\bML-DSA-65\b')) {
             throw "Post-quantum release verification requires a system Git for Windows with OpenSSL 3.5 or newer and ML-DSA-65 enabled."
@@ -475,18 +479,20 @@ if ($env:KOMARI_AGENT_PQ_PIN_FILE) {
     if ([Convert]::FromBase64String($PanelPin).Length -ne 1952) { throw "Invalid ML-DSA-65 panel public key." }
 }
 $ReleaseManifestSuffix = '.release.json'
-$Publisher = $null
-if (-not $env:KOMARI_RELEASE_PQ_PUBLIC_FILE) {
+$Publisher = '{"algorithm":"ML-DSA-65","key_id":"komari-release-pq-c6fd79e85473999a","public_key":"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"}' | ConvertFrom-Json
+if ($LegacyRelease) {
+    if ($env:KOMARI_RELEASE_PQ_PUBLIC_FILE -or $PanelFingerprint) { throw "Use an ML-DSA-65 release for post-quantum enrollment." }
+    $Publisher = $null
     $InstalledAlgorithm = $null
     if (Test-Path -LiteralPath $CredentialsPath -PathType Leaf) {
         Assert-NoReparsePoint $CredentialsPath
         $InstalledAlgorithm = (Get-Content -LiteralPath $CredentialsPath -Raw | ConvertFrom-Json).key_algorithm
     }
     if ($PanelPin -or $env:KOMARI_AGENT_PQ_CA -or $InstalledAlgorithm -eq 6) {
-        throw "Post-quantum Agent installation requires KOMARI_RELEASE_PQ_PUBLIC_FILE."
+        throw "Post-quantum Agent installation requires an ML-DSA-65 signed release."
     }
 } else {
-    $Publisher = Read-PQPublisher $env:KOMARI_RELEASE_PQ_PUBLIC_FILE
+    if ($env:KOMARI_RELEASE_PQ_PUBLIC_FILE) { $Publisher = Read-PQPublisher $env:KOMARI_RELEASE_PQ_PUBLIC_FILE }
     $ReleaseManifestSuffix = '.release.pq.json'
 }
 $OpenSSL = Get-ReleaseOpenSSL
@@ -692,7 +698,10 @@ if (-not $AgentReady) {
     if ($PanelPin) {
         Log-Info ('  $env:KOMARI_AGENT_PQ_PIN_FILE = ' + "'" + $PanelPinPath.Replace("'", "''") + "'")
     }
-    Log-Info ("  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") +
-        "' --credentials-file '" + $CredentialsPath.Replace("'", "''") + "'")
+    $LoginCommand = "  & '" + $AgentPath.Replace("'", "''") + "' login --endpoint '" + $LoginEndpoint.Replace("'", "''") +
+        "' --credentials-file '" + $CredentialsPath.Replace("'", "''") + "'"
+    if ($PanelFingerprint) { $LoginCommand += " --panel-fingerprint $PanelFingerprint" }
+    elseif ($LegacyRelease) { $LoginCommand += " --legacy" }
+    Log-Info $LoginCommand
     Log-Info "Then start the service: Restart-Service -Name '$ServiceName'"
 }

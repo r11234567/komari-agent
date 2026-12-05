@@ -83,7 +83,7 @@ encode = lambda value: base64.b64encode(value).decode()
     key_id="komari-release-8372cfc532b8f1bf", payload=encode(payload.read_bytes()), signature=encode(signature))))
 PY
 }
-args=(--install-service-name "$service" --install-dir "$target" --install-version platform-fixture
+args=(--install-service-name "$service" --install-dir "$target" --install-version platform-fixture --install-legacy-release
       --endpoint 'https://panel.invalid/?option=a&other=b')
 install_agent() {
     as_root env "PATH=$fixture/bin:$PATH" "INSTALL_FIXTURE=$fixture" bash "$fixture/install.sh" "${args[@]}" "$@"

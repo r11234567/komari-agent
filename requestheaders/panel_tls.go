@@ -1,6 +1,8 @@
 package requestheaders
 
 import (
+	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"os"
@@ -21,6 +23,25 @@ func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity
 	if os.Getenv(agenttransport.PinFileEnv) != "" && os.Getenv(agenttransport.RootFileEnv) != "" {
 		return nil, errors.New("set only one of KOMARI_AGENT_PQ_PIN_FILE and KOMARI_AGENT_PQ_CA")
 	}
+	base = standardPanelClient(base)
+	if pin := AgentPinFile(id); pin != "" {
+		return agenttransport.NewSameOriginClient(base, endpoint, pin, panelAccess())
+	}
+	if id.AgentPanelKey != "" {
+		pin, err := base64.StdEncoding.Strict().DecodeString(id.AgentPanelKey)
+		if err != nil {
+			return nil, errors.New("invalid stored panel transport key")
+		}
+		return agenttransport.NewSameOriginClientWithKey(base, endpoint, pin, panelAccess())
+	}
+	return agenttransport.NewClient(base, endpoint, AgentCAFile(id))
+}
+
+func FetchPanelKey(ctx context.Context, base *http.Client, endpoint, fingerprint string) ([]byte, error) {
+	return agenttransport.FetchPanelKey(ctx, standardPanelClient(base), endpoint, fingerprint, panelAccess())
+}
+
+func standardPanelClient(base *http.Client) *http.Client {
 	if base != nil {
 		if streaming, ok := base.Transport.(*dnsresolver.SmartStreamTransport); ok {
 			configured := *base
@@ -28,15 +49,16 @@ func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity
 			base = &configured
 		}
 	}
-	if pin := AgentPinFile(id); pin != "" {
-		access := make(http.Header)
-		if flags_pkg.GlobalConfig.CFAccessClientID != "" && flags_pkg.GlobalConfig.CFAccessClientSecret != "" {
-			access.Set("Cf-Access-Client-Id", flags_pkg.GlobalConfig.CFAccessClientID)
-			access.Set("Cf-Access-Client-Secret", flags_pkg.GlobalConfig.CFAccessClientSecret)
-		}
-		return agenttransport.NewSameOriginClient(base, endpoint, pin, access)
+	return base
+}
+
+func panelAccess() http.Header {
+	access := make(http.Header)
+	if flags_pkg.GlobalConfig.CFAccessClientID != "" && flags_pkg.GlobalConfig.CFAccessClientSecret != "" {
+		access.Set("Cf-Access-Client-Id", flags_pkg.GlobalConfig.CFAccessClientID)
+		access.Set("Cf-Access-Client-Secret", flags_pkg.GlobalConfig.CFAccessClientSecret)
 	}
-	return agenttransport.NewClient(base, endpoint, AgentCAFile(id))
+	return access
 }
 
 func AgentPinFile(id credentials.Identity) string {

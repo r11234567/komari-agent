@@ -376,7 +376,7 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 						return nil, err
 					}
 				}
-				if trust.AgentPinFile != requestheaders.AgentPinFile(identity) {
+				if trust.AgentPinFile != requestheaders.AgentPinFile(identity) || trust.AgentPanelKey != identity.AgentPanelKey {
 					return nil, errors.New("configured Agent transport pin differs from protected host trust")
 				}
 				c.hostTrust = trust
@@ -404,12 +404,14 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 }
 
 func (c *Client) Run(ctx context.Context) error {
+	ctx, restart := context.WithCancel(ctx)
+	defer restart()
 	if identity, ok := c.identity(); ok {
 		trafficCtx, stopTraffic := context.WithCancel(ctx)
 		trafficDone := make(chan struct{})
 		go func() { defer close(trafficDone); c.runTrafficSamples(trafficCtx, identity) }()
 		defer func() { stopTraffic(); <-trafficDone }()
-		if inbox := os.Getenv("KOMARI_TRAFFIC_EVIDENCE_INBOX"); inbox != "" {
+		if inbox := evidenceInbox(); inbox != "" {
 			evidenceDone := make(chan struct{})
 			go func() {
 				defer close(evidenceDone)
@@ -432,7 +434,7 @@ func (c *Client) Run(ctx context.Context) error {
 	go func() { defer close(renewalDone); c.runCredentialRenewal(renewalCtx) }()
 	defer func() { stopRenewal(); <-renewalDone }()
 	trustDone := make(chan struct{})
-	go func() { defer close(trustDone); c.runVerifiedTrustRenewal(renewalCtx) }()
+	go func() { defer close(trustDone); c.runVerifiedTrustRenewal(renewalCtx, restart) }()
 	defer func() { stopRenewal(); <-trustDone }()
 	initPending := false
 	if err := c.initializeHost(ctx); err != nil {
@@ -1456,6 +1458,13 @@ func (c *Client) fileAttachClient() filev1connect.FileServiceClient {
 		return c.filesGRPC
 	}
 	return c.files
+}
+
+func evidenceInbox() string {
+	if directory := flags_pkg.GlobalConfig.TrafficEvidenceInbox; directory != "" {
+		return directory
+	}
+	return os.Getenv("KOMARI_TRAFFIC_EVIDENCE_INBOX")
 }
 
 func (c *Client) applyDesiredConfig(parent context.Context, desired *configv1.DesiredConfig) error {

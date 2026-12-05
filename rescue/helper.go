@@ -152,7 +152,7 @@ func New(config Config) (*Helper, error) {
 		return nil, err
 	}
 	if identity.Algorithm() == signatures.MLDSA65 {
-		if requestheaders.AgentPinFile(identity) == "" {
+		if requestheaders.AgentPinFile(identity) == "" && identity.AgentPanelKey == "" {
 			config.UsePostQuantumEndpoint(baseURL)
 		} else {
 			config.Endpoint, config.Action.ControlPlaneURL = baseURL, baseURL

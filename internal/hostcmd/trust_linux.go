@@ -3,10 +3,14 @@
 package hostcmd
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	"github.com/r11234567/komari-proto/agenttransport"
 	"github.com/r11234567/komari-proto/signatures"
 )
 
@@ -55,6 +60,7 @@ func trust(args []string, out io.Writer) error {
 	access := fs.String("access-config", "", "absolute root-owned JSON file with paired Cloudflare Access credentials")
 	caFile := fs.String("pq-ca", "", "absolute root-owned PEM file with the post-quantum Agent CA")
 	pinFile := fs.String("pq-pin-file", "", "absolute root-owned file with the verified ML-DSA-65 panel transport public key")
+	fingerprint := fs.String("panel-fingerprint", "", "verified SHA-256 fingerprint shown on the panel's bind page")
 	migrate := fs.Bool("migrate-pq", false, "replace existing host trust for the same Agent with verified post-quantum trust")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -107,8 +113,26 @@ func trust(args []string, out io.Writer) error {
 	}
 	t := hostops.Trust{Version: 2, AgentID: *agent, Endpoint: strings.TrimRight(*endpoint, "/"), ServiceID: m.ServiceName, ServiceUser: *account, AgentCAFile: *caFile, AgentPinFile: *pinFile, PanelKeys: []credentials.PinnedKey{{Algorithm: int32(algorithm), KeyID: *kid, Value: *key}}}
 	t.AccessConfigFile = *access
-	if _, err = hostops.ReadAccess(&t); err != nil {
+	localAccess, err := hostops.ReadAccess(&t)
+	if err != nil {
 		return err
+	}
+	if *fingerprint != "" {
+		if *kid != "" || *key != "" || *caFile != "" || *pinFile != "" {
+			return errors.New("--panel-fingerprint supplies the panel trust; omit other panel keys and CA settings")
+		}
+		header := make(http.Header)
+		header.Set("Cf-Access-Client-Id", localAccess.ClientID)
+		header.Set("Cf-Access-Client-Secret", localAccess.ClientSecret)
+		panelKey, err := agenttransport.FetchPanelKey(context.Background(), nil, t.Endpoint, *fingerprint, header)
+		if err != nil {
+			return err
+		}
+		algorithm = signatures.MLDSA65
+		digest := sha256.Sum256(panelKey)
+		t.AgentPanelKey = base64.StdEncoding.EncodeToString(panelKey)
+		t.PanelKeys = []credentials.PinnedKey{{Algorithm: int32(algorithm), KeyID: base64.RawURLEncoding.EncodeToString(digest[:16]), Value: t.AgentPanelKey}}
+		t.ReleaseKeys = []credentials.PinnedKey{hostops.OfficialPQPublisher()}
 	}
 	if *rkey != "" || *rkid != "" {
 		t.ReleaseKeys = []credentials.PinnedKey{{Algorithm: int32(algorithm), KeyID: *rkid, Value: *rkey}}

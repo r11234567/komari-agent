@@ -1,5 +1,15 @@
 # 守护进程启动排查
 
+## 通过指纹登记或迁移
+
+在 Agent 实际连接的面板 HTTPS 地址打开 `/bind`。完成管理员认证后复制 SHA-256 指纹，在安装器提示时粘贴，或运行 `komari-agent login --endpoint https://panel.example.com`。自动安装接受 `--panel-fingerprint`。登记仍需由管理员在绑定页批准；单次绑定只需输入完整指纹，无需分发公钥文件或打开额外端口。
+
+已有登记的机器先停止 Agent 和已安装的 Rescue，再以服务账号运行 `komari-agent reauth --post-quantum`。已有专用端口部署追加 `--endpoint https://panel.example.com`。绑定原节点后会保留 UUID 和历史。用 root 执行 `komari-host trust --migrate-pq --manifest /etc/komari/services/komari-agent.json --endpoint https://panel.example.com --agent-id "$NODE_UUID" --panel-fingerprint "$PANEL_SHA256"` 更新独立的 Host 信任，再重新批准特权和 Rescue。
+
+安装器内置官方 ML-DSA-65 发布者公钥，自动选择有签名的正式版。预览版需要显式指定 `--install-version`。验签器需要支持 ML-DSA-65 的 OpenSSL 3.5 或更新版本。在旧面板开启传统兼容后，可用 `komari-agent login --legacy` 明确登记为传统节点。
+
+本机权限可直接在服务的 `service-config.json` 设置 `windows_allow_service_exec`、`ping_probe_allow_ips`、`workspace_users` 和 `traffic_evidence_inbox`。使用与服务相同的账号及配置路径。Windows 服务账号远程执行仍需本机管理员授权，Ping 私网目标仍需逐项允许。
+
 ## Linux：升级已安装的 rescue
 
 安装器同时检查受保护 policy、rescue 程序、配置和 systemd 服务。已有 rescue
