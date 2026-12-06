@@ -66,6 +66,7 @@ type hostJournal struct {
 	QGAInstalling              bool         `json:"qga_installing,omitempty"`
 	FenceStage                 string       `json:"fence_stage,omitempty"`
 	LegacyRemoteControlConsent bool         `json:"legacy_remote_control_consent,omitempty"`
+	LocalAuthentication        string       `json:"local_authentication,omitempty"`
 	dir                        string
 }
 
@@ -509,6 +510,9 @@ func apply(args []string, out io.Writer) error {
 	}
 	installQGA := slices.Contains(r.Authorization.Actions, hostv1.HostAction_HOST_ACTION_INSTALL_QGA_AUDIT)
 	requiresSSH := p.PrivilegeMode == 2 && r.Authorization.TargetPrivilegeMode == 1 || installRescue || reviewLegacyRemoteControl || enableRootExecution || installQGA
+	if err := ensureOutsideAgentProcessTree(m); err != nil {
+		return err
+	}
 	account, err := authenticationAccount(requiresSSH)
 	if err != nil {
 		return err
@@ -529,13 +533,14 @@ func apply(args []string, out io.Writer) error {
 	if installQGA {
 		fmt.Fprintln(out, "This approval installs the bundled komari-system-helper socket and authorizes QGA journal metadata reporting for this node.")
 	}
-	operator, err := authenticateAccount(account)
+	authMethod, err := authenticateLocalCredentials()
 	if err != nil {
 		return err
 	}
-	if err := confirmAuthSource(requiresSSH, operator); err != nil {
+	if err := confirmAuthSource(requiresSSH, account); err != nil {
 		return err
 	}
+	operator := account
 	var helper []byte
 	var helperVersion string
 	if installRescue {
@@ -555,7 +560,7 @@ func apply(args []string, out io.Writer) error {
 		return errors.New("approval changed during local authentication")
 	}
 	r = current
-	j := &hostJournal{Version: hostJournalVersion, Manifest: m.ManifestPath, ID: uuid.NewString(), Phase: "claiming", Operator: operator, PreviousMode: p.PrivilegeMode, PreviousUID: previousUID, PreviousHelper: p.HelperInstalled, dir: dir}
+	j := &hostJournal{Version: hostJournalVersion, Manifest: m.ManifestPath, ID: uuid.NewString(), Phase: "claiming", Operator: operator, LocalAuthentication: authMethod, PreviousMode: p.PrivilegeMode, PreviousUID: previousUID, PreviousHelper: p.HelperInstalled, dir: dir}
 	j.LegacyRemoteControlConsent = reviewLegacyRemoteControl
 	j.Revision, err = proto.Marshal(r)
 	if err != nil {
@@ -976,7 +981,11 @@ func restoreStateOwnership(j *hostJournal, dirs []string) error {
 }
 func (j *hostJournal) report(ctx context.Context, p *panel, phase hostv1.HostOperationPhase, detail string) error {
 	if len(j.Receipt) == 0 {
-		msg := &hostv1.ReportHostOperationRequest{AgentId: p.trust.AgentID, OperationId: j.ID, ReceiptId: uuid.NewString(), Phase: phase, Error: detail, LocalAuthentication: "PAM:komari-host:authenticate+acct_mgmt", Operator: j.Operator}
+		localAuth := j.LocalAuthentication
+		if localAuth == "" {
+			localAuth = localAuthPAM
+		}
+		msg := &hostv1.ReportHostOperationRequest{AgentId: p.trust.AgentID, OperationId: j.ID, ReceiptId: uuid.NewString(), Phase: phase, Error: detail, LocalAuthentication: localAuth, Operator: j.Operator}
 		var err error
 		j.Receipt, err = proto.Marshal(msg)
 		if err != nil {
@@ -1158,7 +1167,7 @@ func resume(args []string, out io.Writer, restore bool) error {
 		return errors.New("unknown journal phase; no service changes made")
 	}
 	willRestore := (restore && j.Phase == "local_applied") || j.Phase == "mutating" || j.Phase == "restoring"
-	_, err = authenticate(willRestore && (j.PreviousMode == 1 || j.PreviousHelper))
+	_, _, err = authenticateSession(m, willRestore && (j.PreviousMode == 1 || j.PreviousHelper), false)
 	if err != nil {
 		return err
 	}

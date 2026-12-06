@@ -53,6 +53,75 @@ func DirectSSHUID() (uint32, error) {
 	return session.uid, nil
 }
 
+// InteractiveOperatorUID resolves the local operator UID for terminal-driven
+// plugin host operations. It prefers verified direct SSH ancestry (DirectSSHUID),
+// and falls back to an active controlling TTY (including tmux/screen or cloud
+// VNC/serial consoles) after verifying /dev/tty is a real terminal device.
+func InteractiveOperatorUID() (uint32, string, error) {
+	if uid, err := DirectSSHUID(); err == nil {
+		return uid, "direct-ssh", nil
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return 0, "", errors.New("interactive approval requires a controlling terminal")
+	}
+	defer tty.Close()
+	if _, err := unix.IoctlGetTermios(int(tty.Fd()), unix.TCGETS); err != nil {
+		return 0, "", errors.New("interactive approval requires a real terminal device")
+	}
+	hasTTY, err := hasControllingTerminal("/proc/self")
+	if err != nil || !hasTTY {
+		return 0, "", errors.New("interactive approval requires an attached controlling TTY")
+	}
+	if raw, err := os.ReadFile("/proc/self/loginuid"); err == nil {
+		if uid, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32); parseErr == nil && uid != 4294967295 {
+			return uint32(uid), "interactive-tty", nil
+		}
+	}
+	const loginctl = "/usr/bin/loginctl"
+	if TrustedPath(loginctl) == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, loginctl, "--no-pager", "show-session", "self",
+			"--property=User", "--property=State", "--property=Active")
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+		if data, err := cmd.Output(); err == nil {
+			fields := make(map[string]string)
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					fields[k] = v
+				}
+			}
+			if fields["State"] == "active" && fields["Active"] == "yes" {
+				if uid, parseErr := strconv.ParseUint(fields["User"], 10, 32); parseErr == nil {
+					return uint32(uid), "interactive-tty", nil
+				}
+			}
+		}
+	}
+	return 0, "interactive-tty", nil
+}
+
+func hasControllingTerminal(base string) (bool, error) {
+	data, err := os.ReadFile(base + "/stat")
+	if err != nil {
+		return false, err
+	}
+	end := strings.LastIndex(string(data), ") ")
+	if end < 0 {
+		return false, errDirectSSH
+	}
+	fields := strings.Fields(string(data)[end+2:])
+	if len(fields) < 5 {
+		return false, errDirectSSH
+	}
+	device, err := strconv.ParseInt(fields[4], 10, 32)
+	if err != nil {
+		return false, errDirectSSH
+	}
+	return device != 0, nil
+}
+
 type sshSession struct {
 	uid uint32
 	tty int // -1 if PAM did not publish the PTY name.

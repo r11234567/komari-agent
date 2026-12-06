@@ -10,20 +10,47 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 )
 
-// MediaUnlockPreset returns the exact DNS destinations used by the pinned
-// release's AI group and the common IP metadata endpoint.
+var mediaUnlockAIPreset = []string{
+	"chat.mistral.ai", "chatgpt.com", "claude.ai", "copilot.microsoft.com",
+	"gemini.google.com", "grok.com", "poe.com", "unlock.icmp.ing",
+	"www.coze.com", "www.dola.com", "www.kimi.com", "www.perplexity.ai",
+}
+
+var mediaUnlockStreamingPreset = []string{
+	"ani.gamer.com.tw", "api.bilibili.com", "api.netflix.com", "app.mytvsuper.com",
+	"auth.max.com", "dazn.com", "disneyplus.com", "discover.hulu.com",
+	"open.spotify.com", "paramountplus.com", "unlock.icmp.ing", "www.bilibili.com",
+	"www.crunchyroll.com", "www.disneyplus.com", "www.hulu.com", "www.netflix.com",
+	"www.primevideo.com", "www.tiktok.com", "www.youtube.com",
+}
+
+// MediaUnlockPreset returns exact lowercase DNS destinations for a named preset
+// ("ai", "streaming", or "all").
 func MediaUnlockPreset(name string) []string {
-	if name != "ai" {
+	switch name {
+	case "ai":
+		return slices.Clone(mediaUnlockAIPreset)
+	case "streaming":
+		return slices.Clone(mediaUnlockStreamingPreset)
+	case "all":
+		seen := make(map[string]struct{}, len(mediaUnlockAIPreset)+len(mediaUnlockStreamingPreset))
+		combined := make([]string, 0, len(mediaUnlockAIPreset)+len(mediaUnlockStreamingPreset))
+		for _, host := range append(slices.Clone(mediaUnlockAIPreset), mediaUnlockStreamingPreset...) {
+			if _, ok := seen[host]; ok {
+				continue
+			}
+			seen[host] = struct{}{}
+			combined = append(combined, host)
+		}
+		slices.Sort(combined)
+		return combined
+	default:
 		return nil
-	}
-	return []string{
-		"chat.mistral.ai", "chatgpt.com", "claude.ai", "copilot.microsoft.com",
-		"gemini.google.com", "grok.com", "poe.com", "unlock.icmp.ing",
-		"www.coze.com", "www.dola.com", "www.kimi.com", "www.perplexity.ai",
 	}
 }
 

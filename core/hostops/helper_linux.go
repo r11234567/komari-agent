@@ -127,13 +127,20 @@ func HostActionsReady(m *Manifest) bool {
 	if err := TrustedPath(m.HostTool); err != nil {
 		return false
 	}
+	// If pamtester is present on the host, ensure its path is trusted. If it is
+	// missing, fail readiness when PAM is explicitly required or when an
+	// observable /etc/shadow shows root still has an unlocked local password.
 	if err := TrustedPath("/usr/bin/pamtester"); err != nil {
+		if !errors.Is(err, os.ErrNotExist) || os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1" {
+			return false
+		}
+		if locked, known := RootPasswordLocked(); known && !locked {
+			return false
+		}
+	}
+	if err := TrustedPath(KomariHostPAMPath); err != nil {
 		return false
 	}
-	const path = "/etc/pam.d/komari-host"
-	if err := TrustedPath(path); err != nil {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	return err == nil && string(data) == "# Komari host: fresh local password and account validity\nauth required pam_unix.so\naccount required pam_unix.so\n"
+	data, err := os.ReadFile(KomariHostPAMPath)
+	return err == nil && ValidKomariHostPAMProfile(string(data))
 }

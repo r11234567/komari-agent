@@ -255,6 +255,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		request.Msg.Versioned.SandboxDiagnostic = sandboxDiag
 		request.Msg.Versioned.SandboxDiagnosticDetail = sandboxDetail
 		request.Msg.Versioned.TaskDiagnostics = taskDiags
+		request.Msg.Versioned.SupportsPreparePlugin = pluginprobe.SupportsPreparePlugin(ctx, manifest)
 	}
 	for _, key := range supported {
 		task, known := pluginjob.ByKey(key)
