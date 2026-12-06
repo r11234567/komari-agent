@@ -59,12 +59,18 @@ func mediaUnlockPolicyPath(m *hostops.Manifest) string {
 func loadMediaUnlockPolicy(m *hostops.Manifest) (map[string]struct{}, error) {
 	var policy mediaUnlockPolicy
 	if err := hostops.ReadJSON(mediaUnlockPolicyPath(m), &policy, true); err != nil || len(policy.Hosts) == 0 || len(policy.Hosts) > 512 {
-		return nil, errors.New("local media unlock destination policy is unavailable")
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY,
+			cause:      errors.New("local media unlock destination policy is unavailable"),
+		}
 	}
 	hosts := make(map[string]struct{}, len(policy.Hosts))
 	for _, host := range policy.Hosts {
 		if len(host) > 253 || !mediaUnlockDNSName.MatchString(host) {
-			return nil, errors.New("media unlock destinations must be exact lowercase DNS names")
+			return nil, &taskDiagnosticError{
+				diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_POLICY,
+				cause:      errors.New("media unlock destinations must be exact lowercase DNS names"),
+			}
 		}
 		hosts[host] = struct{}{}
 	}
@@ -74,11 +80,17 @@ func loadMediaUnlockPolicy(m *hostops.Manifest) (map[string]struct{}, error) {
 func openMediaUnlockArtifact(m *hostops.Manifest, approvedDigest func(string) bool) (*os.File, error) {
 	path := filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable)
 	if hostops.TrustedPath(path) != nil {
-		return nil, errors.New("trusted MediaUnlockTest release is unavailable")
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_ARTIFACT,
+			cause:      errors.New("trusted MediaUnlockTest release is unavailable"),
+		}
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, err
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_ARTIFACT,
+			cause:      err,
+		}
 	}
 	f := os.NewFile(uintptr(fd), path)
 	var stat unix.Stat_t
@@ -93,7 +105,10 @@ func openMediaUnlockArtifact(m *hostops.Manifest, approvedDigest func(string) bo
 		}
 	}
 	f.Close()
-	return nil, errors.New("MediaUnlockTest executable does not match the approved build")
+	return nil, &taskDiagnosticError{
+		diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_ARTIFACT,
+		cause:      errors.New("MediaUnlockTest executable does not match the approved build"),
+	}
 }
 
 func approvedMediaUnlockDigest(arch, digest string) bool {
@@ -110,7 +125,10 @@ func mediaUnlockCA() (*os.File, error) {
 			return os.Open(resolved)
 		}
 	}
-	return nil, errors.New("no trusted certificate bundle for the media unlock probe")
+	return nil, &taskDiagnosticError{
+		diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_CA_BUNDLE,
+		cause:      errors.New("no trusted certificate bundle for the media unlock probe"),
+	}
 }
 
 type mediaUnlockInput struct {
@@ -205,6 +223,13 @@ func mediaUnlockSandbox(ctx context.Context, m *hostops.Manifest, input mediaUnl
 			m.ServiceName, input.Family, strings.Join(blocked, ", "))
 	}
 	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "--ro-bind-fd") || strings.Contains(msg, "unknown option") {
+			return nil, &taskDiagnosticError{
+				diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_BWRAP_UNSUPPORTED,
+				cause:      err,
+			}
+		}
 		return nil, err
 	}
 	if input.Check && output.buffer.String() != "media-unlock-ready\n" {

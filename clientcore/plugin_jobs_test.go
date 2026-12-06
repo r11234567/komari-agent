@@ -322,3 +322,52 @@ func TestPluginVersionedLeaseRequiresExactTaskGrant(t *testing.T) {
 		t.Fatal("accepted a versioned assignment absent from the stream's grants")
 	}
 }
+
+func TestRunPluginJobsRetriesTransientNotFound(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("plugin leases run on Linux")
+	}
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := signatures.Generate(signatures.MLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(credentials.Identity{AgentID: "node-a", ControlPlaneKeys: []credentials.PinnedKey{
+		{Algorithm: int32(signatures.MLDSA65), KeyID: "panel", Value: base64.StdEncoding.EncodeToString(public)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	handler := connect.NewServerStreamHandler(pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
+		func(_ context.Context, _ *connect.Request[pluginjobv1.LeasePluginJobsRequest], stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse]) error {
+			attempts++
+			if attempts == 1 {
+				return connect.NewError(connect.CodeNotFound, errors.New("panel restarting"))
+			}
+			cancel()
+			return stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Heartbeat{Heartbeat: true}})
+		})
+	panel := httptest.NewServer(handler)
+	defer panel.Close()
+	priorInterval := flags_pkg.GlobalConfig.ReconnectInterval
+	flags_pkg.GlobalConfig.ReconnectInterval = 1
+	defer func() { flags_pkg.GlobalConfig.ReconnectInterval = priorInterval }()
+
+	c := &Client{agentID: "node-a", credentialStore: store}
+	newPluginJobClient(c, panel.Client(), panel.URL)
+	c.runPluginJobs(ctx)
+	if attempts < 2 {
+		t.Fatalf("expected runPluginJobs to retry after transient CodeNotFound, got %d attempt(s)", attempts)
+	}
+	if isPluginJobsUnsupported(connect.NewError(connect.CodeNotFound, errors.New("404"))) {
+		t.Fatal("CodeNotFound must not be treated as permanent plugin job unsupport")
+	}
+	if !isPluginJobsUnsupported(connect.NewError(connect.CodeUnimplemented, errors.New("501"))) {
+		t.Fatal("CodeUnimplemented must be recognized as unsupported")
+	}
+}

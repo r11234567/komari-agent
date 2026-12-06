@@ -16,6 +16,10 @@ func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability,
 	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 }
 
+func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
+	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, nil, nil, nil, nil
+}
+
 func SandboxProbe(io.Writer, string) error {
 	return errors.New("plugin task sandboxes require Linux")
 }
