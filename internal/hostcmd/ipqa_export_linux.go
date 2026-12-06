@@ -45,10 +45,19 @@ func syncIPQAExport(args []string, out io.Writer) error {
 		return err
 	}
 	defer unlock()
-	if *timer != "" {
-		return configureIPQAExportTimer(m, *source, *timer, out)
+	return applyIPQAExportSync(m, *source, *timer, out)
+}
+
+func applyIPQAExportSync(m *hostops.Manifest, source, timer string, out io.Writer) error {
+	if timer != "" {
+		if err := configureIPQAExportTimer(m, source, timer, out); err != nil {
+			return err
+		}
+		if timer != "install" {
+			return nil
+		}
 	}
-	result, err := pluginprobe.SyncIPQAExport(m, *source, func(name string, cause error) {
+	result, err := pluginprobe.SyncIPQAExport(m, source, func(name string, cause error) {
 		fmt.Fprintf(out, "Skipped IPQA archive %q: %v\n", name, cause)
 	})
 	if err != nil {

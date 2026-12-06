@@ -114,3 +114,22 @@ func TestMediaUnlockPresetPreservesExistingDestinations(t *testing.T) {
 		t.Fatalf("existing destination policy changed: %v, %v", hosts, err)
 	}
 }
+
+func TestMediaUnlockPresetsContainValidSortedDNSHosts(t *testing.T) {
+	ai := MediaUnlockPreset("ai")
+	streaming := MediaUnlockPreset("streaming")
+	all := MediaUnlockPreset("all")
+	if len(ai) == 0 || len(streaming) == 0 || len(all) <= len(ai) || len(all) <= len(streaming) {
+		t.Fatalf("unexpected preset lengths: ai=%d streaming=%d all=%d", len(ai), len(streaming), len(all))
+	}
+	if invalid := MediaUnlockPreset("unknown"); len(invalid) != 0 {
+		t.Fatalf("unexpected unknown preset: %v", invalid)
+	}
+	for _, list := range [][]string{ai, streaming, all} {
+		for _, host := range list {
+			if !mediaUnlockDNSName.MatchString(host) {
+				t.Fatalf("invalid preset DNS host %q", host)
+			}
+		}
+	}
+}

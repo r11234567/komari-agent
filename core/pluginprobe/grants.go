@@ -16,6 +16,8 @@ const HostToolFeature = "plugin-probe-cpu=v1"
 const IPQAHostToolFeature = "plugin-probe-ipqa=v1"
 const IPQAArchiveHostToolFeature = "plugin-probe-ipqa-archive=v1"
 const MediaUnlockHostToolFeature = "plugin-probe-media-unlock=v1"
+const PluginPrepareFeature = "plugin-prepare=v1"
+const SandboxDropNobodyFlag = "--sandbox-drop-nobody"
 const ProbeCommand = "plugin-probe-cpu"
 const CheckCommand = "plugin-probe-check"
 const IPQAProbeCommand = "plugin-probe-ipqa"
@@ -49,10 +51,11 @@ func IsSandboxCommand(command string) bool {
 }
 
 func HostToolFeatures() string {
-	features := make([]string, 0, len(sandboxSpecs))
+	features := make([]string, 0, len(sandboxSpecs)+1)
 	for _, spec := range sandboxSpecs {
 		features = append(features, spec.feature)
 	}
+	features = append(features, PluginPrepareFeature)
 	slices.Sort(features)
 	return strings.Join(features, " ")
 }

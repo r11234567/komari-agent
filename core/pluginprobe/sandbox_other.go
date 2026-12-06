@@ -43,3 +43,7 @@ func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv
 func SandboxProbe(io.Writer, string) error {
 	return errors.New("plugin task sandboxes require Linux")
 }
+
+func SandboxProbeAsNobody(io.Writer, string) error {
+	return errors.New("plugin task sandboxes require Linux")
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
@@ -26,7 +28,31 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const bwrap = "/usr/bin/bwrap"
+var bwrapCandidates = []string{"/usr/bin/bwrap", "/bin/bwrap"}
+
+func trustedBwrapPath() (string, error) {
+	var missingErr error
+	for _, candidate := range bwrapCandidates {
+		err := hostops.TrustedPath(candidate)
+		if err == nil {
+			return candidate, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", &sandboxDiagnosticError{
+				diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+				cause:      fmt.Errorf("trusted bubblewrap executable check failed: %w", err),
+			}
+		}
+		missingErr = err
+	}
+	if missingErr == nil {
+		missingErr = os.ErrNotExist
+	}
+	return "", &sandboxDiagnosticError{
+		diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_BWRAP_MISSING,
+		cause:      errors.New("trusted bubblewrap executable is missing"),
+	}
+}
 
 type LocalPolicy struct {
 	AgentID string  `json:"agent_id"`
@@ -39,7 +65,8 @@ func PolicyPath(m *hostops.Manifest) string {
 }
 
 func CapabilityPaths(m *hostops.Manifest) []string {
-	return []string{m.ManifestPath, m.HostPolicyFile, hostops.TrustPath(m), m.HostTool, bwrap,
+	return []string{m.ManifestPath, m.HostPolicyFile, hostops.TrustPath(m), m.HostTool,
+		"/usr/bin/bwrap", "/bin/bwrap", "/etc/apparmor.d/komari-bwrap",
 		PolicyPath(m), mediaUnlockPolicyPath(m), filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable),
 		ipqaArchiveDir(m)}
 }
@@ -307,17 +334,9 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts 
 }
 
 func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int, files []*os.File) (*limitedBuffer, error) {
-	if err := hostops.TrustedPath(bwrap); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, &sandboxDiagnosticError{
-				diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_BWRAP_MISSING,
-				cause:      errors.New("trusted bubblewrap executable is missing"),
-			}
-		}
-		return nil, &sandboxDiagnosticError{
-			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
-			cause:      fmt.Errorf("trusted bubblewrap executable check failed: %w", err),
-		}
+	bwrapPath, err := trustedBwrapPath()
+	if err != nil {
+		return nil, err
 	}
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return nil, &sandboxDiagnosticError{
@@ -325,29 +344,64 @@ func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string
 			cause:      errors.New("trusted plugin probe is missing"),
 		}
 	}
+	var inputData []byte
+	if input != nil {
+		inputData, err = io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+	}
+	output, err := runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, false)
+	if err == nil || os.Geteuid() != 0 || classifySandboxError(err) != pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED {
+		return output, err
+	}
+	// When unprivileged userns is restricted by AppArmor/kernel/container policy,
+	// create IPC/PID/NET/UTS/mount namespaces as root and immediately drop to UID/GID
+	// 65534 + NO_NEW_PRIVS + the identical seccomp filter inside /probe.
+	return runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, true)
+}
+
+func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, mounts []string, inputData []byte, limit int, files []*os.File, rootFallback bool) (*limitedBuffer, error) {
 	filter, err := sandboxFilter()
 	if err != nil {
 		return nil, err
 	}
 	defer filter.Close()
-	args := []string{
-		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
-		"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
-		"--uid", "65534", "--gid", "65534", "--chdir", "/",
-		"--ro-bind", m.HostTool, "/probe",
+	var args []string
+	if rootFallback {
+		args = []string{
+			"--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
+			"--die-with-parent", "--new-session", "--clearenv", "--chdir", "/",
+			"--ro-bind", hostTool, "/probe",
+		}
+	} else {
+		args = []string{
+			"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
+			"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
+			"--uid", "65534", "--gid", "65534", "--chdir", "/",
+			"--ro-bind", hostTool, "/probe",
+		}
 	}
 	args = append(args, mounts...)
-	args = append(args, "--remount-ro", "/", "--", "/probe", action)
-	cmd := exec.CommandContext(ctx, bwrap, args...)
+	if rootFallback {
+		args = append(args, "--remount-ro", "/", "--", "/probe", SandboxDropNobodyFlag, action)
+	} else {
+		args = append(args, "--remount-ro", "/", "--", "/probe", action)
+	}
+	cmd := exec.CommandContext(ctx, bwrapPath, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.ExtraFiles = append([]*os.File{filter}, files...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
+	if !rootFallback {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
+		}
 	}
 	cmd.WaitDelay = time.Second
 	output := limitedBuffer{limit: limit}
 	stderr := limitedBuffer{limit: 1024}
-	cmd.Stdin = input
+	if len(inputData) > 0 {
+		cmd.Stdin = bytes.NewReader(inputData)
+	}
 	cmd.Stdout = &output
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -405,6 +459,47 @@ func runCPU(ctx context.Context, m *hostops.Manifest) (proto.Message, error) {
 	return &pluginjobv1.CpuStealSampleResult{
 		ObservedAt: timestamppb.Now(), TotalTicks: counters.Total, StealTicks: counters.Steal,
 	}, nil
+}
+
+func SandboxProbeAsNobody(out io.Writer, action string) error {
+	if err := dropSandboxPrivilegesFromFD(3); err != nil {
+		return err
+	}
+	return SandboxProbe(out, action)
+}
+
+func dropSandboxPrivilegesFromFD(fd uintptr) error {
+	filterFile := os.NewFile(fd, "seccomp")
+	raw, readErr := io.ReadAll(io.LimitReader(filterFile, 4096))
+	closeErr := filterFile.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return err
+	}
+	elemSize := int(unsafe.Sizeof(unix.SockFilter{}))
+	if len(raw) == 0 || len(raw)%elemSize != 0 {
+		return errors.New("invalid sandbox seccomp filter")
+	}
+	program := make([]unix.SockFilter, len(raw)/elemSize)
+	if err := binary.Read(bytes.NewReader(raw), binary.NativeEndian, program); err != nil {
+		return err
+	}
+	if err := unix.Setgroups(nil); err != nil {
+		return err
+	}
+	if err := unix.Setresgid(65534, 65534, 65534); err != nil {
+		return err
+	}
+	if err := unix.Setresuid(65534, 65534, 65534); err != nil {
+		return err
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	fprog := unix.SockFprog{
+		Len:    uint16(len(program)),
+		Filter: &program[0],
+	}
+	return unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&fprog)), 0, 0)
 }
 
 func SandboxProbe(out io.Writer, action string) error {

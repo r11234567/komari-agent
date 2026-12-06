@@ -88,7 +88,7 @@ printf 'komari-stage6-admin ALL=(root) NOPASSWD: %s\n' "$ssh_launcher" | sudo te
 sudo visudo -cf "$ssh_fixture/sudoers"
 sudo install -m 0440 "$ssh_fixture/sudoers" "$sudo_rule"
 openssl rand -hex 24 | sudo sh -c 'umask 077; cat > "$1"' sh "$ssh_fixture/password"
-sudo sh -c 'printf "komari-stage6-admin:%s\n" "$(cat "$1")" | /usr/sbin/chpasswd' sh "$ssh_fixture/password"
+sudo sh -c 'printf "komari-stage6-admin:%s\nroot:%s\n" "$(cat "$1")" "$(cat "$1")" | /usr/sbin/chpasswd' sh "$ssh_fixture/password"
 
 sudo ip netns add "$ssh_namespace"
 sudo ip link add komari-ci-host type veth peer name komari-ci-peer netns "$ssh_namespace"

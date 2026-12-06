@@ -20,7 +20,7 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	flags.SetOutput(out)
 	manifest := flags.String("manifest", "", "protected systemd manifest")
 	arm := flags.String("arm", "", "32-bit ARM release variant (5, 6 or 7)")
-	preset := flags.String("preset", "", "initialize a missing destination policy with the ai preset")
+	preset := flags.String("preset", "", "initialize a missing destination policy with ai, streaming, or all preset")
 	offline := flags.String("file", "", "absolute path to the pinned release artifact for this architecture")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -34,7 +34,7 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	if *preset != "" {
 		hosts := pluginprobe.MediaUnlockPreset(*preset)
 		if len(hosts) == 0 {
-			return errors.New("supported MediaUnlockTest destination preset: ai")
+			return errors.New("supported MediaUnlockTest destination presets: ai, streaming, all")
 		}
 		if _, err := fmt.Fprintf(out, "Destination preset %s (only for a missing policy): %v\n", *preset, hosts); err != nil {
 			return err
@@ -60,20 +60,24 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	return applyMediaUnlockInstall(ctx, m, *arm, *offline, *preset, out)
+}
+
+func applyMediaUnlockInstall(ctx context.Context, m *hostops.Manifest, arm, offline, preset string, out io.Writer) error {
 	var artifact *os.File
-	if *offline != "" {
-		fd, err := unix.Open(*offline, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if offline != "" {
+		fd, err := unix.Open(offline, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return err
 		}
-		artifact = os.NewFile(uintptr(fd), *offline)
+		artifact = os.NewFile(uintptr(fd), offline)
 		defer artifact.Close()
 		info, err := artifact.Stat()
 		if err != nil || !info.Mode().IsRegular() {
 			return errors.New("the MediaUnlockTest release file must be a regular file")
 		}
 	}
-	already, err := pluginprobe.InstallMediaUnlock(ctx, m, *arm, newReleaseClient(), artifact)
+	already, err := pluginprobe.InstallMediaUnlock(ctx, m, arm, newReleaseClient(), artifact)
 	if err != nil {
 		return err
 	}
@@ -81,8 +85,8 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	if already {
 		status = "already installed and verified"
 	}
-	if *preset != "" {
-		created, err := pluginprobe.InitializeMediaUnlockPreset(m, *preset)
+	if preset != "" {
+		created, err := pluginprobe.InitializeMediaUnlockPreset(m, preset)
 		if err != nil {
 			return err
 		}
