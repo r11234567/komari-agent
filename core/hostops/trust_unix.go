@@ -11,6 +11,11 @@ import (
 	"syscall"
 )
 
+// isDebianStaffLocalDir allows Debian's default 02775 root:staff permissions
+// on /usr/local, /usr/local/bin, and /usr/local/sbin so standard Debian/Ubuntu
+// host-tool installs pass path verification.
+// Security assumption: the local "staff" group must remain trusted and must not
+// include the unprivileged agent service account or untrusted users.
 func isDebianStaffLocalDir(p string, st os.FileInfo, uid, gid uint32) bool {
 	if p != "/usr/local" && p != "/usr/local/bin" && p != "/usr/local/sbin" {
 		return false

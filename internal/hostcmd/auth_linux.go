@@ -22,68 +22,97 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// No rootok, sudo cache, su, nullok, remote conversation, or password pipe.
-// pam_unix authenticates root even when the caller holds root or sudo UID.
-const pamProfile = "# Komari host: fresh local root password and account validity\nauth required pam_unix.so\naccount required pam_unix.so\n"
-const pamPath = "/etc/pam.d/komari-host"
+const (
+	localAuthPAM            = "PAM:komari-host:authenticate+acct_mgmt"
+	localAuthInteractiveTTY = "TTY:interactive-confirmation-code"
+)
 
 func installPAM() error {
 	if err := hostops.TrustedPath("/etc/pam.d"); err != nil {
 		return err
 	}
-	if b, err := os.ReadFile(pamPath); err == nil {
-		if string(b) != pamProfile {
+	if b, err := os.ReadFile(hostops.KomariHostPAMPath); err == nil {
+		if !hostops.ValidKomariHostPAMProfile(string(b)) {
 			return errors.New("existing komari-host PAM profile differs; review it locally before replacing")
 		}
-		return hostops.TrustedPath(pamPath)
+		return hostops.TrustedPath(hostops.KomariHostPAMPath)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return hostops.AtomicWrite(pamPath, []byte(pamProfile), 0o644)
+	return hostops.AtomicWrite(hostops.KomariHostPAMPath, []byte(hostops.KomariHostPAMProfile), 0o644)
 }
 
 func authenticationReady() error {
 	if err := hostops.TrustedPath("/usr/bin/pamtester"); err != nil {
 		return errors.New("install the distribution pamtester package before host apply")
 	}
-	if err := hostops.TrustedPath(pamPath); err != nil {
+	if err := hostops.TrustedPath(hostops.KomariHostPAMPath); err != nil {
 		return err
 	}
-	b, err := os.ReadFile(pamPath)
+	b, err := os.ReadFile(hostops.KomariHostPAMPath)
 	if err != nil {
 		return err
 	}
-	if string(b) != pamProfile {
+	if !hostops.ValidKomariHostPAMProfile(string(b)) {
 		return errors.New("komari-host PAM profile must require pam_unix authenticate and account checks")
 	}
 	return nil
 }
 
-func hasAgentCgroup(cgroup string) bool {
+func hasAgentCgroup(cgroup string, serviceNames ...string) bool {
 	for _, line := range strings.Split(cgroup, "\n") {
 		if strings.Contains(line, "komari-agent.service") || strings.Contains(line, "/komari-agent") {
+			return true
+		}
+		for _, svc := range serviceNames {
+			svc = strings.TrimSpace(svc)
+			if svc == "" {
+				continue
+			}
+			if strings.Contains(line, svc+".service") ||
+				strings.Contains(line, svc+"-rescue.service") ||
+				strings.Contains(line, "/"+svc) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAgentProcessName(name string, extraNames ...string) bool {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "komari-agent" || base == "komari-agent-rescue" {
+		return true
+	}
+	for _, candidate := range extraNames {
+		candidate = filepath.Base(strings.TrimSpace(candidate))
+		if candidate != "" && base == candidate {
 			return true
 		}
 	}
 	return false
 }
 
-func isAgentProcessName(name string) bool {
-	base := filepath.Base(strings.TrimSpace(name))
-	return base == "komari-agent"
-}
-
-func ensureOutsideAgentProcessTree() error {
-	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil && hasAgentCgroup(string(raw)) {
+func ensureOutsideAgentProcessTree(m *hostops.Manifest) error {
+	var serviceNames, exeNames []string
+	if m != nil {
+		if m.ServiceName != "" {
+			serviceNames = append(serviceNames, m.ServiceName)
+		}
+		if m.Executable != "" {
+			exeNames = append(exeNames, filepath.Base(m.Executable))
+		}
+	}
+	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil && hasAgentCgroup(string(raw), serviceNames...) {
 		return errors.New("host approval cannot run from the komari-agent service cgroup")
 	}
 	pid := os.Getppid()
 	for depth := 0; pid > 1 && depth < 32; depth++ {
 		base := fmt.Sprintf("/proc/%d", pid)
-		if comm, err := os.ReadFile(base + "/comm"); err == nil && isAgentProcessName(string(comm)) {
+		if comm, err := os.ReadFile(base + "/comm"); err == nil && isAgentProcessName(string(comm), exeNames...) {
 			return errors.New("host approval cannot run inside the komari-agent process tree")
 		}
-		if exe, err := os.Readlink(base + "/exe"); err == nil && isAgentProcessName(exe) {
+		if exe, err := os.Readlink(base + "/exe"); err == nil && isAgentProcessName(exe, exeNames...) {
 			return errors.New("host approval cannot run inside the komari-agent process tree")
 		}
 		stat, err := os.ReadFile(base + "/stat")
@@ -131,25 +160,65 @@ func rootPasswordLocked() bool {
 	return isShadowPasswordLocked(string(raw), "root")
 }
 
-func authenticate(directSSH bool) (string, error) {
-	if err := ensureOutsideAgentProcessTree(); err != nil {
-		return "", err
-	}
-	account, err := authenticationAccount(directSSH)
-	if err != nil {
-		return "", err
-	}
+func authenticateLocalCredentials() (string, error) {
 	requirePAM := os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1"
 	if requirePAM || !rootPasswordLocked() {
 		if _, err := authenticateAccount("root"); err != nil {
 			return "", err
 		}
+		return localAuthPAM, nil
+	}
+	if err := confirmInteractiveTTY(); err != nil {
+		return "", err
+	}
+	return localAuthInteractiveTTY, nil
+}
+
+func authenticateSession(m *hostops.Manifest, directSSH bool, allowMultiplexedTTY bool) (string, string, error) {
+	if err := ensureOutsideAgentProcessTree(m); err != nil {
+		return "", "", err
+	}
+	var account string
+	var err error
+	if allowMultiplexedTTY {
+		account, err = interactiveOperatorAccount()
 	} else {
-		if err := confirmInteractiveTTY(); err != nil {
-			return "", err
+		account, err = authenticationAccount(directSSH)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	authMethod, err := authenticateLocalCredentials()
+	if err != nil {
+		return "", "", err
+	}
+	if !allowMultiplexedTTY {
+		if err := confirmAuthSource(directSSH, account); err != nil {
+			return "", "", err
 		}
 	}
-	return account, confirmAuthSource(directSSH, account)
+	return account, authMethod, nil
+}
+
+func authenticate(directSSH bool) (string, error) {
+	account, _, err := authenticateSession(nil, directSSH, false)
+	return account, err
+}
+
+func authenticateOperator(m *hostops.Manifest) (string, string, error) {
+	return authenticateSession(m, false, true)
+}
+
+func interactiveOperatorAccount() (string, error) {
+	uid, _, err := hostops.InteractiveOperatorUID()
+	if err != nil {
+		return "", err
+	}
+	login, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		return "root", nil
+	}
+	return login.Username, nil
 }
 
 func confirmInteractiveTTY() error {

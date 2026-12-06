@@ -50,7 +50,7 @@ func installMediaUnlock(args []string, out io.Writer) error {
 	if _, err := pluginprobe.HostTrust(m); err != nil {
 		return err
 	}
-	if _, err := authenticate(true); err != nil {
+	if _, _, err := authenticateOperator(m); err != nil {
 		return err
 	}
 	unlock, err := acquireHostLock()

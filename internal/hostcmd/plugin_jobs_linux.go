@@ -40,13 +40,38 @@ func trustedBwrapInstalled() bool {
 	return false
 }
 
+const systemBwrapAppArmorPath = "/etc/apparmor.d/bwrap"
+
 func ensureBwrapAppArmorProfile(ctx context.Context, out io.Writer) error {
 	restrict, err := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 	if err != nil || strings.TrimSpace(string(restrict)) != "1" {
 		return nil
 	}
 	if err := hostops.TrustedPath("/etc/apparmor.d"); err != nil {
+		return err
+	}
+	loadProfile := func(profilePath string) error {
+		if err := hostops.TrustedPath("/usr/sbin/apparmor_parser"); err != nil {
+			return fmt.Errorf("apparmor_parser unavailable for %s: %w", profilePath, err)
+		}
+		cmd := exec.CommandContext(ctx, "/usr/sbin/apparmor_parser", "-r", profilePath)
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("reload AppArmor profile %s: %w", profilePath, err)
+		}
 		return nil
+	}
+	// On Ubuntu 24.04+, the distribution may already ship /etc/apparmor.d/bwrap
+	// covering /{usr/,}bin/bwrap. Avoid creating a colliding komari-bwrap profile
+	// with an overlapping attachment path when the system profile already allows userns.
+	if _, statErr := os.Lstat(systemBwrapAppArmorPath); statErr == nil {
+		if sysData, readErr := os.ReadFile(systemBwrapAppArmorPath); readErr == nil && strings.Contains(string(sysData), "userns") {
+			if existing, err := os.ReadFile(komariBwrapAppArmorPath); err == nil && strings.Contains(string(existing), "komari-host") {
+				_ = os.Remove(komariBwrapAppArmorPath)
+			}
+			return loadProfile(systemBwrapAppArmorPath)
+		}
 	}
 	existing, readErr := os.ReadFile(komariBwrapAppArmorPath)
 	if readErr != nil || string(existing) != komariBwrapAppArmorProfile {
@@ -54,13 +79,7 @@ func ensureBwrapAppArmorProfile(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
-	if err := hostops.TrustedPath("/usr/sbin/apparmor_parser"); err == nil {
-		cmd := exec.CommandContext(ctx, "/usr/sbin/apparmor_parser", "-r", komariBwrapAppArmorPath)
-		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
-		cmd.Stdout, cmd.Stderr = out, out
-		_ = cmd.Run()
-	}
-	return nil
+	return loadProfile(komariBwrapAppArmorPath)
 }
 
 func ensurePluginSandboxReady(ctx context.Context, m *hostops.Manifest, out io.Writer) error {
@@ -92,7 +111,7 @@ func setupPluginSandbox(args []string, out io.Writer) error {
 	if _, err := pluginprobe.HostTrust(m); err != nil {
 		return err
 	}
-	if _, err := authenticate(true); err != nil {
+	if _, _, err := authenticateOperator(m); err != nil {
 		return err
 	}
 	unlock, err := acquireHostLock()
@@ -141,13 +160,15 @@ func installPluginSandboxPackage(ctx context.Context, out io.Writer) error {
 			cmd.Stdout, cmd.Stderr = out, out
 			return cmd.Run()
 		}
-		if err := run(candidate.args); err != nil && len(candidate.prep) > 0 {
-			if prepErr := run(candidate.prep); prepErr == nil {
-				return run(candidate.args)
+		if runErr := run(candidate.args); runErr != nil {
+			if len(candidate.prep) > 0 {
+				if prepErr := run(candidate.prep); prepErr == nil {
+					return run(candidate.args)
+				}
 			}
-			return err
+			return runErr
 		}
-		return err
+		return nil
 	}
 	return errors.New("install bubblewrap from the distribution package manager and retry")
 }
@@ -286,7 +307,7 @@ func authorizePluginJob(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if _, err := authenticate(true); err != nil {
+	if _, _, err := authenticateOperator(m); err != nil {
 		return err
 	}
 	unlock, err := acquireHostLock()
@@ -365,7 +386,7 @@ func preparePlugin(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if _, err := authenticate(true); err != nil {
+	if _, _, err := authenticateOperator(m); err != nil {
 		return err
 	}
 	unlock, err := acquireHostLock()

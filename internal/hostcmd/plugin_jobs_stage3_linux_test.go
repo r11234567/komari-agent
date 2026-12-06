@@ -35,7 +35,13 @@ func TestHasAgentCgroup(t *testing.T) {
 	if !hasAgentCgroup("0::/system.slice/komari-agent.service\n") {
 		t.Fatal("expected komari-agent.service cgroup to be detected")
 	}
-	if hasAgentCgroup("0::/user.slice/user-0.slice/session-4.scope\n") {
+	if !hasAgentCgroup("0::/system.slice/komari-node2.service\n", "komari-node2") {
+		t.Fatal("expected custom service cgroup komari-node2.service to be detected")
+	}
+	if !hasAgentCgroup("0::/system.slice/komari-node2-rescue.service\n", "komari-node2") {
+		t.Fatal("expected custom rescue service cgroup to be detected")
+	}
+	if hasAgentCgroup("0::/user.slice/user-0.slice/session-4.scope\n", "komari-node2") {
 		t.Fatal("user SSH session cgroup should not be flagged as komari-agent")
 	}
 }

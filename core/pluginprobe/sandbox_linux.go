@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -361,17 +362,16 @@ func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string
 	return runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, true)
 }
 
-func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, mounts []string, inputData []byte, limit int, files []*os.File, rootFallback bool) (*limitedBuffer, error) {
-	filter, err := sandboxFilter()
-	if err != nil {
-		return nil, err
-	}
-	defer filter.Close()
+func sandboxBwrapArgs(hostTool, action string, mounts []string, rootFallback bool) []string {
 	var args []string
 	if rootFallback {
 		args = []string{
 			"--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
 			"--die-with-parent", "--new-session", "--clearenv", "--chdir", "/",
+			"--cap-drop", "ALL",
+			"--cap-add", "CAP_SETUID",
+			"--cap-add", "CAP_SETGID",
+			"--cap-add", "CAP_SETPCAP",
 			"--ro-bind", hostTool, "/probe",
 		}
 	} else {
@@ -388,6 +388,16 @@ func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, 
 	} else {
 		args = append(args, "--remount-ro", "/", "--", "/probe", action)
 	}
+	return args
+}
+
+func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, mounts []string, inputData []byte, limit int, files []*os.File, rootFallback bool) (*limitedBuffer, error) {
+	filter, err := sandboxFilter()
+	if err != nil {
+		return nil, err
+	}
+	defer filter.Close()
+	args := sandboxBwrapArgs(hostTool, action, mounts, rootFallback)
 	cmd := exec.CommandContext(ctx, bwrapPath, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.ExtraFiles = append([]*os.File{filter}, files...)
@@ -468,7 +478,15 @@ func SandboxProbeAsNobody(out io.Writer, action string) error {
 	return SandboxProbe(out, action)
 }
 
+const (
+	seccompSetModeFilter   = 1
+	seccompFilterFlagTsync = 1
+)
+
 func dropSandboxPrivilegesFromFD(fd uintptr) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	filterFile := os.NewFile(fd, "seccomp")
 	raw, readErr := io.ReadAll(io.LimitReader(filterFile, 4096))
 	closeErr := filterFile.Close()
@@ -483,23 +501,57 @@ func dropSandboxPrivilegesFromFD(fd uintptr) error {
 	if err := binary.Read(bytes.NewReader(raw), binary.NativeEndian, program); err != nil {
 		return err
 	}
-	if err := unix.Setgroups(nil); err != nil {
-		return err
+	// Clear capability bounding set across all Go OS threads before dropping UID/GID.
+	for cap := uintptr(0); cap <= 63; cap++ {
+		_, _, errno := syscall.AllThreadsSyscall(unix.SYS_PRCTL, unix.PR_CAPBSET_DROP, cap, 0)
+		if errno == syscall.ENOTSUP {
+			errno = 0
+			if err := unix.Prctl(unix.PR_CAPBSET_DROP, cap, 0, 0, 0); err != nil {
+				if errors.Is(err, unix.EINVAL) {
+					break
+				}
+				return fmt.Errorf("drop bounding cap %d: %w", cap, err)
+			}
+			continue
+		}
+		if errno == unix.EINVAL {
+			break
+		}
+		if errno != 0 {
+			return fmt.Errorf("drop bounding cap %d: %w", cap, errno)
+		}
 	}
-	if err := unix.Setresgid(65534, 65534, 65534); err != nil {
-		return err
+	// Go standard-library Setgroups/Setgid/Setuid synchronize credentials across
+	// every OS thread (nptl setxid / AllThreadsSyscall) and zero capabilities.
+	if err := syscall.Setgroups(nil); err != nil {
+		return fmt.Errorf("clear supplementary groups: %w", err)
 	}
-	if err := unix.Setresuid(65534, 65534, 65534); err != nil {
-		return err
+	if err := syscall.Setgid(65534); err != nil {
+		return fmt.Errorf("drop gid to nobody: %w", err)
+	}
+	if err := syscall.Setuid(65534); err != nil {
+		return fmt.Errorf("drop uid to nobody: %w", err)
+	}
+	if os.Getuid() != 65534 || os.Geteuid() != 65534 || os.Getgid() != 65534 || os.Getegid() != 65534 {
+		return errors.New("sandbox privilege drop did not transition to nobody")
+	}
+	if _, _, errno := syscall.AllThreadsSyscall(unix.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1, 0); errno != 0 && errno != syscall.ENOTSUP {
+		return fmt.Errorf("set NO_NEW_PRIVS across threads: %w", errno)
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		return err
+		return fmt.Errorf("set NO_NEW_PRIVS: %w", err)
 	}
 	fprog := unix.SockFprog{
 		Len:    uint16(len(program)),
 		Filter: &program[0],
 	}
-	return unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&fprog)), 0, 0)
+	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, seccompSetModeFilter, seccompFilterFlagTsync, uintptr(unsafe.Pointer(&fprog))); errno != 0 {
+		return fmt.Errorf("install TSYNC seccomp filter: %w", errno)
+	}
+	if nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err != nil || nnp != 1 {
+		return errors.New("sandbox NO_NEW_PRIVS verification failed")
+	}
+	return nil
 }
 
 func SandboxProbe(out io.Writer, action string) error {
