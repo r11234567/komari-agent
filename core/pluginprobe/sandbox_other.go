@@ -12,12 +12,32 @@ import (
 	"github.com/r11234567/komari-proto/pluginjob"
 )
 
+// nonLinuxUnsupportedTasks mirrors the non-policy sandbox tasks in komari-proto/pluginjob.
+var nonLinuxUnsupportedTasks = []string{
+	"cpuSteal.sample",
+	"ipqa.readSnapshot",
+	"mediaUnlock.probe",
+	"ipqa.readArchive",
+}
+
 func Availability(context.Context, *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
 	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
 }
 
-func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
-	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, nil, nil, nil, nil
+func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, string, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
+	diagnostics := make([]*pluginjobv1.TaskReadiness, 0, len(nonLinuxUnsupportedTasks))
+	for _, name := range nonLinuxUnsupportedTasks {
+		task, ok := pluginjob.ByName(name)
+		if !ok {
+			continue
+		}
+		diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
+			Task:       task.Key().Ref(),
+			Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_PLATFORM_UNSUPPORTED,
+			Detail:     "requires-linux",
+		})
+	}
+	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "requires-linux", nil, nil, nil, diagnostics
 }
 
 func SandboxProbe(io.Writer, string) error {

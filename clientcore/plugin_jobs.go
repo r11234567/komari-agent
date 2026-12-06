@@ -26,7 +26,10 @@ import (
 )
 
 const pluginLeaseClockSkew = 5 * time.Second
-const pluginJobsUnsupportedBackoff = time.Minute
+const (
+	pluginJobsUnsupportedMinBackoff = time.Minute
+	pluginJobsUnsupportedMaxBackoff = 5 * time.Minute
+)
 
 var errPluginCapabilitiesChanged = errors.New("local plugin capabilities changed")
 
@@ -70,8 +73,22 @@ func isPluginJobsUnsupported(err error) bool {
 	return errors.As(err, &connectErr) && connectErr.Code() == connect.CodeUnimplemented
 }
 
-func waitPluginJobsUnsupported(ctx context.Context) bool {
-	timer := time.NewTimer(pluginJobsUnsupportedBackoff)
+func nextPluginJobsUnsupportedBackoff(current time.Duration) time.Duration {
+	if current < pluginJobsUnsupportedMinBackoff {
+		return pluginJobsUnsupportedMinBackoff
+	}
+	next := current * 2
+	if next > pluginJobsUnsupportedMaxBackoff {
+		return pluginJobsUnsupportedMaxBackoff
+	}
+	return next
+}
+
+func waitPluginJobsUnsupported(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		delay = pluginJobsUnsupportedMinBackoff
+	}
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -82,20 +99,23 @@ func waitPluginJobsUnsupported(ctx context.Context) bool {
 }
 
 func (c *Client) currentHostManifest() *hostops.Manifest {
-	if c.hostManifest != nil {
-		return c.hostManifest
+	var manifestPath string
+	if c.cfg != nil && c.cfg.ServiceManifestFile != "" {
+		manifestPath = c.cfg.ServiceManifestFile
+	} else if c.hostManifest != nil && c.hostManifest.ManifestPath != "" {
+		manifestPath = c.hostManifest.ManifestPath
 	}
-	if c.cfg == nil || c.cfg.ServiceManifestFile == "" {
-		return nil
+	if manifestPath != "" {
+		m, err := hostops.ReadManifest(manifestPath)
+		if err != nil {
+			return nil
+		}
+		if _, err := hostops.ReadPolicy(m); err != nil {
+			return nil
+		}
+		return m
 	}
-	m, err := hostops.ReadManifest(c.cfg.ServiceManifestFile)
-	if err != nil {
-		return nil
-	}
-	if _, err := hostops.ReadPolicy(m); err != nil {
-		return nil
-	}
-	return m
+	return c.hostManifest
 }
 
 func (c *Client) runPluginJobs(ctx context.Context) {
@@ -106,19 +126,23 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 		return
 	}
 	var retry retryPolicy
+	var unsupportedBackoff time.Duration
 	for ctx.Err() == nil {
 		err := c.pluginJobStream(ctx)
 		if errors.Is(err, errPluginCapabilitiesChanged) {
 			retry.Reset()
+			unsupportedBackoff = 0
 			continue
 		}
 		var reportErr *pluginJobReportError
 		if !errors.As(err, &reportErr) && isPluginJobsUnsupported(err) {
-			if !waitPluginJobsUnsupported(ctx) {
+			unsupportedBackoff = nextPluginJobsUnsupportedBackoff(unsupportedBackoff)
+			if !waitPluginJobsUnsupported(ctx, unsupportedBackoff) {
 				return
 			}
 			continue
 		}
+		unsupportedBackoff = 0
 		if !retry.Wait(ctx, err) {
 			return
 		}
@@ -156,8 +180,12 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 	refresh := &pluginStreamRefresh{cancel: cancel}
 	manifest := c.currentHostManifest()
 	var watchManifestPath string
-	if manifest == nil && c.cfg != nil {
-		watchManifestPath = c.cfg.ServiceManifestFile
+	if manifest == nil {
+		if c.cfg != nil && c.cfg.ServiceManifestFile != "" {
+			watchManifestPath = c.cfg.ServiceManifestFile
+		} else if c.hostManifest != nil {
+			watchManifestPath = c.hostManifest.ManifestPath
+		}
 	}
 	if changes := watchPluginCapabilities(ctx, manifest, watchManifestPath); changes != nil {
 		go func() {
@@ -212,7 +240,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 			result = errPluginCapabilitiesChanged
 		}
 	}()
-	availability, sandboxDiag, trust, grants, supported, taskDiags := pluginprobe.AvailabilityWithDiagnostics(ctx, manifest)
+	availability, sandboxDiag, sandboxDetail, trust, grants, supported, taskDiags := pluginprobe.AvailabilityWithDiagnostics(ctx, manifest)
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
 	}
@@ -225,6 +253,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 	})
 	if advertiseDiagnostics {
 		request.Msg.Versioned.SandboxDiagnostic = sandboxDiag
+		request.Msg.Versioned.SandboxDiagnosticDetail = sandboxDetail
 		request.Msg.Versioned.TaskDiagnostics = taskDiags
 	}
 	for _, key := range supported {

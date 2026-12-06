@@ -220,28 +220,28 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.T
 }
 
 func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
-	availability, _, trust, grants, supported, _ := AvailabilityWithDiagnostics(ctx, m)
+	availability, _, _, trust, grants, supported, _ := AvailabilityWithDiagnostics(ctx, m)
 	return availability, trust, grants, supported
 }
 
-func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
+func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, string, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
-		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, nil, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", nil, nil, nil, nil
 	}
 	trust, err := HostTrust(m)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), nil, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
 	policy, err := ReadLocalPolicy(m, trust)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), nil, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
 	features, err := checkSandbox(ctx, m)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, err)
 		}
-		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, classifySandboxError(err), nil, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, classifySandboxError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
 	keys := make([]pluginjob.TaskKey, 0, len(runners))
 	for task := range runners {
@@ -259,7 +259,9 @@ func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (plug
 		runner := runners[task]
 		if !slices.Contains(features, sandboxSpecs[task].feature) {
 			diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
-				Task: task.Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_AGENT_TOO_OLD,
+				Task:       task.Ref(),
+				Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_HOST_TOOL_OUTDATED,
+				Detail:     SanitizeDiagnosticText("missing-feature:" + sandboxSpecs[task].feature),
 			})
 			continue
 		}
@@ -269,7 +271,9 @@ func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (plug
 					log.Printf("Agent plugin task %s@%d check failed for %s: %v", task.Name, task.Version, m.ServiceName, err)
 				}
 				diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
-					Task: task.Ref(), Diagnostic: classifyTaskError(err),
+					Task:       task.Ref(),
+					Diagnostic: classifyTaskError(err),
+					Detail:     SanitizeDiagnosticDetail(err),
 				})
 				continue
 			}
@@ -283,7 +287,7 @@ func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (plug
 		task, _ := grant.RegisteredTask()
 		return !slices.Contains(supported, task.Key())
 	})
-	return pluginjobv1.Availability_AVAILABILITY_READY, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, trust, grants, supported, diagnostics
+	return pluginjobv1.Availability_AVAILABILITY_READY, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", trust, grants, supported, diagnostics
 }
 
 type limitedBuffer struct {
