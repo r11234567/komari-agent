@@ -322,3 +322,128 @@ func TestPluginVersionedLeaseRequiresExactTaskGrant(t *testing.T) {
 		t.Fatal("accepted a versioned assignment absent from the stream's grants")
 	}
 }
+
+func TestRunPluginJobsRetriesTransientNotFound(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("plugin leases run on Linux")
+	}
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "identity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := signatures.Generate(signatures.MLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(credentials.Identity{AgentID: "node-a", ControlPlaneKeys: []credentials.PinnedKey{
+		{Algorithm: int32(signatures.MLDSA65), KeyID: "panel", Value: base64.StdEncoding.EncodeToString(public)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	handler := connect.NewServerStreamHandler(pluginjobv1connect.PluginJobServiceLeasePluginJobsProcedure,
+		func(_ context.Context, _ *connect.Request[pluginjobv1.LeasePluginJobsRequest], stream *connect.ServerStream[pluginjobv1.LeasePluginJobsResponse]) error {
+			attempts++
+			if attempts == 1 {
+				return connect.NewError(connect.CodeNotFound, errors.New("panel restarting"))
+			}
+			cancel()
+			return stream.Send(&pluginjobv1.LeasePluginJobsResponse{Frame: &pluginjobv1.LeasePluginJobsResponse_Heartbeat{Heartbeat: true}})
+		})
+	panel := httptest.NewServer(handler)
+	defer panel.Close()
+	priorInterval := flags_pkg.GlobalConfig.ReconnectInterval
+	flags_pkg.GlobalConfig.ReconnectInterval = 1
+	defer func() { flags_pkg.GlobalConfig.ReconnectInterval = priorInterval }()
+
+	c := &Client{agentID: "node-a", credentialStore: store}
+	newPluginJobClient(c, panel.Client(), panel.URL)
+	c.runPluginJobs(ctx)
+	if attempts < 2 {
+		t.Fatalf("expected runPluginJobs to retry after transient CodeNotFound, got %d attempt(s)", attempts)
+	}
+	if isPluginJobsUnsupported(connect.NewError(connect.CodeNotFound, errors.New("404"))) {
+		t.Fatal("CodeNotFound must not be treated as permanent plugin job unsupport")
+	}
+	if !isPluginJobsUnsupported(connect.NewError(connect.CodeUnimplemented, errors.New("501"))) {
+		t.Fatal("CodeUnimplemented must be recognized as unsupported")
+	}
+}
+
+func TestNextPluginJobsUnsupportedBackoff(t *testing.T) {
+	got := nextPluginJobsUnsupportedBackoff(0)
+	if got != time.Minute {
+		t.Fatalf("initial backoff = %v, want 1m", got)
+	}
+	got = nextPluginJobsUnsupportedBackoff(got)
+	if got != 2*time.Minute {
+		t.Fatalf("second backoff = %v, want 2m", got)
+	}
+	got = nextPluginJobsUnsupportedBackoff(got)
+	if got != 4*time.Minute {
+		t.Fatalf("third backoff = %v, want 4m", got)
+	}
+	got = nextPluginJobsUnsupportedBackoff(got)
+	if got != 5*time.Minute {
+		t.Fatalf("capped backoff = %v, want 5m", got)
+	}
+	if again := nextPluginJobsUnsupportedBackoff(got); again != 5*time.Minute {
+		t.Fatalf("steady backoff = %v, want 5m", again)
+	}
+}
+
+func TestSanitizeDiagnosticDetailAndPlatformDiagnostics(t *testing.T) {
+	long := "\x00  bad\nline\twith   中文  and  " + strings.Repeat("a", 200)
+	sanitized := pluginprobe.SanitizeDiagnosticText(long)
+	if len(sanitized) > 160 {
+		t.Fatalf("sanitized detail length = %d, want <= 160", len(sanitized))
+	}
+	if strings.ContainsAny(sanitized, "\x00\n\r\t") {
+		t.Fatalf("sanitized detail kept control characters: %q", sanitized)
+	}
+	if !strings.HasPrefix(sanitized, "bad line with and ") {
+		t.Fatalf("unexpected sanitized prefix: %q", sanitized)
+	}
+	if runtime.GOOS != "linux" {
+		availability, _, sandboxDetail, _, _, _, taskDiags := pluginprobe.AvailabilityWithDiagnostics(t.Context(), nil)
+		if availability != pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED || sandboxDetail != "requires-linux" {
+			t.Fatalf("non-linux availability=%v detail=%q", availability, sandboxDetail)
+		}
+		if len(taskDiags) == 0 {
+			t.Fatal("expected per-task platform unsupported diagnostics on non-linux")
+		}
+		for _, diag := range taskDiags {
+			if diag.Diagnostic != pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_PLATFORM_UNSUPPORTED || diag.Detail != "requires-linux" {
+				t.Fatalf("unexpected task diagnostic on non-linux: %#v", diag)
+			}
+		}
+	}
+}
+
+func TestCurrentHostManifestDoesNotReturnStaleManifestWithPath(t *testing.T) {
+	stale := &hostops.Manifest{
+		ManifestPath: filepath.Join(t.TempDir(), "missing-manifest.json"),
+		ServiceName:  "stale-service",
+	}
+	withConfigPath := &Client{
+		cfg:          &flags_pkg.Config{ServiceManifestFile: stale.ManifestPath},
+		hostManifest: stale,
+	}
+	if got := withConfigPath.currentHostManifest(); got != nil {
+		t.Fatalf("expected nil when configured manifest cannot be read, got %#v", got)
+	}
+	withManifestPathOnly := &Client{
+		hostManifest: stale,
+	}
+	if got := withManifestPathOnly.currentHostManifest(); got != nil {
+		t.Fatalf("expected nil when manifest path cannot be read, got %#v", got)
+	}
+	inMemoryOnly := &Client{
+		hostManifest: &hostops.Manifest{ServiceName: "in-memory-stub"},
+	}
+	if got := inMemoryOnly.currentHostManifest(); got != inMemoryOnly.hostManifest {
+		t.Fatalf("expected in-memory manifest stub fallback without path, got %#v", got)
+	}
+}

@@ -47,13 +47,26 @@ func checkIPQAArchive(_ context.Context, m *hostops.Manifest) error {
 
 func openIPQAArchiveDir(path string) (*os.Root, error) {
 	if err := hostops.TrustedPath(path); err != nil {
-		return nil, errors.New("trusted IPQA export directory is unavailable")
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT,
+			cause:      errors.New("trusted IPQA export directory is unavailable"),
+		}
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-		return nil, errors.New("IPQA export directory must be root-owned and mode 0700")
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT,
+			cause:      errors.New("IPQA export directory must be root-owned and mode 0700"),
+		}
 	}
-	return os.OpenRoot(path)
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, &taskDiagnosticError{
+			diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_EXPORT,
+			cause:      err,
+		}
+	}
+	return root, nil
 }
 
 func runIPQAArchive(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {

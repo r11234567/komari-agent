@@ -18,11 +18,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func watchPluginCapabilities(ctx context.Context, manifest *hostops.Manifest) <-chan struct{} {
-	if manifest == nil || os.Geteuid() != 0 {
+func watchPluginCapabilities(ctx context.Context, manifest *hostops.Manifest, fallbackManifestPath string) <-chan struct{} {
+	if os.Geteuid() != 0 {
 		return nil
 	}
-	changes, err := credentials.WatchLocalFiles(ctx, pluginprobe.CapabilityPaths(manifest)...)
+	var paths []string
+	if manifest != nil {
+		paths = pluginprobe.CapabilityPaths(manifest)
+	} else if fallbackManifestPath != "" {
+		paths = []string{fallbackManifestPath}
+	} else {
+		return nil
+	}
+	changes, err := credentials.WatchLocalFiles(ctx, paths...)
 	if err != nil {
 		return nil // the panel still rotates idle streams on its regular cadence
 	}
@@ -33,7 +41,7 @@ func (c *Client) executePluginJob(ctx context.Context, trust *hostops.Trust, lea
 	result := &pluginjobv1.ReportPluginJobRequest{
 		Outcome: pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED, Error: pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED,
 	}
-	manifest := c.hostManifest
+	manifest := c.currentHostManifest()
 	if manifest == nil {
 		return result
 	}

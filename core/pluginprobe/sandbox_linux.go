@@ -40,7 +40,73 @@ func PolicyPath(m *hostops.Manifest) string {
 
 func CapabilityPaths(m *hostops.Manifest) []string {
 	return []string{m.ManifestPath, m.HostPolicyFile, hostops.TrustPath(m), m.HostTool, bwrap,
-		PolicyPath(m), mediaUnlockPolicyPath(m), filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable)}
+		PolicyPath(m), mediaUnlockPolicyPath(m), filepath.Join(filepath.Dir(m.HostTool), mediaUnlockExecutable),
+		ipqaArchiveDir(m)}
+}
+
+type sandboxDiagnosticError struct {
+	diagnostic pluginjobv1.SandboxDiagnostic
+	cause      error
+}
+
+func (e *sandboxDiagnosticError) Error() string { return e.cause.Error() }
+func (e *sandboxDiagnosticError) Unwrap() error { return e.cause }
+
+type taskDiagnosticError struct {
+	diagnostic pluginjobv1.TaskDiagnostic
+	cause      error
+}
+
+func (e *taskDiagnosticError) Error() string { return e.cause.Error() }
+func (e *taskDiagnosticError) Unwrap() error { return e.cause }
+
+func classifyHostSetupError(err error) pluginjobv1.SandboxDiagnostic {
+	if err == nil {
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+	}
+	var diagErr *sandboxDiagnosticError
+	if errors.As(err, &diagErr) && (diagErr.diagnostic == pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_NON_SYSTEMD ||
+		diagErr.diagnostic == pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH) {
+		return diagErr.diagnostic
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "group-writable") || strings.Contains(msg, "world-writable") ||
+		strings.Contains(msg, "symlink") || strings.Contains(msg, "not owned by root") {
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH
+	}
+	return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+}
+
+func classifySandboxError(err error) pluginjobv1.SandboxDiagnostic {
+	if err == nil {
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED
+	}
+	var diagErr *sandboxDiagnosticError
+	if errors.As(err, &diagErr) && diagErr.diagnostic != pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED {
+		return diagErr.diagnostic
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "user namespace"), strings.Contains(msg, "setting up uid map"),
+		strings.Contains(msg, "permission denied"), strings.Contains(msg, "operation not permitted"):
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED
+	case strings.Contains(msg, "group-writable"), strings.Contains(msg, "world-writable"),
+		strings.Contains(msg, "symlink"), strings.Contains(msg, "not owned by root"):
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH
+	default:
+		return pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED
+	}
+}
+
+func classifyTaskError(err error) pluginjobv1.TaskDiagnostic {
+	if err == nil {
+		return pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED
+	}
+	var diagErr *taskDiagnosticError
+	if errors.As(err, &diagErr) && diagErr.diagnostic != pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_UNSPECIFIED {
+		return diagErr.diagnostic
+	}
+	return pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_CHECK_FAILED
 }
 
 // HostTrust uses the same protected installation and pins as Rescue Helper.
@@ -49,10 +115,16 @@ func HostTrust(m *hostops.Manifest) (*hostops.Trust, error) {
 		return nil, errors.New("legacy plugin tasks require root")
 	}
 	if m == nil || m.InitSystem != "systemd" || !hostops.ValidService(m.ServiceName) {
-		return nil, errors.New("legacy plugin tasks require a managed Linux systemd Agent")
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_NON_SYSTEMD,
+			cause:      errors.New("legacy plugin tasks require a managed Linux systemd Agent"),
+		}
 	}
 	if err := hostops.TrustedPath(m.ManifestPath); err != nil {
-		return nil, err
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+			cause:      err,
+		}
 	}
 	policy, err := hostops.ReadPolicy(m)
 	if err != nil {
@@ -102,7 +174,10 @@ func CheckSandbox(parent context.Context, m *hostops.Manifest) error {
 
 func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
-		return nil, err
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+			cause:      err,
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
@@ -111,14 +186,20 @@ func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error)
 	out, err := cmd.Output()
 	features := strings.Fields(string(out))
 	if err != nil || !slices.Contains(features, HostToolFeature) {
-		return nil, errors.New("update the trusted komari-host tool before enabling plugin tasks")
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_HOST_TOOL_OUTDATED,
+			cause:      errors.New("update the trusted komari-host tool before enabling plugin tasks"),
+		}
 	}
 	p, err := runSandbox(ctx, m, CheckCommand, cpuMounts, nil, 4096)
 	if err != nil {
 		return nil, err
 	}
 	if p.buffer.String() != "sandbox-ready\n" {
-		return nil, errors.New("plugin sandbox self-check returned an invalid response")
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED,
+			cause:      errors.New("plugin sandbox self-check returned an invalid response"),
+		}
 	}
 	return features, nil
 }
@@ -139,44 +220,74 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.T
 }
 
 func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
+	availability, _, _, trust, grants, supported, _ := AvailabilityWithDiagnostics(ctx, m)
+	return availability, trust, grants, supported
+}
+
+func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, string, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
-		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", nil, nil, nil, nil
 	}
 	trust, err := HostTrust(m)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
 	policy, err := ReadLocalPolicy(m, trust)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
 	features, err := checkSandbox(ctx, m)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, err)
 		}
-		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, nil, nil, nil
+		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, classifySandboxError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
 	}
-	var supported []pluginjob.TaskKey
-	for task, runner := range runners {
-		if slices.Contains(features, sandboxSpecs[task].feature) {
-			if runner.check != nil && runner.check(ctx, m) != nil {
-				continue
-			}
-			supported = append(supported, task)
-		}
+	keys := make([]pluginjob.TaskKey, 0, len(runners))
+	for task := range runners {
+		keys = append(keys, task)
 	}
-	slices.SortFunc(supported, func(a, b pluginjob.TaskKey) int {
+	slices.SortFunc(keys, func(a, b pluginjob.TaskKey) int {
 		if a.Name == b.Name {
 			return cmp.Compare(a.Version, b.Version)
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
+	var supported []pluginjob.TaskKey
+	diagnostics := make([]*pluginjobv1.TaskReadiness, 0, len(keys))
+	for _, task := range keys {
+		runner := runners[task]
+		if !slices.Contains(features, sandboxSpecs[task].feature) {
+			diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
+				Task:       task.Ref(),
+				Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_HOST_TOOL_OUTDATED,
+				Detail:     SanitizeDiagnosticText("missing-feature:" + sandboxSpecs[task].feature),
+			})
+			continue
+		}
+		if runner.check != nil {
+			if err := runner.check(ctx, m); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("Agent plugin task %s@%d check failed for %s: %v", task.Name, task.Version, m.ServiceName, err)
+				}
+				diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
+					Task:       task.Ref(),
+					Diagnostic: classifyTaskError(err),
+					Detail:     SanitizeDiagnosticDetail(err),
+				})
+				continue
+			}
+		}
+		supported = append(supported, task)
+		diagnostics = append(diagnostics, &pluginjobv1.TaskReadiness{
+			Task: task.Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY,
+		})
+	}
 	grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool {
 		task, _ := grant.RegisteredTask()
 		return !slices.Contains(supported, task.Key())
 	})
-	return pluginjobv1.Availability_AVAILABILITY_READY, trust, grants, supported
+	return pluginjobv1.Availability_AVAILABILITY_READY, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", trust, grants, supported, diagnostics
 }
 
 type limitedBuffer struct {
@@ -197,10 +308,22 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts 
 
 func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int, files []*os.File) (*limitedBuffer, error) {
 	if err := hostops.TrustedPath(bwrap); err != nil {
-		return nil, errors.New("trusted bubblewrap executable is missing")
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &sandboxDiagnosticError{
+				diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_BWRAP_MISSING,
+				cause:      errors.New("trusted bubblewrap executable is missing"),
+			}
+		}
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+			cause:      fmt.Errorf("trusted bubblewrap executable check failed: %w", err),
+		}
 	}
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
-		return nil, errors.New("trusted plugin probe is missing")
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+			cause:      errors.New("trusted plugin probe is missing"),
+		}
 	}
 	filter, err := sandboxFilter()
 	if err != nil {

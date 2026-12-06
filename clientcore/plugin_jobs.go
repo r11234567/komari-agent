@@ -26,6 +26,10 @@ import (
 )
 
 const pluginLeaseClockSkew = 5 * time.Second
+const (
+	pluginJobsUnsupportedMinBackoff = time.Minute
+	pluginJobsUnsupportedMaxBackoff = 5 * time.Minute
+)
 
 var errPluginCapabilitiesChanged = errors.New("local plugin capabilities changed")
 
@@ -64,6 +68,56 @@ func (r *pluginStreamRefresh) changed() {
 	}
 }
 
+func isPluginJobsUnsupported(err error) bool {
+	var connectErr *connect.Error
+	return errors.As(err, &connectErr) && connectErr.Code() == connect.CodeUnimplemented
+}
+
+func nextPluginJobsUnsupportedBackoff(current time.Duration) time.Duration {
+	if current < pluginJobsUnsupportedMinBackoff {
+		return pluginJobsUnsupportedMinBackoff
+	}
+	next := current * 2
+	if next > pluginJobsUnsupportedMaxBackoff {
+		return pluginJobsUnsupportedMaxBackoff
+	}
+	return next
+}
+
+func waitPluginJobsUnsupported(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		delay = pluginJobsUnsupportedMinBackoff
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *Client) currentHostManifest() *hostops.Manifest {
+	var manifestPath string
+	if c.cfg != nil && c.cfg.ServiceManifestFile != "" {
+		manifestPath = c.cfg.ServiceManifestFile
+	} else if c.hostManifest != nil && c.hostManifest.ManifestPath != "" {
+		manifestPath = c.hostManifest.ManifestPath
+	}
+	if manifestPath != "" {
+		m, err := hostops.ReadManifest(manifestPath)
+		if err != nil {
+			return nil
+		}
+		if _, err := hostops.ReadPolicy(m); err != nil {
+			return nil
+		}
+		return m
+	}
+	return c.hostManifest
+}
+
 func (c *Client) runPluginJobs(ctx context.Context) {
 	if runtime.GOOS != "linux" {
 		return
@@ -72,14 +126,24 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 		return
 	}
 	var retry retryPolicy
+	var unsupportedBackoff time.Duration
 	for ctx.Err() == nil {
 		err := c.pluginJobStream(ctx)
 		if errors.Is(err, errPluginCapabilitiesChanged) {
 			retry.Reset()
+			unsupportedBackoff = 0
 			continue
 		}
 		var reportErr *pluginJobReportError
-		if (!errors.As(err, &reportErr) && isUnsupported(err)) || !retry.Wait(ctx, err) {
+		if !errors.As(err, &reportErr) && isPluginJobsUnsupported(err) {
+			unsupportedBackoff = nextPluginJobsUnsupportedBackoff(unsupportedBackoff)
+			if !waitPluginJobsUnsupported(ctx, unsupportedBackoff) {
+				return
+			}
+			continue
+		}
+		unsupportedBackoff = 0
+		if !retry.Wait(ctx, err) {
 			return
 		}
 	}
@@ -114,7 +178,16 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	refresh := &pluginStreamRefresh{cancel: cancel}
-	if changes := watchPluginCapabilities(ctx, c.hostManifest); changes != nil {
+	manifest := c.currentHostManifest()
+	var watchManifestPath string
+	if manifest == nil {
+		if c.cfg != nil && c.cfg.ServiceManifestFile != "" {
+			watchManifestPath = c.cfg.ServiceManifestFile
+		} else if c.hostManifest != nil {
+			watchManifestPath = c.hostManifest.ManifestPath
+		}
+	}
+	if changes := watchPluginCapabilities(ctx, manifest, watchManifestPath); changes != nil {
 		go func() {
 			select {
 			case _, ok := <-changes:
@@ -167,7 +240,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 			result = errPluginCapabilitiesChanged
 		}
 	}()
-	availability, trust, grants, supported := pluginprobe.Availability(ctx, c.hostManifest)
+	availability, sandboxDiag, sandboxDetail, trust, grants, supported, taskDiags := pluginprobe.AvailabilityWithDiagnostics(ctx, manifest)
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
 	}
@@ -178,6 +251,11 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge,
 		Versioned: &pluginjobv1.VersionedTaskCapabilities{},
 	})
+	if advertiseDiagnostics {
+		request.Msg.Versioned.SandboxDiagnostic = sandboxDiag
+		request.Msg.Versioned.SandboxDiagnosticDetail = sandboxDetail
+		request.Msg.Versioned.TaskDiagnostics = taskDiags
+	}
 	for _, key := range supported {
 		task, known := pluginjob.ByKey(key)
 		if !known {
