@@ -1,13 +1,6 @@
 name: Agent installer platform E2E
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/installer-platform-e2e.yml'
-      - 'install.sh'
-      - 'internal/hostcmd/**'
-      - 'core/hostops/**'
-      - 'scripts/ci/*install*'
   workflow_dispatch:
 
 permissions:

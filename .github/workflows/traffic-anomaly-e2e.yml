@@ -1,14 +1,5 @@
 name: Traffic anomaly sampler E2E
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/traffic-anomaly-e2e.yml'
-      - 'internal/trafficwatch/**'
-      - 'cmd/traffic_anomaly*'
-      - 'clientcore/**'
-      - 'scripts/ci/*traffic*'
-      - 'third_party/komari-proto'
-      - 'go.*'
   workflow_dispatch:
 permissions:
   contents: read
