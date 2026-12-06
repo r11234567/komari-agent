@@ -18,6 +18,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
+	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
@@ -43,18 +44,24 @@ func CapabilityPaths(m *hostops.Manifest) []string {
 
 // HostTrust uses the same protected installation and pins as Rescue Helper.
 func HostTrust(m *hostops.Manifest) (*hostops.Trust, error) {
-	if os.Getuid() != 0 || os.Geteuid() != 0 || m == nil || m.ServiceUser != "root" ||
-		m.InitSystem != "systemd" || !hostops.ValidService(m.ServiceName) {
-		return nil, errors.New("plugin tasks require a root Linux systemd Agent")
+	if os.Getuid() != 0 || os.Geteuid() != 0 {
+		return nil, errors.New("legacy plugin tasks require root")
+	}
+	if m == nil || m.InitSystem != "systemd" || !hostops.ValidService(m.ServiceName) {
+		return nil, errors.New("legacy plugin tasks require a managed Linux systemd Agent")
 	}
 	if err := hostops.TrustedPath(m.ManifestPath); err != nil {
 		return nil, err
 	}
-	if _, err := hostops.ReadPolicy(m); err != nil {
+	policy, err := hostops.ReadPolicy(m)
+	if err != nil {
 		return nil, err
 	}
-	// The pinned ServiceUser records the non-root account used for demotion.
-	// The running identity and the trusted manifest establish root eligibility.
+	// A reviewed identity change updates the policy and systemd unit. The
+	// manifest still records the original installation account.
+	if reportv1.PrivilegeMode(policy.PrivilegeMode) != reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_ROOT {
+		return nil, errors.New("legacy plugin tasks require the Agent service to be configured for root")
+	}
 	return hostops.ReadTrust(m)
 }
 

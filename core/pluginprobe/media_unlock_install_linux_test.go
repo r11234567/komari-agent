@@ -13,6 +13,7 @@ import (
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
+	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	"github.com/r11234567/komari-proto/signatures"
 )
 
@@ -62,7 +63,7 @@ func TestMediaUnlockPresetPreservesExistingDestinations(t *testing.T) {
 	}
 	dir := t.TempDir()
 	m := &hostops.Manifest{
-		Version: hostops.ManifestVersion, ServiceName: "media-lab", ServiceUser: "root", InitSystem: "systemd",
+		Version: hostops.ManifestVersion, ServiceName: "media-lab", ServiceUser: "komari", InitSystem: "systemd",
 		ManifestPath: filepath.Join(dir, "manifest.json"), HostPolicyFile: filepath.Join(dir, "policy.json"),
 	}
 	pub, _, err := ed25519.GenerateKey(nil)
@@ -73,13 +74,24 @@ func TestMediaUnlockPresetPreservesExistingDestinations(t *testing.T) {
 		Version: 2, AgentID: "media-node", ServiceID: m.ServiceName, ServiceUser: "daemon", Endpoint: "http://127.0.0.1",
 		PanelKeys: []credentials.PinnedKey{{KeyID: "media-test", Algorithm: int32(signatures.Ed25519), Value: base64.StdEncoding.EncodeToString(pub)}},
 	}
+	policy := hostops.Policy{
+		Version: hostops.ManifestVersion, ServiceID: m.ServiceName,
+		PrivilegeMode: int32(reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_NON_ROOT),
+	}
 	for path, data := range map[string]any{
-		m.ManifestPath: m, m.HostPolicyFile: hostops.Policy{Version: hostops.ManifestVersion, ServiceID: m.ServiceName},
+		m.ManifestPath: m, m.HostPolicyFile: policy,
 		hostops.TrustPath(m): trust,
 	} {
 		if err := hostops.WriteJSON(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := HostTrust(m); err == nil {
+		t.Fatal("root caller accepted an Agent configured for a non-root service")
+	}
+	policy.PrivilegeMode = int32(reportv1.PrivilegeMode_PRIVILEGE_MODE_LINUX_ROOT)
+	if err := hostops.WriteJSON(m.HostPolicyFile, policy, 0600); err != nil {
+		t.Fatal(err)
 	}
 	created, err := InitializeMediaUnlockPreset(m, "ai")
 	if !created || err != nil {
