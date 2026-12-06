@@ -81,6 +81,18 @@ func TestApplyPluginJobGrantsPrunesStaleDigests(t *testing.T) {
 	}
 }
 
+func TestResolveLocalAuthMode(t *testing.T) {
+	if _, err := resolveLocalAuthMode(true, true); err == nil {
+		t.Fatal("expected explicit error when KOMARI_HOST_REQUIRE_PAM=1 and root password is locked")
+	}
+	if usePAM, err := resolveLocalAuthMode(false, true); err != nil || usePAM {
+		t.Fatalf("locked root without requirePAM = (%t, %v), want (false, nil)", usePAM, err)
+	}
+	if usePAM, err := resolveLocalAuthMode(false, false); err != nil || !usePAM {
+		t.Fatalf("unlocked root = (%t, %v), want (true, nil)", usePAM, err)
+	}
+}
+
 func TestPreparePluginValidation(t *testing.T) {
 	var out bytes.Buffer
 	if err := preparePlugin([]string{"--manifest", "/etc/komari/services/komari-agent.json", "--media-preset", "bad"}, &out); err == nil {

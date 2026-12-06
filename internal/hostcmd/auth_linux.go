@@ -44,6 +44,9 @@ func installPAM() error {
 
 func authenticationReady() error {
 	if err := hostops.TrustedPath("/usr/bin/pamtester"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("install the distribution pamtester package before host apply (local root password is enabled)")
+		}
 		return errors.New("install the distribution pamtester package before host apply")
 	}
 	if err := hostops.TrustedPath(hostops.KomariHostPAMPath); err != nil {
@@ -137,32 +140,22 @@ func ensureOutsideAgentProcessTree(m *hostops.Manifest) error {
 }
 
 func isShadowPasswordLocked(shadowContent, account string) bool {
-	prefix := account + ":"
-	for _, line := range strings.Split(shadowContent, "\n") {
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) < 2 {
-			return true
-		}
-		hash := strings.TrimSpace(parts[1])
-		return hash == "" || hash == "*" || strings.HasPrefix(hash, "!")
-	}
-	return true
+	return hostops.IsShadowPasswordLocked(shadowContent, account)
 }
 
-func rootPasswordLocked() bool {
-	raw, err := os.ReadFile("/etc/shadow")
-	if err != nil {
-		return false
+func resolveLocalAuthMode(requirePAM, rootLocked bool) (usePAM bool, err error) {
+	if requirePAM && rootLocked {
+		return false, errors.New("KOMARI_HOST_REQUIRE_PAM=1 requires an unlocked local root password (set a root password or unset KOMARI_HOST_REQUIRE_PAM)")
 	}
-	return isShadowPasswordLocked(string(raw), "root")
+	return requirePAM || !rootLocked, nil
 }
 
 func authenticateLocalCredentials() (string, error) {
-	requirePAM := os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1"
-	if requirePAM || !rootPasswordLocked() {
+	usePAM, err := resolveLocalAuthMode(os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1", hostops.IsRootPasswordLocked())
+	if err != nil {
+		return "", err
+	}
+	if usePAM {
 		if _, err := authenticateAccount("root"); err != nil {
 			return "", err
 		}
@@ -310,13 +303,14 @@ func authenticateAccount(account string) (string, error) {
 	defer tty.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	_, _ = fmt.Fprintf(tty, "Authenticating local %s account via PAM (enter %s password when prompted).\n", account, account)
 	cmd := exec.CommandContext(ctx, "/usr/bin/pamtester", "komari-host", account, "authenticate", "acct_mgmt")
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	cmd.Stdin = tty
 	cmd.Stdout = tty
 	cmd.Stderr = tty
 	if err = cmd.Run(); err != nil {
-		return "", errors.New("fresh root PAM authentication or account validation failed")
+		return "", errors.New("fresh PAM authentication or account validation failed")
 	}
 	return account, nil
 }

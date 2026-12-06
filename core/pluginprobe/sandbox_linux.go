@@ -200,6 +200,21 @@ func CheckSandbox(parent context.Context, m *hostops.Manifest) error {
 	return err
 }
 
+func SupportsPreparePlugin(parent context.Context, m *hostops.Manifest) bool {
+	if m == nil || hostops.TrustedPath(m.HostTool) != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.HostTool, "version")
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	return slices.Contains(strings.Fields(string(out)), PluginPrepareFeature)
+}
+
 func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return nil, &sandboxDiagnosticError{

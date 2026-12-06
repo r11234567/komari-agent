@@ -127,12 +127,14 @@ func HostActionsReady(m *Manifest) bool {
 	if err := TrustedPath(m.HostTool); err != nil {
 		return false
 	}
-	// If pamtester is present on the host, ensure its path is trusted. On
-	// SSH-key-only hosts where root password is locked and KOMARI_HOST_REQUIRE_PAM
-	// is not set, local approval falls back to interactive TTY confirmation so
-	// missing pamtester does not permanently mark host actions unready.
+	// If pamtester is present on the host, ensure its path is trusted. If it is
+	// missing, fail readiness when PAM is explicitly required or when an
+	// observable /etc/shadow shows root still has an unlocked local password.
 	if err := TrustedPath("/usr/bin/pamtester"); err != nil {
-		if os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1" || !errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) || os.Getenv("KOMARI_HOST_REQUIRE_PAM") == "1" {
+			return false
+		}
+		if locked, known := RootPasswordLocked(); known && !locked {
 			return false
 		}
 	}
