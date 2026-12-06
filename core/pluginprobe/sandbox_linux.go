@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -151,6 +152,9 @@ func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availab
 	}
 	features, err := checkSandbox(ctx, m)
 	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, err)
+		}
 		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, nil, nil, nil
 	}
 	var supported []pluginjob.TaskKey
