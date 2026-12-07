@@ -118,6 +118,8 @@ func (c *Client) currentHostManifest() *hostops.Manifest {
 	return c.hostManifest
 }
 
+var pluginJobCleanRefreshMinDuration = 5 * time.Second
+
 func (c *Client) runPluginJobs(ctx context.Context) {
 	if runtime.GOOS != "linux" {
 		return
@@ -125,11 +127,21 @@ func (c *Client) runPluginJobs(ctx context.Context) {
 	if _, ok := c.identity(); !ok || c.pluginJobs == nil {
 		return
 	}
+	runPluginJobLoop(ctx, c.pluginJobStream)
+}
+
+func runPluginJobLoop(ctx context.Context, runStream func(context.Context) error) {
 	var retry retryPolicy
 	var unsupportedBackoff time.Duration
 	for ctx.Err() == nil {
-		err := c.pluginJobStream(ctx)
+		started := time.Now()
+		err := runStream(ctx)
 		if errors.Is(err, errPluginCapabilitiesChanged) {
+			retry.Reset()
+			unsupportedBackoff = 0
+			continue
+		}
+		if err == nil && time.Since(started) >= pluginJobCleanRefreshMinDuration {
 			retry.Reset()
 			unsupportedBackoff = 0
 			continue

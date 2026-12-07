@@ -499,6 +499,66 @@ func TestExecutePolicyPluginJobDeniesSandboxNetWhenManifestUnreadable(t *testing
 	}
 }
 
+func TestRunPluginJobsCleanRefreshReconnectsWithoutBackoff(t *testing.T) {
+	previousMin := pluginJobCleanRefreshMinDuration
+	previousInterval := flags_pkg.GlobalConfig.ReconnectInterval
+	pluginJobCleanRefreshMinDuration = 20 * time.Millisecond
+	flags_pkg.GlobalConfig.ReconnectInterval = 5
+	t.Cleanup(func() {
+		pluginJobCleanRefreshMinDuration = previousMin
+		flags_pkg.GlobalConfig.ReconnectInterval = previousInterval
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var attempts int
+	var timestamps []time.Time
+	runPluginJobLoop(ctx, func(context.Context) error {
+		attempts++
+		timestamps = append(timestamps, time.Now())
+		switch attempts {
+		case 1:
+			time.Sleep(30 * time.Millisecond)
+			return nil
+		case 2:
+			cancel()
+			return nil
+		default:
+			return context.Canceled
+		}
+	})
+	if attempts != 2 {
+		t.Fatalf("expected 2 stream attempts, got %d", attempts)
+	}
+	gap := timestamps[1].Sub(timestamps[0]) - 30*time.Millisecond
+	if gap > 500*time.Millisecond {
+		t.Fatalf("expected immediate reconnect after clean refresh, waited %v", gap)
+	}
+
+	// Abnormally short clean closes still apply retry.Wait backoff to avoid tight spin loops.
+	shortCtx, shortCancel := context.WithCancel(t.Context())
+	defer shortCancel()
+	flags_pkg.GlobalConfig.ReconnectInterval = 1
+	shortAttempts := 0
+	var shortTimestamps []time.Time
+	runPluginJobLoop(shortCtx, func(context.Context) error {
+		shortAttempts++
+		shortTimestamps = append(shortTimestamps, time.Now())
+		if shortAttempts == 1 {
+			return nil
+		}
+		shortCancel()
+		return nil
+	})
+	if shortAttempts != 2 {
+		t.Fatalf("expected 2 short-close attempts, got %d", shortAttempts)
+	}
+	if shortGap := shortTimestamps[1].Sub(shortTimestamps[0]); shortGap < 700*time.Millisecond {
+		t.Fatalf("expected short clean close to obey backoff wait, waited only %v", shortGap)
+	}
+}
+
 func slicesContainsTask(tasks []pluginjob.TaskKey, name string) bool {
 	for _, task := range tasks {
 		if task.Name == name {
