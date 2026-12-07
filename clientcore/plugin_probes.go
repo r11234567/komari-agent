@@ -82,7 +82,7 @@ func (c *Client) policyPluginTasks(settings pluginProbeSettings, hasExports bool
 	}
 	if flags.SupportsSandboxExec {
 		keys = append(keys, pluginjob.TaskKey{Name: "sandbox.exec", Version: 1})
-		if flags.SandboxEgressApproved {
+		if !flags.SandboxEgressDenied {
 			keys = append(keys, pluginjob.TaskKey{Name: "sandbox.execNet", Version: 1})
 		}
 	}
@@ -90,7 +90,14 @@ func (c *Client) policyPluginTasks(settings pluginProbeSettings, hasExports bool
 }
 
 func (c *Client) sandboxEgressApproved() bool {
-	return pluginprobe.SandboxEgressApproved(c.currentHostManifest())
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	manifest := c.currentHostManifest()
+	if manifest == nil && c.cfg != nil && c.cfg.ServiceManifestFile != "" {
+		return false
+	}
+	return pluginprobe.SandboxEgressApproved(manifest)
 }
 
 func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.PluginLease, task pluginjob.Task) *pluginjobv1.ReportPluginJobRequest {
@@ -124,10 +131,10 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 			return report
 		}
 		var exports map[string]string
-		if allowNetwork && settings.Enabled && len(p.ExportNames) > 0 {
+		if settings.Enabled && len(p.ExportNames) > 0 {
 			exports = settings.Exports
 		}
-		value, execErr = pluginprobe.RunSandboxExec(ctx, c.currentHostManifest(), p, allowNetwork, exports)
+		value, execErr = pluginprobe.RunSandboxExec(ctx, c.currentHostManifest(), lease.GetGrant().GetPluginId(), p, allowNetwork, exports)
 		if allowNetwork && !c.sandboxEgressApproved() {
 			report.Error = pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED
 			return report

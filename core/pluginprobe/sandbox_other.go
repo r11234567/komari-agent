@@ -42,6 +42,7 @@ func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv
 
 type CapabilityFlags struct {
 	SandboxEgressApproved bool
+	SandboxEgressDenied   bool
 	SupportsSandboxExec   bool
 	SupportsHostExec      bool
 }

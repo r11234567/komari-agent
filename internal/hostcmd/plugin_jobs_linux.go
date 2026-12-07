@@ -128,6 +128,10 @@ func setupPluginSandbox(args []string, out io.Writer) error {
 	return err
 }
 
+func denySandboxEgress(args []string, out io.Writer) error {
+	return authorizeSandboxEgress(append([]string{"-revoke"}, args...), out)
+}
+
 func authorizeSandboxEgress(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("authorize-sandbox-egress", flag.ContinueOnError)
 	flags.SetOutput(out)
@@ -181,13 +185,14 @@ func authorizeSandboxEgress(args []string, out io.Writer) error {
 		}
 	}
 	policy.AllowSandboxEgress = !*revoke
+	policy.DenySandboxEgress = *revoke
 	if err := hostops.WriteJSON(pluginprobe.PolicyPath(m), policy, 0600); err != nil {
 		return err
 	}
 	if *revoke {
-		_, err = fmt.Fprintln(out, "Node sandbox network egress capability revoked.")
+		_, err = fmt.Fprintln(out, "Node sandbox network egress disabled (deny_sandbox_egress=true).")
 	} else {
-		_, err = fmt.Fprintln(out, "Node sandbox network egress capability authorized.")
+		_, err = fmt.Fprintln(out, "Node sandbox network egress enabled.")
 	}
 	return err
 }

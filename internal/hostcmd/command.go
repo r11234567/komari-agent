@@ -18,7 +18,7 @@ var ReleaseVersion string
 
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|prepare-plugin|import-evidence")
+		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|deny-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|prepare-plugin|import-evidence")
 	}
 	if len(args) == 2 && args[0] == pluginprobe.SandboxExecChildFlag {
 		return pluginprobe.ExecSandboxChild(args[1])
@@ -37,6 +37,8 @@ func Run(args []string, out io.Writer) error {
 		return setupPluginSandbox(args[1:], out)
 	case "authorize-sandbox-egress":
 		return authorizeSandboxEgress(args[1:], out)
+	case "deny-sandbox-egress":
+		return denySandboxEgress(args[1:], out)
 	case "authorize-plugin-job":
 		return authorizePluginJob(args[1:], out)
 	case "prepare-plugin":

@@ -19,6 +19,10 @@ func authorizeSandboxEgress([]string, io.Writer) error {
 	return errors.New("sandbox egress authorization requires a root Linux systemd Agent")
 }
 
+func denySandboxEgress([]string, io.Writer) error {
+	return errors.New("sandbox egress policy requires a root Linux systemd Agent")
+}
+
 func syncIPQAExport([]string, io.Writer) error {
 	return errors.New("IPQA export requires a root Linux systemd Agent")
 }

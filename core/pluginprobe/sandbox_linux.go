@@ -59,11 +59,13 @@ type LocalPolicy struct {
 	AgentID            string  `json:"agent_id"`
 	Service            string  `json:"service_id"`
 	AllowSandboxEgress bool    `json:"allow_sandbox_egress,omitempty"`
+	DenySandboxEgress  bool    `json:"deny_sandbox_egress,omitempty"`
 	Grants             []Grant `json:"grants"`
 }
 
 type CapabilityFlags struct {
 	SandboxEgressApproved bool
+	SandboxEgressDenied   bool
 	SupportsSandboxExec   bool
 	SupportsHostExec      bool
 }
@@ -328,15 +330,18 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.T
 }
 
 func SandboxEgressApproved(m *hostops.Manifest) bool {
-	if m == nil {
-		return false
+	if os.Getuid() != 0 || os.Geteuid() != 0 || m == nil {
+		return true
 	}
 	trust, err := HostTrust(m)
 	if err != nil {
-		return false
+		return true
 	}
 	policy, err := ReadLocalPolicy(m, trust)
-	return err == nil && policy.AllowSandboxEgress
+	if err != nil {
+		return false
+	}
+	return !policy.DenySandboxEgress
 }
 
 // ProbeCapabilities inspects local host trust, sandbox health, and task
@@ -368,6 +373,7 @@ func ProbeCapabilities(ctx context.Context, m *hostops.Manifest) CapabilitySnaps
 		snap.Availability = pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED
 		if checkUnprivilegedSandbox(ctx) == nil {
 			snap.Flags.SupportsSandboxExec = true
+			snap.Flags.SandboxEgressApproved = true
 		}
 		return snap
 	}
@@ -379,6 +385,7 @@ func ProbeCapabilities(ctx context.Context, m *hostops.Manifest) CapabilitySnaps
 		snap.SandboxDetail = SanitizeDiagnosticDetail(err)
 		if checkUnprivilegedSandbox(ctx) == nil {
 			snap.Flags.SupportsSandboxExec = true
+			snap.Flags.SandboxEgressApproved = true
 		}
 		return snap
 	}
@@ -389,10 +396,12 @@ func ProbeCapabilities(ctx context.Context, m *hostops.Manifest) CapabilitySnaps
 		snap.SandboxDetail = SanitizeDiagnosticDetail(err)
 		if checkUnprivilegedSandbox(ctx) == nil {
 			snap.Flags.SupportsSandboxExec = true
+			snap.Flags.SandboxEgressApproved = true
 		}
 		return snap
 	}
-	snap.Flags.SandboxEgressApproved = policy.AllowSandboxEgress
+	snap.Flags.SandboxEgressDenied = policy.DenySandboxEgress
+	snap.Flags.SandboxEgressApproved = !policy.DenySandboxEgress
 
 	features, featErr := loadValidatedFeatures()
 	if featErr != nil {
