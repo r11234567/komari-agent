@@ -20,7 +20,7 @@ func CheckOfflineSandbox(context.Context, *hostops.Manifest) error {
 	return errors.New("plugin task sandboxes require Linux")
 }
 
-func RunSandboxExec(context.Context, *hostops.Manifest, *pluginjobv1.SandboxExecRequest, bool, map[string]string) (*pluginjobv1.SandboxExecResult, error) {
+func RunSandboxExec(context.Context, *hostops.Manifest, string, *pluginjobv1.SandboxExecRequest, bool, map[string]string) (*pluginjobv1.SandboxExecResult, error) {
 	return nil, errors.New("plugin task sandboxes require Linux")
 }
 

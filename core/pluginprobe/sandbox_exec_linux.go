@@ -41,22 +41,37 @@ const (
 	SandboxExecChildFlag     = "--sandbox-exec-child"
 	SandboxExecNetRunnerFlag = "--sandbox-exec-net-runner"
 
-	defaultSandboxExecTimeout       = 30 * time.Second
-	maxSandboxExecWireBytes         = 512 << 10
-	sandboxExecTmpfsLimit           = "33554432" // 32 MiB
-	sandboxExecScratchLimit   int64 = 64 << 20   // 64 MiB per-plugin soft budget
-	sandboxExecScratchAge           = 24 * time.Hour
-	sandboxExecRlimitFsize          = 64 << 20 // 64 MiB (accommodates MediaUnlockTest)
-	sandboxExecRlimitAS             = 512 << 20
-	sandboxExecRlimitNofile         = 256
-	sandboxExecRlimitNproc          = 64
-	sandboxExecMinCPU               = 10
-	sandboxExecDefaultCPU           = 60
-	sandboxExecMaxCPU               = 120
-	sandboxExecCPUEnv               = "KOMARI_SANDBOX_CPU_SECS"
-	sandboxExecRunEgressMax         = 32 << 20  // 32 MiB per exec call
-	sandboxExecHourEgressMax        = 256 << 20 // 256 MiB rolling hourly budget per node
+	defaultSandboxExecTimeout          = 30 * time.Second
+	maxSandboxExecWireBytes            = 512 << 10
+	sandboxExecTmpfsLimit              = "33554432" // 32 MiB
+	sandboxExecScratchLimit      int64 = 64 << 20   // 64 MiB per-plugin soft budget
+	sandboxExecScratchAge              = 7 * 24 * time.Hour
+	sandboxExecRlimitFsize             = 64 << 20  // 64 MiB (accommodates MediaUnlockTest)
+	sandboxExecRlimitData              = 512 << 20 // 512 MiB data/heap cap (avoids breaking Go mmap reserve)
+	sandboxExecRlimitNofile            = 256
+	sandboxExecRlimitNproc             = 64
+	sandboxExecRlimitNprocShared       = 256
+	sandboxExecMinCPU                  = 10
+	sandboxExecDefaultCPU              = 60
+	sandboxExecMaxCPU                  = 180
+	sandboxExecCPUEnv                  = "KOMARI_SANDBOX_CPU_SECS"
+	sandboxExecRunEgressMax            = 32 << 20  // 32 MiB per exec call
+	sandboxExecHourEgressMax           = 256 << 20 // 256 MiB rolling hourly budget per node
 )
+
+var errEgressBudgetExceeded = errors.New("sandbox egress bandwidth budget exceeded")
+
+type scratchScopeEntry struct {
+	mu     sync.Mutex
+	active int
+}
+
+var scratchScopes sync.Map // map[string]*scratchScopeEntry
+
+func scratchScopeLock(scope string) *scratchScopeEntry {
+	actual, _ := scratchScopes.LoadOrStore(scope, &scratchScopeEntry{})
+	return actual.(*scratchScopeEntry)
+}
 
 type sandboxExecInput struct {
 	Command        string `json:"command"`
@@ -248,7 +263,57 @@ func validScratchScope(scope string) bool {
 	return true
 }
 
-func prepareSandboxScratchDir(scope string) (string, error) {
+func acquireSandboxScratch(scope string) (string, error) {
+	if scope == "" {
+		return "", nil
+	}
+	entry := scratchScopeLock(scope)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	entry.active++
+	dir, err := prepareSandboxScratchDir(scope, entry.active == 1)
+	if err != nil {
+		entry.active--
+		return "", err
+	}
+	return dir, nil
+}
+
+func releaseSandboxScratch(scope, dir string) {
+	if scope == "" {
+		return
+	}
+	entry := scratchScopeLock(scope)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.active > 0 {
+		entry.active--
+	}
+	if entry.active == 0 && dir != "" {
+		enforceScratchBudget(dir, sandboxExecScratchLimit)
+	}
+}
+
+func trustedScratchBase(path string, isRoot bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("sandbox scratch base must be a real directory")
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		return errors.New("sandbox scratch base has unsafe write permissions")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) {
+		return errors.New("sandbox scratch base has unexpected owner")
+	}
+	_ = isRoot
+	return nil
+}
+
+func prepareSandboxScratchDir(scope string, runCleanup bool) (string, error) {
 	if scope == "" {
 		return "", nil
 	}
@@ -256,13 +321,20 @@ func prepareSandboxScratchDir(scope string) (string, error) {
 		return "", errors.New("invalid sandbox scratch scope")
 	}
 	isRoot := os.Geteuid() == 0
+	dirPerm := os.FileMode(0700)
 	candidates := []string{filepath.Join(os.TempDir(), fmt.Sprintf("komari-sandbox-%d", os.Geteuid()))}
 	if isRoot {
+		dirPerm = 0755
 		candidates = []string{"/var/lib/komari-sandbox", "/run/komari-sandbox", "/tmp/komari-sandbox"}
 	}
 	var base string
 	for _, candidate := range candidates {
-		if err := os.MkdirAll(candidate, 0755); err != nil {
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(candidate, dirPerm); err != nil {
+				continue
+			}
+		}
+		if err := trustedScratchBase(candidate, isRoot); err != nil {
 			continue
 		}
 		base = candidate
@@ -272,9 +344,6 @@ func prepareSandboxScratchDir(scope string) (string, error) {
 	}
 	if base == "" {
 		return "", errors.New("could not prepare sandbox scratch directory")
-	}
-	if isRoot {
-		_ = os.Chmod(base, 0755)
 	}
 	dir := filepath.Join(base, scope)
 	if info, err := os.Lstat(dir); err == nil {
@@ -290,7 +359,9 @@ func prepareSandboxScratchDir(scope string) (string, error) {
 		}
 	}
 	_ = os.Chmod(dir, 0700)
-	enforceScratchBudget(dir, sandboxExecScratchLimit)
+	if runCleanup {
+		enforceScratchBudget(dir, sandboxExecScratchLimit)
+	}
 	return dir, nil
 }
 
@@ -321,7 +392,13 @@ func enforceScratchBudget(root string, maxBytes int64) {
 		if infoErr != nil {
 			return nil
 		}
-		if info.ModTime().Before(cutoff) {
+		// Use inode change time (ctime) for expiry so archives extracted with
+		// older upstream mtime (e.g. tar -xzf / curl -R) are never evicted immediately.
+		ctime := info.ModTime()
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			ctime = time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+		}
+		if ctime.Before(cutoff) {
 			_ = os.Remove(path)
 			return nil
 		}
@@ -451,9 +528,26 @@ func exportEnvSuffix(name string) string {
 	return b.String()
 }
 
-func RunSandboxExec(parent context.Context, m *hostops.Manifest, req *pluginjobv1.SandboxExecRequest, allowNetwork bool, exports map[string]string) (*pluginjobv1.SandboxExecResult, error) {
+func trustedCAPath() (string, error) {
+	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil && hostops.TrustedPath(resolved) == nil {
+			return resolved, nil
+		}
+	}
+	return "", &taskDiagnosticError{
+		diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_MISSING_CA_BUNDLE,
+		cause:      errors.New("no trusted certificate bundle for the media unlock probe"),
+	}
+}
+
+func RunSandboxExec(parent context.Context, m *hostops.Manifest, pluginID string, req *pluginjobv1.SandboxExecRequest, allowNetwork bool, exports map[string]string) (*pluginjobv1.SandboxExecResult, error) {
 	if req == nil || strings.TrimSpace(req.Command) == "" {
 		return nil, errors.New("sandbox command is required")
+	}
+	scope := pluginjob.NormalizeScratchScope(pluginID)
+	if scope == "" {
+		return nil, errors.New("sandbox plugin identity is required")
 	}
 	timeout := defaultSandboxExecTimeout
 	if req.TimeoutSeconds > 0 {
@@ -467,13 +561,11 @@ func RunSandboxExec(parent context.Context, m *hostops.Manifest, req *pluginjobv
 	if err != nil {
 		return nil, err
 	}
-	scratchDir, err := prepareSandboxScratchDir(req.ScratchScope)
+	scratchDir, err := acquireSandboxScratch(scope)
 	if err != nil {
 		return nil, err
 	}
-	if scratchDir != "" {
-		defer enforceScratchBudget(scratchDir, sandboxExecScratchLimit)
-	}
+	defer releaseSandboxScratch(scope, scratchDir)
 	mounts := sandboxExecMounts(scratchDir, exportMounts)
 
 	if allowNetwork {
@@ -501,11 +593,10 @@ func runSandboxExecHostTool(ctx context.Context, m *hostops.Manifest, command st
 }
 
 func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command string, timeoutSeconds uint32, timeout time.Duration, baseMounts []string) (*pluginjobv1.SandboxExecResult, error) {
-	ca, err := mediaUnlockCA()
+	caPath, err := trustedCAPath()
 	if err != nil {
 		return nil, err
 	}
-	defer ca.Close()
 	broker, err := startSandboxEgressBroker(ctx, timeout)
 	if err != nil {
 		return nil, err
@@ -516,14 +607,14 @@ func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command str
 		return nil, err
 	}
 	mounts := append(slicesClone(baseMounts),
-		"--ro-bind-fd", "4", "/ca.pem",
-		"--ro-bind-fd", "5", "/egress.sock",
+		"--ro-bind", caPath, "/ca.pem",
+		"--ro-bind", broker.socketPath, "/egress.sock",
 		"--setenv", "SSL_CERT_FILE", "/ca.pem",
 		"--setenv", "CURL_CA_BUNDLE", "/ca.pem",
 		"--setenv", "REQUESTS_CA_BUNDLE", "/ca.pem",
 		"--setenv", "NODE_EXTRA_CA_CERTS", "/ca.pem",
 	)
-	output, err := runSandboxWithFiles(ctx, m, SandboxExecNetCommand, mounts, bytes.NewReader(encoded), maxSandboxExecWireBytes, []*os.File{ca, broker.socket})
+	output, err := runSandboxWithFiles(ctx, m, SandboxExecNetCommand, mounts, bytes.NewReader(encoded), maxSandboxExecWireBytes, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -547,11 +638,10 @@ func runSandboxExecNetworkUnprivileged(outerCtx, parent context.Context, command
 		return nil, err
 	}
 	defer filter.Close()
-	ca, err := mediaUnlockCA()
+	caPath, err := trustedCAPath()
 	if err != nil {
 		return nil, err
 	}
-	defer ca.Close()
 	broker, err := startSandboxEgressBroker(outerCtx, timeout)
 	if err != nil {
 		return nil, err
@@ -567,15 +657,15 @@ func runSandboxExecNetworkUnprivileged(outerCtx, parent context.Context, command
 		"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
 		"--chdir", "/",
 		"--ro-bind", exePath, "/probe",
-		"--ro-bind-fd", "4", "/ca.pem",
-		"--ro-bind-fd", "5", "/egress.sock",
+		"--ro-bind", caPath, "/ca.pem",
+		"--ro-bind", broker.socketPath, "/egress.sock",
 	}
 	args = append(args, baseMounts...)
 	args = append(args, "--remount-ro", "/", "--", "/probe", SandboxExecNetRunnerFlag)
 
 	cmd := exec.CommandContext(outerCtx, bwrapPath, args...)
 	cmd.Env = []string{"LC_ALL=C"}
-	cmd.ExtraFiles = []*os.File{filter, ca, broker.socket}
+	cmd.ExtraFiles = []*os.File{filter}
 	cmd.Stdin = bytes.NewReader(encoded)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -788,20 +878,16 @@ func ExecSandboxChild(command string) error {
 	if err := setClampedRlimit(unix.RLIMIT_NOFILE, sandboxExecRlimitNofile); err != nil {
 		return fmt.Errorf("set RLIMIT_NOFILE: %w", err)
 	}
-	if err := setClampedRlimit(unix.RLIMIT_NPROC, sandboxExecRlimitNproc); err != nil {
+	nproc := uint64(sandboxExecRlimitNproc)
+	if os.Geteuid() != 65534 {
+		nproc = sandboxExecRlimitNprocShared
+	}
+	if err := setClampedRlimit(unix.RLIMIT_NPROC, nproc); err != nil {
 		return fmt.Errorf("set RLIMIT_NPROC: %w", err)
 	}
-	var asCur unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_AS, &asCur); err != nil {
-		return fmt.Errorf("get RLIMIT_AS: %w", err)
-	}
-	asLimit := uint64(sandboxExecRlimitAS)
-	if asCur.Max != unix.RLIM_INFINITY && asCur.Max < asLimit {
-		asLimit = asCur.Max
-	}
-	nextAS := unix.Rlimit{Cur: asLimit, Max: asLimit}
-	if err := unix.Setrlimit(unix.RLIMIT_AS, &nextAS); err != nil {
-		return fmt.Errorf("set RLIMIT_AS: %w", err)
+	// Limit writable heap/data mappings while allowing Go and runtime mmaps to reserve virtual address space.
+	if err := setClampedRlimit(unix.RLIMIT_DATA, sandboxExecRlimitData); err != nil {
+		return fmt.Errorf("set RLIMIT_DATA: %w", err)
 	}
 	_, _, errno := unix.RawSyscall(
 		unix.SYS_EXECVE,
@@ -813,6 +899,16 @@ func ExecSandboxChild(command string) error {
 	runtime.KeepAlive(argvPtrs)
 	runtime.KeepAlive(envPtrs)
 	return errno
+}
+
+func preservedSandboxEnv(environ []string) []string {
+	var kept []string
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, "IPQA_DIR=") || strings.HasPrefix(kv, "KOMARI_EXPORT_") {
+			kept = append(kept, kv)
+		}
+	}
+	return kept
 }
 
 func probeSandboxExec(out io.Writer, allowNetwork bool) error {
@@ -832,7 +928,7 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	var proxyEnv []string
+	var networkEnv []string
 	if allowNetwork {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -857,7 +953,11 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 
 		httpProxy := "http://" + listener.Addr().String()
 		socksProxy := "socks5h://" + listener.Addr().String()
-		proxyEnv = []string{
+		networkEnv = []string{
+			"SSL_CERT_FILE=/ca.pem",
+			"CURL_CA_BUNDLE=/ca.pem",
+			"REQUESTS_CA_BUNDLE=/ca.pem",
+			"NODE_EXTRA_CA_CERTS=/ca.pem",
 			"HTTP_PROXY=" + httpProxy,
 			"http_proxy=" + httpProxy,
 			"HTTPS_PROXY=" + httpProxy,
@@ -873,18 +973,17 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 
 	cmd := exec.CommandContext(ctx, "/probe", SandboxExecChildFlag, input.Command)
 	cmd.Dir = "/tmp"
-	cmd.Env = append([]string{
+	env := []string{
 		"PATH=/tmp/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/tmp",
 		"TMPDIR=/tmp",
 		"LC_ALL=C",
 		"LANG=C",
-		"SSL_CERT_FILE=/ca.pem",
-		"CURL_CA_BUNDLE=/ca.pem",
-		"REQUESTS_CA_BUNDLE=/ca.pem",
-		"NODE_EXTRA_CA_CERTS=/ca.pem",
 		sandboxExecCPUEnv + "=" + strconv.Itoa(sandboxExecCPUSeconds(timeout)),
-	}, proxyEnv...)
+	}
+	env = append(env, preservedSandboxEnv(os.Environ())...)
+	env = append(env, networkEnv...)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -1000,16 +1099,15 @@ func (b *sandboxEgressBudget) consume(n int64) bool {
 }
 
 type sandboxEgressBroker struct {
-	socket *os.File
-	nonce  string
-	stop   context.CancelFunc
-	close  func()
-	budget *sandboxEgressBudget
+	socketPath string
+	nonce      string
+	stop       context.CancelFunc
+	close      func()
+	budget     *sandboxEgressBudget
 }
 
 func (b *sandboxEgressBroker) Close() {
 	b.stop()
-	b.socket.Close()
 	b.close()
 }
 
@@ -1065,15 +1163,10 @@ func startSandboxEgressBroker(parent context.Context, timeout time.Duration) (*s
 			return nil, err
 		}
 	}
-	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
 	ctx, stop := context.WithCancel(parent)
 	nonce := rand.Text()
 	budget := &sandboxEgressBudget{runUsed: &atomic.Int64{}, hourly: &sandboxHourlyEgress}
-	broker := &sandboxEgressBroker{socket: os.NewFile(uintptr(fd), path), nonce: nonce, stop: stop, close: cleanup, budget: budget}
+	broker := &sandboxEgressBroker{socketPath: path, nonce: nonce, stop: stop, close: cleanup, budget: budget}
 	go func() {
 		slots := make(chan struct{}, maxMediaUnlockTunnels)
 		for {
@@ -1253,7 +1346,7 @@ func serveSandboxHTTPProxy(ctx context.Context, conn net.Conn, br *bufio.Reader,
 	req.Header.Set("Connection", "close")
 	req.URL.Scheme = ""
 	req.URL.Host = ""
-	if err := req.Write(upstream); err != nil {
+	if err := writeHTTPProxyRequest(upstream, req, budget); err != nil {
 		return
 	}
 	_, _ = copyWithBudget(conn, upstream, maxMediaUnlockTunnelBytes, budget)
@@ -1328,6 +1421,35 @@ func dialPublicEgress(parent context.Context, host string, port uint16, family b
 		}
 	}
 	return nil, errors.New("public egress connection failed")
+}
+
+type budgetedWriter struct {
+	w         io.Writer
+	budget    *sandboxEgressBudget
+	remaining int64
+}
+
+func (bw *budgetedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > bw.remaining {
+		return 0, errEgressBudgetExceeded
+	}
+	if bw.budget != nil && !bw.budget.consume(int64(len(p))) {
+		return 0, errEgressBudgetExceeded
+	}
+	bw.remaining -= int64(len(p))
+	return bw.w.Write(p)
+}
+
+func writeHTTPProxyRequest(upstream io.Writer, req *http.Request, budget *sandboxEgressBudget) error {
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Set("Connection", "close")
+	req.URL.Scheme = ""
+	req.URL.Host = ""
+	if req.URL.Path == "" {
+		req.URL.Path = "/"
+	}
+	return req.Write(&budgetedWriter{w: upstream, budget: budget, remaining: maxMediaUnlockTunnelBytes})
 }
 
 func copyWithBudget(dst io.Writer, src io.Reader, limit int64, budget *sandboxEgressBudget) (int64, error) {

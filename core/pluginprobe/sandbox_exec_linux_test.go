@@ -4,8 +4,10 @@ package pluginprobe
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
 )
 
@@ -140,16 +143,61 @@ func TestSandboxGuardrailsPortsBudgetsScratchAndFsize(t *testing.T) {
 	if err := os.WriteFile(oldFile, make([]byte, 2048), 0600); err != nil {
 		t.Fatal(err)
 	}
-	past := time.Now().Add(-time.Hour)
+	// Backdate mtime to >30 days ago (simulates tar -xzf / curl -R); fresh ctime must keep it alive.
+	past := time.Now().Add(-30 * 24 * time.Hour)
 	_ = os.Chtimes(oldFile, past, past)
 	if err := os.WriteFile(newFile, make([]byte, 2048), 0600); err != nil {
 		t.Fatal(err)
 	}
+	enforceScratchBudget(dir, 4096)
+	if _, err := os.Stat(oldFile); err != nil {
+		t.Fatalf("expected backdated mtime with fresh ctime to survive age check: %v", err)
+	}
 	enforceScratchBudget(dir, 2048)
 	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
-		t.Fatal("expected oldest scratch file to be evicted")
+		t.Fatal("expected oldest scratch file to be evicted once exceeding maxBytes")
 	}
 	if _, err := os.Stat(newFile); err != nil {
 		t.Fatal("expected newest scratch file to remain")
+	}
+}
+
+func TestSandboxEnvPreservationHTTPUploadBudgetAndPluginIdentity(t *testing.T) {
+	kept := preservedSandboxEnv([]string{
+		"PATH=/bad",
+		"IPQA_DIR=/exports/ipqa",
+		"KOMARI_EXPORT_IPQA=/exports/ipqa",
+		"SECRET_TOKEN=abc",
+	})
+	wantKept := []string{"IPQA_DIR=/exports/ipqa", "KOMARI_EXPORT_IPQA=/exports/ipqa"}
+	if !slices.Equal(kept, wantKept) {
+		t.Fatalf("preservedSandboxEnv mismatch: got %v want %v", kept, wantKept)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	bareBudget := &sandboxEgressBudget{runUsed: &atomic.Int64{}}
+	if err := writeHTTPProxyRequest(&out, req, bareBudget); err != nil {
+		t.Fatalf("bare host proxy write failed: %v", err)
+	}
+	if !strings.HasPrefix(out.String(), "GET / HTTP/1.1\r\n") {
+		t.Fatalf("expected normalized bare path request line, got %q", out.String())
+	}
+
+	postReq, err := http.NewRequest(http.MethodPost, "http://example.com/upload", strings.NewReader(strings.Repeat("x", 1024)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tightBudget := &sandboxEgressBudget{runUsed: &atomic.Int64{}}
+	tightBudget.runUsed.Store(sandboxExecRunEgressMax - 64)
+	if err := writeHTTPProxyRequest(&bytes.Buffer{}, postReq, tightBudget); err == nil {
+		t.Fatal("expected plaintext HTTP upload exceeding egress budget to fail")
+	}
+
+	if _, err := RunSandboxExec(t.Context(), nil, "", &pluginjobv1.SandboxExecRequest{Command: "id"}, false, nil); err == nil {
+		t.Fatal("expected RunSandboxExec with empty pluginID to fail closed")
 	}
 }

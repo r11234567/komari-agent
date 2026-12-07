@@ -134,7 +134,7 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 		if settings.Enabled && len(p.ExportNames) > 0 {
 			exports = settings.Exports
 		}
-		value, execErr = pluginprobe.RunSandboxExec(ctx, c.currentHostManifest(), p, allowNetwork, exports)
+		value, execErr = pluginprobe.RunSandboxExec(ctx, c.currentHostManifest(), lease.GetGrant().GetPluginId(), p, allowNetwork, exports)
 		if allowNetwork && !c.sandboxEgressApproved() {
 			report.Error = pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED
 			return report
