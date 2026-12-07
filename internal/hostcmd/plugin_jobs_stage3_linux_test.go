@@ -101,4 +101,7 @@ func TestPreparePluginValidation(t *testing.T) {
 	if err := preparePlugin([]string{"--manifest", "/etc/komari/services/komari-agent.json", "--ipqa-timer", "invalid"}, &out); err == nil {
 		t.Fatal("expected invalid ipqa-timer error")
 	}
+	if err := authorizeSandboxEgress([]string{}, &out); err == nil {
+		t.Fatal("expected authorizeSandboxEgress error without --manifest")
+	}
 }

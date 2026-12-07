@@ -865,11 +865,13 @@ if [ "$init_system" = systemd ]; then
             [ -s /etc/ssl/ca-bundle.pem ]
     }
     has_system_ca_bundle || missing_packages+=(ca-certificates)
+    apt_updated=false
     if [ "${#missing_packages[@]}" -gt 0 ]; then
         mapfile -t missing_packages < <(printf '%s\n' "${missing_packages[@]}" | sort -u)
         log_info "Installing host prerequisites in one package-manager transaction: ${missing_packages[*]}"
         if command -v apt-get >/dev/null 2>&1; then
             apt-get update
+            apt_updated=true
             apt-get install -y --no-install-recommends "${missing_packages[@]}"
         elif command -v dnf >/dev/null 2>&1; then
             for i in "${!missing_packages[@]}"; do
@@ -890,6 +892,27 @@ if [ "$init_system" = systemd ]; then
                 case "${missing_packages[$i]}" in passwd) missing_packages[$i]=shadow ;; esac
             done
             pacman -S --noconfirm --needed "${missing_packages[@]}"
+        elif command -v apk >/dev/null 2>&1; then
+            if [ "$metrics_only" != true ] && [ ! -x /usr/bin/pamtester ]; then
+                log_error "Alpine Linux does not package pamtester; install with --install-metrics-only or provide /usr/bin/pamtester before installing the full Agent."
+                exit 1
+            fi
+            for i in "${!missing_packages[@]}"; do
+                case "${missing_packages[$i]}" in
+                    passwd) missing_packages[$i]=shadow ;;
+                    pamtester) missing_packages[$i]= ;;
+                esac
+            done
+            apk_packages=()
+            for pkg in "${missing_packages[@]}"; do
+                [ -z "$pkg" ] || apk_packages+=("$pkg")
+            done
+            [ "${#apk_packages[@]}" -eq 0 ] || apk add --no-cache "${apk_packages[@]}"
+        elif command -v zypper >/dev/null 2>&1; then
+            for i in "${!missing_packages[@]}"; do
+                case "${missing_packages[$i]}" in passwd) missing_packages[$i]=shadow ;; esac
+            done
+            zypper --non-interactive install "${missing_packages[@]}"
         else
             log_error "Install these dependencies with your distribution package manager, then retry: ${missing_packages[*]}"; exit 1
         fi
@@ -901,6 +924,68 @@ if [ "$init_system" = systemd ]; then
         log_error "pamtester is still unavailable at /usr/bin/pamtester after dependency installation"; exit 1
     fi
     has_system_ca_bundle || { log_error "No usable system CA bundle found after dependency installation"; exit 1; }
+    ensure_plugin_sandbox_prereqs() {
+        local bwrap_ok=false candidate pkg_ok=false restrict_file=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        for candidate in /usr/bin/bwrap /bin/bwrap; do
+            if [ -x "$candidate" ]; then bwrap_ok=true; break; fi
+        done
+        if [ "$bwrap_ok" != true ]; then
+            log_info "Installing Bubblewrap (bwrap) for plugin sandboxes..."
+            if command -v apt-get >/dev/null 2>&1; then
+                if [ "$apt_updated" != true ]; then
+                    apt-get update || true
+                    apt_updated=true
+                fi
+                if apt-get install -y --no-install-recommends bubblewrap; then pkg_ok=true; fi
+            elif command -v dnf >/dev/null 2>&1; then
+                if dnf install -y bubblewrap; then pkg_ok=true; fi
+            elif command -v yum >/dev/null 2>&1; then
+                if yum install -y bubblewrap; then pkg_ok=true; fi
+            elif command -v pacman >/dev/null 2>&1; then
+                if pacman -S --noconfirm --needed bubblewrap; then pkg_ok=true; fi
+            elif command -v apk >/dev/null 2>&1; then
+                if apk add --no-cache bubblewrap; then pkg_ok=true; fi
+            elif command -v zypper >/dev/null 2>&1; then
+                if zypper --non-interactive install bubblewrap; then pkg_ok=true; fi
+            fi
+            if [ "$pkg_ok" != true ]; then
+                log_warning "Bubblewrap (bubblewrap) could not be auto-installed; offline/sandboxed plugin jobs will remain unavailable until bubblewrap is installed."
+            fi
+        fi
+        if [ -r "$restrict_file" ] && [ "$(tr -d '[:space:]' < "$restrict_file" 2>/dev/null || true)" = "1" ] &&
+           [ -d /etc/apparmor.d ] && [ -x /usr/sbin/apparmor_parser ]; then
+            if [ -f /etc/apparmor.d/bwrap ] && grep -q 'userns' /etc/apparmor.d/bwrap 2>/dev/null; then
+                if [ -f /etc/apparmor.d/komari-bwrap ] && grep -q 'komari' /etc/apparmor.d/komari-bwrap 2>/dev/null; then
+                    rm -f -- /etc/apparmor.d/komari-bwrap || true
+                fi
+                if ! /usr/sbin/apparmor_parser -r /etc/apparmor.d/bwrap; then
+                    log_warning "Could not reload /etc/apparmor.d/bwrap; AppArmor userns restriction may affect plugin sandboxes."
+                fi
+            else
+                local profile_stage
+                profile_stage=$(mktemp /etc/apparmor.d/.komari-bwrap.XXXXXXXX) || profile_stage=""
+                if [ -n "$profile_stage" ]; then
+                    cat > "$profile_stage" <<'APPARMOR_BWRAP'
+# Managed by komari-agent installer
+abi <abi/4.0>,
+include <tunables/global>
+
+profile komari-bwrap /{usr/,}bin/bwrap flags=(unconfined) {
+  userns,
+}
+APPARMOR_BWRAP
+                    chmod 644 "$profile_stage"
+                    mv -fT -- "$profile_stage" /etc/apparmor.d/komari-bwrap
+                    if ! /usr/sbin/apparmor_parser -r /etc/apparmor.d/komari-bwrap; then
+                        log_warning "Could not load /etc/apparmor.d/komari-bwrap; AppArmor userns restriction may affect plugin sandboxes."
+                    fi
+                fi
+            fi
+        fi
+    }
+    if [ "$metrics_only" != true ]; then
+        ensure_plugin_sandbox_prereqs
+    fi
     # Serialize installer invocations; host commands retain their own independent lock.
     # /run/lock is normally shared and writable. Do not chmod it or require
     # exclusive root ownership of the distribution's shared lock directory.

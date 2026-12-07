@@ -65,10 +65,13 @@ func advertisedProbeExports(settings pluginProbeSettings) []string {
 	return names
 }
 
-func (c *Client) policyPluginTasks(hasExports bool) []pluginjob.TaskKey {
-	keys := []pluginjob.TaskKey{{Name: "http.probe", Version: 1}, {Name: "tcp.probe", Version: 1}}
-	if hasExports {
-		keys = append(keys, pluginjob.TaskKey{Name: "export.read", Version: 1})
+func (c *Client) policyPluginTasks(settings pluginProbeSettings, hasExports bool, flags pluginprobe.CapabilityFlags) []pluginjob.TaskKey {
+	var keys []pluginjob.TaskKey
+	if settings.Enabled {
+		keys = append(keys, pluginjob.TaskKey{Name: "http.probe", Version: 1}, pluginjob.TaskKey{Name: "tcp.probe", Version: 1})
+		if hasExports {
+			keys = append(keys, pluginjob.TaskKey{Name: "export.read", Version: 1})
+		}
 	}
 	file, err := os.Open("/proc/stat")
 	if err == nil {
@@ -77,7 +80,17 @@ func (c *Client) policyPluginTasks(hasExports bool) []pluginjob.TaskKey {
 			keys = append(keys, pluginjob.TaskKey{Name: "proc.sample", Version: 1})
 		}
 	}
+	if flags.SupportsSandboxExec {
+		keys = append(keys, pluginjob.TaskKey{Name: "sandbox.exec", Version: 1})
+		if flags.SandboxEgressApproved {
+			keys = append(keys, pluginjob.TaskKey{Name: "sandbox.execNet", Version: 1})
+		}
+	}
 	return keys
+}
+
+func (c *Client) sandboxEgressApproved() bool {
+	return pluginprobe.SandboxEgressApproved(c.currentHostManifest())
 }
 
 func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.PluginLease, task pluginjob.Task) *pluginjobv1.ReportPluginJobRequest {
@@ -86,14 +99,13 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 		Error:   pluginjobv1.JobError_JOB_ERROR_TASK_UNSUPPORTED,
 	}
 	settings := c.pluginProbeSettings()
-	if !settings.Enabled {
-		return report
-	}
 	parameters, valid := task.Parameters(lease)
 	if !valid {
 		return report
 	}
 	var value proto.Message
+	var execErr error
+	requiresProbeSetting := false
 	switch p := parameters.(type) {
 	case *pluginjobv1.ProcSampleRequest:
 		file, err := os.Open("/proc/stat")
@@ -105,7 +117,26 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 				}
 			}
 		}
+	case *pluginjobv1.SandboxExecRequest:
+		allowNetwork := task.Name == "sandbox.execNet"
+		if allowNetwork && !c.sandboxEgressApproved() {
+			report.Error = pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED
+			return report
+		}
+		var exports map[string]string
+		if allowNetwork && settings.Enabled && len(p.ExportNames) > 0 {
+			exports = settings.Exports
+		}
+		value, execErr = pluginprobe.RunSandboxExec(ctx, c.currentHostManifest(), p, allowNetwork, exports)
+		if allowNetwork && !c.sandboxEgressApproved() {
+			report.Error = pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED
+			return report
+		}
 	case *pluginjobv1.HttpProbeRequest:
+		requiresProbeSetting = true
+		if !settings.Enabled {
+			return report
+		}
 		run, cancel := context.WithCancel(ctx)
 		finished := make(chan *pluginjobv1.HttpProbeResult, 1)
 		go func() { finished <- pluginprobe.RunHTTPProbe(run, p) }()
@@ -128,8 +159,16 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 			}
 		}
 	case *pluginjobv1.TcpProbeRequest:
+		requiresProbeSetting = true
+		if !settings.Enabled {
+			return report
+		}
 		value = pluginprobe.RunTCPProbe(ctx, p)
 	case *pluginjobv1.ExportReadRequest:
+		requiresProbeSetting = true
+		if !settings.Enabled {
+			return report
+		}
 		directory := settings.Exports[p.ExportName]
 		if directory == "" || len(settings.Exports) > 32 {
 			return report
@@ -139,7 +178,7 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 			return report
 		}
 	}
-	if !c.pluginProbeSettings().Enabled {
+	if requiresProbeSetting && !c.pluginProbeSettings().Enabled {
 		return report
 	}
 	if ctx.Err() != nil {
@@ -151,7 +190,7 @@ func (c *Client) executePolicyPluginJob(ctx context.Context, lease *pluginjobv1.
 		}
 		return report
 	}
-	if value == nil || !task.SetWireResult(report, value, true) {
+	if execErr != nil || value == nil || !task.SetWireResult(report, value, true) {
 		report.Outcome = pluginjobv1.JobOutcome_JOB_OUTCOME_FAILED
 		report.Error = pluginjobv1.JobError_JOB_ERROR_PROBE_FAILED
 		return report
