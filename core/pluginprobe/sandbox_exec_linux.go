@@ -48,8 +48,8 @@ const (
 	sandboxExecScratchAge              = 7 * 24 * time.Hour
 	sandboxExecRlimitFsize             = 64 << 20  // 64 MiB (accommodates MediaUnlockTest)
 	sandboxExecRlimitData              = 512 << 20 // 512 MiB data/heap cap (avoids breaking Go mmap reserve)
-	sandboxExecRlimitNofile            = 256
-	sandboxExecRlimitNproc             = 64
+	sandboxExecRlimitNofile            = 512
+	sandboxExecRlimitNproc             = 128
 	sandboxExecRlimitNprocShared       = 256
 	sandboxExecMinCPU                  = 10
 	sandboxExecDefaultCPU              = 60
@@ -57,6 +57,7 @@ const (
 	sandboxExecCPUEnv                  = "KOMARI_SANDBOX_CPU_SECS"
 	sandboxExecRunEgressMax            = 32 << 20  // 32 MiB per exec call
 	sandboxExecHourEgressMax           = 256 << 20 // 256 MiB rolling hourly budget per node
+	sandboxExecTunnelBytes             = sandboxExecRunEgressMax
 )
 
 var errEgressBudgetExceeded = errors.New("sandbox egress bandwidth budget exceeded")
@@ -597,6 +598,27 @@ func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command str
 	if err != nil {
 		return nil, err
 	}
+	if tnet, netErr := startSandboxTransparentNet(ctx, timeout); netErr == nil {
+		defer tnet.Close()
+		encoded, err := json.Marshal(sandboxExecInput{Command: command, TimeoutSeconds: timeoutSeconds})
+		if err != nil {
+			return nil, err
+		}
+		mounts := append(slicesClone(baseMounts), tnet.Mounts()...)
+		mounts = append(mounts,
+			"--ro-bind", caPath, "/ca.pem",
+			"--setenv", "SSL_CERT_FILE", "/ca.pem",
+			"--setenv", "CURL_CA_BUNDLE", "/ca.pem",
+			"--setenv", "REQUESTS_CA_BUNDLE", "/ca.pem",
+			"--setenv", "NODE_EXTRA_CA_CERTS", "/ca.pem",
+		)
+		output, err := runSandboxWithFilesAndNetNS(ctx, m, SandboxExecCommand, mounts, bytes.NewReader(encoded), maxSandboxExecWireBytes, nil, tnet.ns)
+		if err != nil {
+			return nil, err
+		}
+		return decodeSandboxExecOutput(output.buffer.Bytes())
+	}
+
 	broker, err := startSandboxEgressBroker(ctx, timeout)
 	if err != nil {
 		return nil, err
@@ -904,7 +926,9 @@ func ExecSandboxChild(command string) error {
 func preservedSandboxEnv(environ []string) []string {
 	var kept []string
 	for _, kv := range environ {
-		if strings.HasPrefix(kv, "IPQA_DIR=") || strings.HasPrefix(kv, "KOMARI_EXPORT_") {
+		if strings.HasPrefix(kv, "IPQA_DIR=") || strings.HasPrefix(kv, "KOMARI_EXPORT_") ||
+			strings.HasPrefix(kv, "SSL_CERT_FILE=") || strings.HasPrefix(kv, "CURL_CA_BUNDLE=") ||
+			strings.HasPrefix(kv, "REQUESTS_CA_BUNDLE=") || strings.HasPrefix(kv, "NODE_EXTRA_CA_CERTS=") {
 			kept = append(kept, kv)
 		}
 	}
@@ -1168,7 +1192,7 @@ func startSandboxEgressBroker(parent context.Context, timeout time.Duration) (*s
 	budget := &sandboxEgressBudget{runUsed: &atomic.Int64{}, hourly: &sandboxHourlyEgress}
 	broker := &sandboxEgressBroker{socketPath: path, nonce: nonce, stop: stop, close: cleanup, budget: budget}
 	go func() {
-		slots := make(chan struct{}, maxMediaUnlockTunnels)
+		slots := make(chan struct{}, maxSandboxEgressTunnels)
 		for {
 			conn, err := listener.AcceptUnix()
 			if err != nil {
@@ -1413,9 +1437,15 @@ func dialPublicEgress(parent context.Context, host string, port uint16, family b
 	if len(allowed) == 0 {
 		return nil, errors.New("no matching public address family")
 	}
+	dialNetwork := "tcp"
+	if family == 4 {
+		dialNetwork = "tcp4"
+	} else if family == 6 {
+		dialNetwork = "tcp6"
+	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	for _, addr := range allowed {
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(int(port))))
+		conn, err := dialer.DialContext(ctx, dialNetwork, net.JoinHostPort(addr.String(), strconv.Itoa(int(port))))
 		if err == nil {
 			return conn, nil
 		}
@@ -1485,10 +1515,14 @@ func copyWithBudget(dst io.Writer, src io.Reader, limit int64, budget *sandboxEg
 }
 
 func copyTunnelBuffered(client net.Conn, clientReader *bufio.Reader, upstream net.Conn, budget *sandboxEgressBudget) {
+	copySandboxTunnelBuffered(client, clientReader, upstream, budget, sandboxExecTunnelBytes)
+}
+
+func copySandboxTunnelBuffered(client net.Conn, clientReader *bufio.Reader, upstream net.Conn, budget *sandboxEgressBudget, limit int64) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := copyWithBudget(upstream, clientReader, maxMediaUnlockTunnelBytes, budget); err != nil {
+		if _, err := copyWithBudget(upstream, clientReader, limit, budget); err != nil {
 			_ = upstream.Close()
 			_ = client.Close()
 			return
@@ -1497,7 +1531,7 @@ func copyTunnelBuffered(client net.Conn, clientReader *bufio.Reader, upstream ne
 			_ = half.CloseWrite()
 		}
 	}()
-	if _, err := copyWithBudget(client, upstream, maxMediaUnlockTunnelBytes, budget); err != nil {
+	if _, err := copyWithBudget(client, upstream, limit, budget); err != nil {
 		_ = upstream.Close()
 		_ = client.Close()
 	} else if half, ok := client.(interface{ CloseWrite() error }); ok {
