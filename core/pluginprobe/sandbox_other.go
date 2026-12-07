@@ -46,6 +46,31 @@ type CapabilityFlags struct {
 	SupportsHostExec      bool
 }
 
+type CapabilitySnapshot struct {
+	Availability          pluginjobv1.Availability
+	SandboxDiagnostic     pluginjobv1.SandboxDiagnostic
+	SandboxDetail         string
+	Trust                 *hostops.Trust
+	Grants                []Grant
+	Supported             []pluginjob.TaskKey
+	TaskDiagnostics       []*pluginjobv1.TaskReadiness
+	Flags                 CapabilityFlags
+	SupportsPreparePlugin bool
+}
+
+func ProbeCapabilities(ctx context.Context, m *hostops.Manifest) CapabilitySnapshot {
+	availability, diag, detail, trust, grants, supported, taskDiags := AvailabilityWithDiagnostics(ctx, m)
+	return CapabilitySnapshot{
+		Availability:      availability,
+		SandboxDiagnostic: diag,
+		SandboxDetail:     detail,
+		Trust:             trust,
+		Grants:            grants,
+		Supported:         supported,
+		TaskDiagnostics:   taskDiags,
+	}
+}
+
 func SandboxEgressApproved(*hostops.Manifest) bool {
 	return false
 }

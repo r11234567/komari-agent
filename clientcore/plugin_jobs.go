@@ -240,28 +240,27 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 			result = errPluginCapabilitiesChanged
 		}
 	}()
-	availability, sandboxDiag, sandboxDetail, trust, grants, supported, taskDiags := pluginprobe.AvailabilityWithDiagnostics(ctx, manifest)
-	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
+	snap := pluginprobe.ProbeCapabilities(ctx, manifest)
+	if snap.Trust != nil && (snap.Trust.AgentID != c.agentIDValue() || snap.Trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
 	}
-	capFlags := pluginprobe.ReadCapabilityFlags(ctx, manifest)
 
 	challenge := make([]byte, 32)
 	rand.Read(challenge)
 	request := connect.NewRequest(&pluginjobv1.LeasePluginJobsRequest{
-		AgentId: c.agentIDValue(), Availability: availability, StreamChallenge: challenge,
+		AgentId: c.agentIDValue(), Availability: snap.Availability, StreamChallenge: challenge,
 		Versioned: &pluginjobv1.VersionedTaskCapabilities{},
 	})
 	if advertiseDiagnostics {
-		request.Msg.Versioned.SandboxDiagnostic = sandboxDiag
-		request.Msg.Versioned.SandboxDiagnosticDetail = sandboxDetail
-		request.Msg.Versioned.TaskDiagnostics = taskDiags
-		request.Msg.Versioned.SupportsPreparePlugin = pluginprobe.SupportsPreparePlugin(ctx, manifest)
-		request.Msg.Versioned.SandboxEgressApproved = capFlags.SandboxEgressApproved
-		request.Msg.Versioned.SupportsSandboxExec = capFlags.SupportsSandboxExec
-		request.Msg.Versioned.SupportsHostExec = capFlags.SupportsHostExec
+		request.Msg.Versioned.SandboxDiagnostic = snap.SandboxDiagnostic
+		request.Msg.Versioned.SandboxDiagnosticDetail = snap.SandboxDetail
+		request.Msg.Versioned.TaskDiagnostics = snap.TaskDiagnostics
+		request.Msg.Versioned.SupportsPreparePlugin = snap.SupportsPreparePlugin
+		request.Msg.Versioned.SandboxEgressApproved = snap.Flags.SandboxEgressApproved
+		request.Msg.Versioned.SupportsSandboxExec = snap.Flags.SupportsSandboxExec
+		request.Msg.Versioned.SupportsHostExec = snap.Flags.SupportsHostExec
 	}
-	for _, key := range supported {
+	for _, key := range snap.Supported {
 		task, known := pluginjob.ByKey(key)
 		if !known {
 			return errors.New("installed plugin probe has no registered wire schema")
@@ -271,11 +270,11 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 			request.Msg.SupportedTasks = append(request.Msg.SupportedTasks, task.ID)
 		}
 	}
-	for _, grant := range grants {
+	for _, grant := range snap.Grants {
 		if legacy := grant.Proto(false); legacy != nil {
 			request.Msg.Grants = append(request.Msg.Grants, legacy)
 		}
-		if advertiseDiagnostics || availability == pluginjobv1.Availability_AVAILABILITY_READY {
+		if advertiseDiagnostics || snap.Availability == pluginjobv1.Availability_AVAILABILITY_READY {
 			request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
 		}
 	}
@@ -285,7 +284,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		if !hasPanelKey {
 			diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED
 		} else {
-			keys := c.policyPluginTasks(settings, len(exports) != 0, capFlags)
+			keys := c.policyPluginTasks(settings, len(exports) != 0, snap.Flags)
 			if settings.Enabled {
 				request.Msg.Versioned.ExportNames = exports
 			}
@@ -307,7 +306,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		return err
 	}
 	defer stream.Close()
-	return c.receivePluginJobs(ctx, func() { cancel(nil) }, stream, request.Msg, trust, refresh)
+	return c.receivePluginJobs(ctx, func() { cancel(nil) }, stream, request.Msg, snap.Trust, refresh)
 }
 
 type pluginJobReceiver interface {

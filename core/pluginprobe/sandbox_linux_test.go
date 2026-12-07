@@ -3,6 +3,8 @@ package pluginprobe
 import (
 	"slices"
 	"testing"
+
+	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 )
 
 func TestSandboxBwrapArgsCapabilityDropInRootFallback(t *testing.T) {
@@ -26,5 +28,19 @@ func TestSandboxBwrapArgsCapabilityDropInRootFallback(t *testing.T) {
 	}
 	if slices.Contains(fallback, "CAP_SYS_ADMIN") || slices.Contains(fallback, "CAP_NET_ADMIN") {
 		t.Fatalf("rootFallback unexpectedly retained privileged cap in %v", fallback)
+	}
+}
+
+func TestProbeCapabilitiesMatchesLegacyHelpers(t *testing.T) {
+	snap := ProbeCapabilities(t.Context(), nil)
+	avail, _, _, _, _, _, _ := AvailabilityWithDiagnostics(t.Context(), nil)
+	if snap.Availability != avail {
+		t.Fatalf("ProbeCapabilities availability = %v, want %v", snap.Availability, avail)
+	}
+	if snap.Availability == pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED && snap.Flags.SupportsHostExec {
+		t.Fatal("root-required snapshot must not report host.exec support")
+	}
+	if snap.SupportsPreparePlugin {
+		t.Fatal("nil manifest must not report prepare-plugin support")
 	}
 }

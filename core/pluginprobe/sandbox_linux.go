@@ -68,6 +68,18 @@ type CapabilityFlags struct {
 	SupportsHostExec      bool
 }
 
+type CapabilitySnapshot struct {
+	Availability          pluginjobv1.Availability
+	SandboxDiagnostic     pluginjobv1.SandboxDiagnostic
+	SandboxDetail         string
+	Trust                 *hostops.Trust
+	Grants                []Grant
+	Supported             []pluginjob.TaskKey
+	TaskDiagnostics       []*pluginjobv1.TaskReadiness
+	Flags                 CapabilityFlags
+	SupportsPreparePlugin bool
+}
+
 func PolicyPath(m *hostops.Manifest) string {
 	return filepath.Join(filepath.Dir(m.HostPolicyFile), m.ServiceName+".plugin-jobs.json")
 }
@@ -207,22 +219,13 @@ func CheckSandbox(parent context.Context, m *hostops.Manifest) error {
 	return err
 }
 
-func SupportsPreparePlugin(parent context.Context, m *hostops.Manifest) bool {
-	if m == nil || hostops.TrustedPath(m.HostTool) != nil {
-		return false
+func readHostToolFeaturesRaw(parent context.Context, m *hostops.Manifest) ([]string, error) {
+	if m == nil {
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
+			cause:      errors.New("missing service manifest"),
+		}
 	}
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, m.HostTool, "version")
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
-	out, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	return slices.Contains(strings.Fields(string(out)), PluginPrepareFeature)
-}
-
-func hostToolFeatures(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return nil, &sandboxDiagnosticError{
 			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
@@ -234,8 +237,24 @@ func hostToolFeatures(parent context.Context, m *hostops.Manifest) ([]string, er
 	cmd := exec.CommandContext(ctx, m.HostTool, "version")
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	out, err := cmd.Output()
-	features := strings.Fields(string(out))
-	if err != nil || !slices.Contains(features, HostToolFeature) {
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+func validateHostToolFeatures(features []string, err error) ([]string, error) {
+	if err != nil {
+		var diagErr *sandboxDiagnosticError
+		if errors.As(err, &diagErr) {
+			return nil, err
+		}
+		return nil, &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_HOST_TOOL_OUTDATED,
+			cause:      errors.New("update the trusted komari-host tool before enabling plugin tasks"),
+		}
+	}
+	if !slices.Contains(features, HostToolFeature) {
 		return nil, &sandboxDiagnosticError{
 			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_HOST_TOOL_OUTDATED,
 			cause:      errors.New("update the trusted komari-host tool before enabling plugin tasks"),
@@ -244,22 +263,38 @@ func hostToolFeatures(parent context.Context, m *hostops.Manifest) ([]string, er
 	return features, nil
 }
 
+func SupportsPreparePlugin(parent context.Context, m *hostops.Manifest) bool {
+	features, err := readHostToolFeaturesRaw(parent, m)
+	return err == nil && slices.Contains(features, PluginPrepareFeature)
+}
+
+func hostToolFeatures(parent context.Context, m *hostops.Manifest) ([]string, error) {
+	return validateHostToolFeatures(readHostToolFeaturesRaw(parent, m))
+}
+
+func checkSandboxSelfCheck(parent context.Context, m *hostops.Manifest) error {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	p, err := runSandbox(ctx, m, CheckCommand, cpuMounts, nil, 4096)
+	if err != nil {
+		return err
+	}
+	if p.buffer.String() != "sandbox-ready\n" {
+		return &sandboxDiagnosticError{
+			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED,
+			cause:      errors.New("plugin sandbox self-check returned an invalid response"),
+		}
+	}
+	return nil
+}
+
 func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	features, err := hostToolFeatures(parent, m)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
-	defer cancel()
-	p, err := runSandbox(ctx, m, CheckCommand, cpuMounts, nil, 4096)
-	if err != nil {
+	if err := checkSandboxSelfCheck(parent, m); err != nil {
 		return nil, err
-	}
-	if p.buffer.String() != "sandbox-ready\n" {
-		return nil, &sandboxDiagnosticError{
-			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_CHECK_FAILED,
-			cause:      errors.New("plugin sandbox self-check returned an invalid response"),
-		}
 	}
 	return features, nil
 }
@@ -304,69 +339,98 @@ func SandboxEgressApproved(m *hostops.Manifest) bool {
 	return err == nil && policy.AllowSandboxEgress
 }
 
-func ReadCapabilityFlags(ctx context.Context, m *hostops.Manifest) CapabilityFlags {
-	var flags CapabilityFlags
-	if m != nil && os.Getuid() == 0 && os.Geteuid() == 0 {
-		if trust, err := HostTrust(m); err == nil {
-			if policy, err := ReadLocalPolicy(m, trust); err == nil {
-				flags.SandboxEgressApproved = policy.AllowSandboxEgress
-			}
-			if features, err := hostToolFeatures(ctx, m); err == nil {
-				flags.SupportsHostExec = slices.Contains(features, HostExecHostToolFeature)
-				if _, err := checkSandbox(ctx, m); err == nil {
-					flags.SupportsSandboxExec = slices.Contains(features, SandboxExecHostToolFeature)
-				}
-			}
+// ProbeCapabilities inspects local host trust, sandbox health, and task
+// capabilities in a single pass without repeating komari-host or bwrap probes.
+func ProbeCapabilities(ctx context.Context, m *hostops.Manifest) CapabilitySnapshot {
+	var rawFeatures []string
+	var rawFeaturesErr error
+	var featuresLoaded bool
+	loadRawFeatures := func() ([]string, error) {
+		if !featuresLoaded {
+			rawFeatures, rawFeaturesErr = readHostToolFeaturesRaw(ctx, m)
+			featuresLoaded = true
+		}
+		return rawFeatures, rawFeaturesErr
+	}
+	loadValidatedFeatures := func() ([]string, error) {
+		raw, err := loadRawFeatures()
+		return validateHostToolFeatures(raw, err)
+	}
+
+	var snap CapabilitySnapshot
+	if m != nil && hostops.TrustedPath(m.HostTool) == nil {
+		if raw, err := loadRawFeatures(); err == nil {
+			snap.SupportsPreparePlugin = slices.Contains(raw, PluginPrepareFeature)
 		}
 	}
-	if !flags.SupportsSandboxExec {
-		if CheckOfflineSandbox(ctx, m) == nil {
-			flags.SupportsSandboxExec = true
-		}
-	}
-	return flags
-}
 
-func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
-	availability, _, _, trust, grants, supported, _ := AvailabilityWithDiagnostics(ctx, m)
-	return availability, trust, grants, supported
-}
-
-func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, string, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
-		return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", nil, nil, nil, nil
+		snap.Availability = pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED
+		if checkUnprivilegedSandbox(ctx) == nil {
+			snap.Flags.SupportsSandboxExec = true
+		}
+		return snap
 	}
+
 	trust, err := HostTrust(m)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
+		snap.Availability = pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED
+		snap.SandboxDiagnostic = classifyHostSetupError(err)
+		snap.SandboxDetail = SanitizeDiagnosticDetail(err)
+		if checkUnprivilegedSandbox(ctx) == nil {
+			snap.Flags.SupportsSandboxExec = true
+		}
+		return snap
 	}
 	policy, err := ReadLocalPolicy(m, trust)
 	if err != nil {
-		return pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED, classifyHostSetupError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
+		snap.Availability = pluginjobv1.Availability_AVAILABILITY_HOST_SETUP_REQUIRED
+		snap.SandboxDiagnostic = classifyHostSetupError(err)
+		snap.SandboxDetail = SanitizeDiagnosticDetail(err)
+		if checkUnprivilegedSandbox(ctx) == nil {
+			snap.Flags.SupportsSandboxExec = true
+		}
+		return snap
 	}
-	features, err := checkSandbox(ctx, m)
-	if err != nil {
+	snap.Flags.SandboxEgressApproved = policy.AllowSandboxEgress
+
+	features, featErr := loadValidatedFeatures()
+	if featErr != nil {
+		if ctx.Err() == nil {
+			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, featErr)
+		}
+		snap.Availability = pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE
+		snap.SandboxDiagnostic = classifySandboxError(featErr)
+		snap.SandboxDetail = SanitizeDiagnosticDetail(featErr)
+		return snap
+	}
+	snap.Flags.SupportsHostExec = slices.Contains(features, HostExecHostToolFeature)
+
+	if err := checkSandboxSelfCheck(ctx, m); err != nil {
 		if ctx.Err() == nil {
 			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, err)
 		}
-		sandboxDiag := classifySandboxError(err)
-		sandboxDetail := SanitizeDiagnosticDetail(err)
+		snap.Availability = pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE
+		snap.SandboxDiagnostic = classifySandboxError(err)
+		snap.SandboxDetail = SanitizeDiagnosticDetail(err)
 		// host.exec runs unsandboxed on hosts that may lack bwrap; keep its support
 		// and SHA-256 grants visible without downgrading any sandboxed task.
-		hostFeatures, featErr := hostToolFeatures(ctx, m)
 		hostKey := pluginjob.TaskKey{Name: "host.exec", Version: 1}
-		if featErr == nil && slices.Contains(hostFeatures, HostExecHostToolFeature) {
-			grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool {
+		if snap.Flags.SupportsHostExec {
+			snap.Trust = trust
+			snap.Grants = slices.DeleteFunc(slices.Clone(policy.Grants), func(grant Grant) bool {
 				task, _ := grant.RegisteredTask()
 				return task.Key() != hostKey
 			})
-			diagnostics := []*pluginjobv1.TaskReadiness{
+			snap.Supported = []pluginjob.TaskKey{hostKey}
+			snap.TaskDiagnostics = []*pluginjobv1.TaskReadiness{
 				{Task: hostKey.Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY},
 			}
-			return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, sandboxDiag, sandboxDetail, trust, grants, []pluginjob.TaskKey{hostKey}, diagnostics
 		}
-		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, sandboxDiag, sandboxDetail, nil, nil, nil, nil
+		return snap
 	}
+
+	snap.Flags.SupportsSandboxExec = slices.Contains(features, SandboxExecHostToolFeature)
 	keys := make([]pluginjob.TaskKey, 0, len(runners))
 	for task := range runners {
 		if def, _ := pluginjob.ByKey(task); def.PolicyTask {
@@ -410,11 +474,30 @@ func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (plug
 			Task: task.Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY,
 		})
 	}
-	grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool {
+	grants := slices.DeleteFunc(slices.Clone(policy.Grants), func(grant Grant) bool {
 		task, _ := grant.RegisteredTask()
 		return !slices.Contains(supported, task.Key())
 	})
-	return pluginjobv1.Availability_AVAILABILITY_READY, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "", trust, grants, supported, diagnostics
+	snap.Availability = pluginjobv1.Availability_AVAILABILITY_READY
+	snap.Trust = trust
+	snap.Grants = grants
+	snap.Supported = supported
+	snap.TaskDiagnostics = diagnostics
+	return snap
+}
+
+func ReadCapabilityFlags(ctx context.Context, m *hostops.Manifest) CapabilityFlags {
+	return ProbeCapabilities(ctx, m).Flags
+}
+
+func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
+	snap := ProbeCapabilities(ctx, m)
+	return snap.Availability, snap.Trust, snap.Grants, snap.Supported
+}
+
+func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, pluginjobv1.SandboxDiagnostic, string, *hostops.Trust, []Grant, []pluginjob.TaskKey, []*pluginjobv1.TaskReadiness) {
+	snap := ProbeCapabilities(ctx, m)
+	return snap.Availability, snap.SandboxDiagnostic, snap.SandboxDetail, snap.Trust, snap.Grants, snap.Supported, snap.TaskDiagnostics
 }
 
 type limitedBuffer struct {

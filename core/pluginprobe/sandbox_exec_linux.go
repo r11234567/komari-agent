@@ -19,12 +19,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
@@ -34,9 +36,15 @@ import (
 )
 
 const (
+	SandboxExecChildFlag = "--sandbox-exec-child"
+
 	defaultSandboxExecTimeout = 30 * time.Second
 	maxSandboxExecWireBytes   = 512 << 10
 	sandboxExecTmpfsLimit     = "33554432" // 32 MiB
+	sandboxExecRlimitFsize    = 16 << 20   // 16 MiB
+	sandboxExecRlimitAS       = 512 << 20  // 512 MiB
+	sandboxExecRlimitNofile   = 256
+	sandboxExecRlimitNproc    = 64
 )
 
 type sandboxExecInput struct {
@@ -50,6 +58,7 @@ type sandboxExecProbeOutput struct {
 	Stdout    string `json:"stdout"`
 	Stderr    string `json:"stderr"`
 	Truncated bool   `json:"truncated"`
+	TimedOut  bool   `json:"timed_out,omitempty"`
 }
 
 // execOutputCapture bounds combined stdout+stderr to pluginjob.MaxExecOutputBytes.
@@ -202,6 +211,10 @@ func CheckOfflineSandbox(parent context.Context, m *hostops.Manifest) error {
 		}
 		return nil
 	}
+	return checkUnprivilegedSandbox(parent)
+}
+
+func checkUnprivilegedSandbox(parent context.Context) error {
 	bwrapPath, err := trustedBwrapPath()
 	if err != nil {
 		return err
@@ -235,9 +248,43 @@ func slicesContains(list []string, target string) bool {
 	return false
 }
 
-func RunSandboxExec(parent context.Context, m *hostops.Manifest, req *pluginjobv1.SandboxExecRequest, allowNetwork bool) (*pluginjobv1.SandboxExecResult, error) {
+func sandboxExportMounts(names []string, exports map[string]string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if len(names) > pluginjob.MaxExecExportNames {
+		return nil, errors.New("too many requested exports")
+	}
+	seen := make(map[string]struct{}, len(names))
+	mounts := []string{"--dir", "/exports"}
+	for _, name := range names {
+		if !pluginjob.ValidExportName(name) {
+			return nil, fmt.Errorf("invalid export name %q", name)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate export name %q", name)
+		}
+		seen[name] = struct{}{}
+		dir := exports[name]
+		if dir == "" {
+			return nil, fmt.Errorf("export %q is not configured", name)
+		}
+		root, err := OpenProbeExport(dir)
+		if err != nil {
+			return nil, fmt.Errorf("export %q is unavailable: %w", name, err)
+		}
+		root.Close()
+		mounts = append(mounts, "--ro-bind", filepath.Clean(dir), "/exports/"+name)
+	}
+	return mounts, nil
+}
+
+func RunSandboxExec(parent context.Context, m *hostops.Manifest, req *pluginjobv1.SandboxExecRequest, allowNetwork bool, exports map[string]string) (*pluginjobv1.SandboxExecResult, error) {
 	if req == nil || strings.TrimSpace(req.Command) == "" {
 		return nil, errors.New("sandbox command is required")
+	}
+	if !allowNetwork && len(req.ExportNames) > 0 {
+		return nil, errors.New("offline sandbox does not permit host exports")
 	}
 	timeout := defaultSandboxExecTimeout
 	if req.TimeoutSeconds > 0 {
@@ -251,12 +298,16 @@ func RunSandboxExec(parent context.Context, m *hostops.Manifest, req *pluginjobv
 		if m == nil || os.Geteuid() != 0 {
 			return nil, errors.New("networked sandbox execution requires a root-managed Agent")
 		}
-		return runSandboxExecNetwork(ctx, m, req.Command, uint32(timeout.Seconds()))
+		exportMounts, err := sandboxExportMounts(req.ExportNames, exports)
+		if err != nil {
+			return nil, err
+		}
+		return runSandboxExecNetwork(ctx, m, req.Command, uint32(timeout.Seconds()), timeout, exportMounts)
 	}
 	if os.Geteuid() == 0 && m != nil && hostops.TrustedPath(m.HostTool) == nil {
 		return runSandboxExecHostTool(ctx, m, req.Command, uint32(timeout.Seconds()))
 	}
-	return runSandboxExecUnprivileged(ctx, req.Command, timeout)
+	return runSandboxExecUnprivileged(ctx, parent, req.Command, timeout)
 }
 
 func runSandboxExecHostTool(ctx context.Context, m *hostops.Manifest, command string, timeoutSeconds uint32) (*pluginjobv1.SandboxExecResult, error) {
@@ -271,13 +322,13 @@ func runSandboxExecHostTool(ctx context.Context, m *hostops.Manifest, command st
 	return decodeSandboxExecOutput(output.buffer.Bytes())
 }
 
-func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command string, timeoutSeconds uint32) (*pluginjobv1.SandboxExecResult, error) {
+func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command string, timeoutSeconds uint32, timeout time.Duration, exportMounts []string) (*pluginjobv1.SandboxExecResult, error) {
 	ca, err := mediaUnlockCA()
 	if err != nil {
 		return nil, err
 	}
 	defer ca.Close()
-	broker, err := startSandboxEgressBroker(ctx)
+	broker, err := startSandboxEgressBroker(ctx, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +338,7 @@ func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command str
 		return nil, err
 	}
 	mounts := sandboxExecMounts()
+	mounts = append(mounts, exportMounts...)
 	mounts = append(mounts,
 		"--ro-bind-fd", "4", "/ca.pem",
 		"--ro-bind-fd", "5", "/egress.sock",
@@ -302,43 +354,60 @@ func runSandboxExecNetwork(ctx context.Context, m *hostops.Manifest, command str
 	return decodeSandboxExecOutput(output.buffer.Bytes())
 }
 
-func runSandboxExecUnprivileged(parent context.Context, command string, timeout time.Duration) (*pluginjobv1.SandboxExecResult, error) {
+func runSandboxExecUnprivileged(outerCtx, parent context.Context, command string, timeout time.Duration) (*pluginjobv1.SandboxExecResult, error) {
 	bwrapPath, err := trustedBwrapPath()
 	if err != nil {
 		return nil, err
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("resolve executable for sandbox child: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
 	}
 	filter, err := sandboxFilter()
 	if err != nil {
 		return nil, err
 	}
 	defer filter.Close()
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(outerCtx, timeout)
 	defer cancel()
 
 	args := []string{
 		"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
 		"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
 		"--chdir", "/",
+		"--ro-bind", exePath, "/probe",
 	}
 	args = append(args, sandboxExecMounts()...)
-	args = append(args, "--remount-ro", "/", "--", "/bin/sh", "-c",
-		`ulimit -f 32768 -c 0 -u 64 2>/dev/null || true; exec /bin/sh -c "$1"`,
-		"komari-sandbox", command)
+	args = append(args, "--remount-ro", "/", "--", "/probe", SandboxExecChildFlag, command)
 
 	cmd := exec.CommandContext(ctx, bwrapPath, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.ExtraFiles = []*os.File{filter}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
 	cmd.WaitDelay = time.Second
 	capture := newExecOutputCapture(pluginjob.MaxExecOutputBytes)
 	cmd.Stdout = capture.stdoutWriter()
 	cmd.Stderr = capture.stderrWriter()
 
 	runErr := cmd.Run()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if errors.Is(parent.Err(), context.Canceled) {
+		return nil, parent.Err()
 	}
 	exitCode := int32(0)
-	if runErr != nil {
+	timedOut := false
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		exitCode = 124
+		timedOut = true
+	} else if runErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) {
 			return nil, runErr
@@ -356,6 +425,7 @@ func runSandboxExecUnprivileged(parent context.Context, command string, timeout 
 		Stdout:     stdout,
 		Stderr:     stderr,
 		Truncated:  truncated,
+		TimedOut:   timedOut,
 	}, nil
 }
 
@@ -387,7 +457,74 @@ func decodeSandboxExecOutput(data []byte) (*pluginjobv1.SandboxExecResult, error
 		Stdout:     stdout,
 		Stderr:     stderr,
 		Truncated:  truncated,
+		TimedOut:   parsed.TimedOut,
 	}, nil
+}
+
+func setClampedRlimit(resource int, limit uint64) error {
+	var cur unix.Rlimit
+	if err := unix.Getrlimit(resource, &cur); err != nil {
+		return err
+	}
+	if cur.Max != unix.RLIM_INFINITY && cur.Max < limit {
+		limit = cur.Max
+	}
+	return unix.Setrlimit(resource, &unix.Rlimit{Cur: limit, Max: limit})
+}
+
+// ExecSandboxChild enforces kernel resource limits via setrlimit and immediately
+// replaces the process image with /bin/sh -c <command> via SYS_EXECVE.
+func ExecSandboxChild(command string) error {
+	if strings.TrimSpace(command) == "" || len(command) > pluginjob.MaxExecCommandBytes || strings.ContainsRune(command, '\x00') {
+		return errors.New("invalid sandbox command")
+	}
+	runtime.LockOSThread()
+	pathPtr, err := syscall.BytePtrFromString("/bin/sh")
+	if err != nil {
+		return err
+	}
+	argvPtrs, err := syscall.SlicePtrFromStrings([]string{"/bin/sh", "-c", command})
+	if err != nil {
+		return err
+	}
+	envPtrs, err := syscall.SlicePtrFromStrings(os.Environ())
+	if err != nil {
+		return err
+	}
+	if err := setClampedRlimit(unix.RLIMIT_FSIZE, sandboxExecRlimitFsize); err != nil {
+		return fmt.Errorf("set RLIMIT_FSIZE: %w", err)
+	}
+	if err := setClampedRlimit(unix.RLIMIT_CORE, 0); err != nil {
+		return fmt.Errorf("set RLIMIT_CORE: %w", err)
+	}
+	if err := setClampedRlimit(unix.RLIMIT_NOFILE, sandboxExecRlimitNofile); err != nil {
+		return fmt.Errorf("set RLIMIT_NOFILE: %w", err)
+	}
+	if err := setClampedRlimit(unix.RLIMIT_NPROC, sandboxExecRlimitNproc); err != nil {
+		return fmt.Errorf("set RLIMIT_NPROC: %w", err)
+	}
+	var asCur unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_AS, &asCur); err != nil {
+		return fmt.Errorf("get RLIMIT_AS: %w", err)
+	}
+	asLimit := uint64(sandboxExecRlimitAS)
+	if asCur.Max != unix.RLIM_INFINITY && asCur.Max < asLimit {
+		asLimit = asCur.Max
+	}
+	nextAS := unix.Rlimit{Cur: asLimit, Max: asLimit}
+	if err := unix.Setrlimit(unix.RLIMIT_AS, &nextAS); err != nil {
+		return fmt.Errorf("set RLIMIT_AS: %w", err)
+	}
+	_, _, errno := unix.RawSyscall(
+		unix.SYS_EXECVE,
+		uintptr(unsafe.Pointer(pathPtr)),
+		uintptr(unsafe.Pointer(&argvPtrs[0])),
+		uintptr(unsafe.Pointer(&envPtrs[0])),
+	)
+	runtime.KeepAlive(pathPtr)
+	runtime.KeepAlive(argvPtrs)
+	runtime.KeepAlive(envPtrs)
+	return errno
 }
 
 func probeSandboxExec(out io.Writer, allowNetwork bool) error {
@@ -427,9 +564,7 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
-		`ulimit -f 32768 -c 0 -u 64 2>/dev/null || true; exec /bin/sh -c "$1"`,
-		"komari-sandbox", input.Command)
+	cmd := exec.CommandContext(ctx, "/probe", SandboxExecChildFlag, input.Command)
 	cmd.Dir = "/tmp"
 	cmd.Env = append([]string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -442,6 +577,13 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 		"REQUESTS_CA_BUNDLE=/ca.pem",
 		"NODE_EXTRA_CA_CERTS=/ca.pem",
 	}, proxyEnv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
 	cmd.WaitDelay = time.Second
 
 	capture := newExecOutputCapture(pluginjob.MaxExecOutputBytes)
@@ -450,8 +592,10 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 
 	err := cmd.Run()
 	exitCode := int32(0)
-	if ctx.Err() != nil {
+	timedOut := false
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		exitCode = 124
+		timedOut = true
 	} else if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
@@ -469,6 +613,7 @@ func probeSandboxExec(out io.Writer, allowNetwork bool) error {
 		Stdout:    stdout,
 		Stderr:    stderr,
 		Truncated: truncated,
+		TimedOut:  timedOut,
 	})
 }
 
@@ -485,7 +630,11 @@ func (b *sandboxEgressBroker) Close() {
 	b.close()
 }
 
-func startSandboxEgressBroker(parent context.Context) (*sandboxEgressBroker, error) {
+func startSandboxEgressBroker(parent context.Context, timeout time.Duration) (*sandboxEgressBroker, error) {
+	if timeout <= 0 {
+		timeout = defaultSandboxExecTimeout
+	}
+	connDeadline := timeout + 5*time.Second
 	dir, err := os.MkdirTemp("/run", "komari-egress-")
 	if err != nil {
 		return nil, err
@@ -543,7 +692,7 @@ func startSandboxEgressBroker(parent context.Context) (*sandboxEgressBroker, err
 					if _, err := io.ReadFull(conn, key); err != nil || subtle.ConstantTimeCompare(key, []byte(nonce)) != 1 {
 						return
 					}
-					serveSandboxEgressConn(ctx, conn)
+					serveSandboxEgressConn(ctx, conn, connDeadline)
 				}()
 			default:
 				_ = conn.Close()
@@ -553,8 +702,8 @@ func startSandboxEgressBroker(parent context.Context) (*sandboxEgressBroker, err
 	return broker, nil
 }
 
-func serveSandboxEgressConn(ctx context.Context, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(45 * time.Second))
+func serveSandboxEgressConn(ctx context.Context, conn net.Conn, connDeadline time.Duration) {
+	_ = conn.SetDeadline(time.Now().Add(connDeadline))
 	br := bufio.NewReaderSize(conn, 8192)
 	peek, err := br.Peek(1)
 	if err != nil {
@@ -671,14 +820,11 @@ func serveSandboxHTTPProxy(ctx context.Context, conn net.Conn, br *bufio.Reader)
 		return
 	}
 
-	if !req.URL.IsAbs() || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+	if !req.URL.IsAbs() || req.URL.Scheme != "http" {
 		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
 		return
 	}
 	port := uint16(80)
-	if req.URL.Scheme == "https" {
-		port = 443
-	}
 	if p := req.URL.Port(); p != "" {
 		parsed, err := strconv.ParseUint(p, 10, 16)
 		if err != nil || parsed == 0 {

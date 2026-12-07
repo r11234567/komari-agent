@@ -20,6 +20,9 @@ func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|prepare-plugin|import-evidence")
 	}
+	if len(args) == 2 && args[0] == pluginprobe.SandboxExecChildFlag {
+		return pluginprobe.ExecSandboxChild(args[1])
+	}
 	if len(args) == 2 && args[0] == pluginprobe.SandboxDropNobodyFlag && pluginprobe.IsSandboxCommand(args[1]) {
 		return pluginprobe.SandboxProbeAsNobody(out, args[1])
 	}

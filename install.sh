@@ -865,11 +865,13 @@ if [ "$init_system" = systemd ]; then
             [ -s /etc/ssl/ca-bundle.pem ]
     }
     has_system_ca_bundle || missing_packages+=(ca-certificates)
+    apt_updated=false
     if [ "${#missing_packages[@]}" -gt 0 ]; then
         mapfile -t missing_packages < <(printf '%s\n' "${missing_packages[@]}" | sort -u)
         log_info "Installing host prerequisites in one package-manager transaction: ${missing_packages[*]}"
         if command -v apt-get >/dev/null 2>&1; then
             apt-get update
+            apt_updated=true
             apt-get install -y --no-install-recommends "${missing_packages[@]}"
         elif command -v dnf >/dev/null 2>&1; then
             for i in "${!missing_packages[@]}"; do
@@ -891,6 +893,10 @@ if [ "$init_system" = systemd ]; then
             done
             pacman -S --noconfirm --needed "${missing_packages[@]}"
         elif command -v apk >/dev/null 2>&1; then
+            if [ "$metrics_only" != true ] && [ ! -x /usr/bin/pamtester ]; then
+                log_error "Alpine Linux does not package pamtester; install with --install-metrics-only or provide /usr/bin/pamtester before installing the full Agent."
+                exit 1
+            fi
             for i in "${!missing_packages[@]}"; do
                 case "${missing_packages[$i]}" in
                     passwd) missing_packages[$i]=shadow ;;
@@ -926,6 +932,10 @@ if [ "$init_system" = systemd ]; then
         if [ "$bwrap_ok" != true ]; then
             log_info "Installing Bubblewrap (bwrap) for plugin sandboxes..."
             if command -v apt-get >/dev/null 2>&1; then
+                if [ "$apt_updated" != true ]; then
+                    apt-get update || true
+                    apt_updated=true
+                fi
                 if apt-get install -y --no-install-recommends bubblewrap; then pkg_ok=true; fi
             elif command -v dnf >/dev/null 2>&1; then
                 if dnf install -y bubblewrap; then pkg_ok=true; fi
@@ -973,7 +983,9 @@ APPARMOR_BWRAP
             fi
         fi
     }
-    ensure_plugin_sandbox_prereqs
+    if [ "$metrics_only" != true ]; then
+        ensure_plugin_sandbox_prereqs
+    fi
     # Serialize installer invocations; host commands retain their own independent lock.
     # /run/lock is normally shared and writable. Do not chmod it or require
     # exclusive root ownership of the distribution's shared lock directory.
