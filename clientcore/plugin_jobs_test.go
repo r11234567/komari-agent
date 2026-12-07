@@ -447,3 +447,63 @@ func TestCurrentHostManifestDoesNotReturnStaleManifestWithPath(t *testing.T) {
 		t.Fatalf("expected in-memory manifest stub fallback without path, got %#v", got)
 	}
 }
+
+func TestPolicyPluginTasksAdvertisesTier0AndGatedTier1(t *testing.T) {
+	c := &Client{}
+	offlineOnly := c.policyPluginTasks(pluginProbeSettings{Enabled: false}, false, pluginprobe.CapabilityFlags{
+		SupportsSandboxExec:   true,
+		SandboxEgressApproved: false,
+	})
+	if !slicesContainsTask(offlineOnly, "sandbox.exec") {
+		t.Fatalf("expected sandbox.exec advertised without EnablePluginProbes, got %v", offlineOnly)
+	}
+	if slicesContainsTask(offlineOnly, "sandbox.execNet") {
+		t.Fatalf("sandbox.execNet must not be advertised without node egress approval, got %v", offlineOnly)
+	}
+	if slicesContainsTask(offlineOnly, "http.probe") || slicesContainsTask(offlineOnly, "tcp.probe") {
+		t.Fatalf("http/tcp probes must stay gated by EnablePluginProbes, got %v", offlineOnly)
+	}
+
+	egressEnabled := c.policyPluginTasks(pluginProbeSettings{Enabled: false}, false, pluginprobe.CapabilityFlags{
+		SupportsSandboxExec:   true,
+		SandboxEgressApproved: true,
+	})
+	if !slicesContainsTask(egressEnabled, "sandbox.exec") || !slicesContainsTask(egressEnabled, "sandbox.execNet") {
+		t.Fatalf("expected sandbox.exec and sandbox.execNet advertised when egress approved, got %v", egressEnabled)
+	}
+}
+
+func TestExecutePolicyPluginJobDeniesSandboxNetWithoutNodeApproval(t *testing.T) {
+	task, ok := pluginjob.ByName("sandbox.execNet")
+	if !ok {
+		t.Fatal("sandbox.execNet task missing")
+	}
+	lease := &pluginjobv1.PluginLease{
+		AgentId: "node-a",
+		JobId:   uuid.NewString(),
+		LeaseId: uuid.NewString(),
+		Grant: &pluginjobv1.PluginGrant{
+			PluginId:      "generic-v1",
+			PackageSha256: strings.Repeat("a", 64),
+			TaskRef:       task.Key().Ref(),
+		},
+	}
+	if err := task.DecodeParameters(lease, []byte(`{"command":"curl https://example.com","networkMode":"SANDBOX_NETWORK_MODE_EGRESS"}`)); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{}
+	report := c.executePolicyPluginJob(t.Context(), lease, task)
+	if report.Outcome != pluginjobv1.JobOutcome_JOB_OUTCOME_DENIED ||
+		report.Error != pluginjobv1.JobError_JOB_ERROR_LOCAL_APPROVAL_REQUIRED {
+		t.Fatalf("expected local approval denial for sandbox.execNet without host policy, got %v / %v", report.Outcome, report.Error)
+	}
+}
+
+func slicesContainsTask(tasks []pluginjob.TaskKey, name string) bool {
+	for _, task := range tasks {
+		if task.Name == name {
+			return true
+		}
+	}
+	return false
+}

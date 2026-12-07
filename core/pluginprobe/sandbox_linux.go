@@ -56,9 +56,16 @@ func trustedBwrapPath() (string, error) {
 }
 
 type LocalPolicy struct {
-	AgentID string  `json:"agent_id"`
-	Service string  `json:"service_id"`
-	Grants  []Grant `json:"grants"`
+	AgentID            string  `json:"agent_id"`
+	Service            string  `json:"service_id"`
+	AllowSandboxEgress bool    `json:"allow_sandbox_egress,omitempty"`
+	Grants             []Grant `json:"grants"`
+}
+
+type CapabilityFlags struct {
+	SandboxEgressApproved bool
+	SupportsSandboxExec   bool
+	SupportsHostExec      bool
 }
 
 func PolicyPath(m *hostops.Manifest) string {
@@ -215,7 +222,7 @@ func SupportsPreparePlugin(parent context.Context, m *hostops.Manifest) bool {
 	return slices.Contains(strings.Fields(string(out)), PluginPrepareFeature)
 }
 
-func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
+func hostToolFeatures(parent context.Context, m *hostops.Manifest) ([]string, error) {
 	if err := hostops.TrustedPath(m.HostTool); err != nil {
 		return nil, &sandboxDiagnosticError{
 			diagnostic: pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNTRUSTED_PATH,
@@ -234,6 +241,16 @@ func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error)
 			cause:      errors.New("update the trusted komari-host tool before enabling plugin tasks"),
 		}
 	}
+	return features, nil
+}
+
+func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error) {
+	features, err := hostToolFeatures(parent, m)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
 	p, err := runSandbox(ctx, m, CheckCommand, cpuMounts, nil, 4096)
 	if err != nil {
 		return nil, err
@@ -248,6 +265,19 @@ func checkSandbox(parent context.Context, m *hostops.Manifest) ([]string, error)
 }
 
 func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.TaskKey) error {
+	if task.Name == "host.exec" && task.Version == 1 {
+		if _, err := HostTrust(m); err != nil {
+			return err
+		}
+		features, err := hostToolFeatures(ctx, m)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(features, HostExecHostToolFeature) {
+			return errors.New("the trusted komari-host tool does not support host.exec")
+		}
+		return nil
+	}
 	features, err := checkSandbox(ctx, m)
 	if err != nil {
 		return err
@@ -260,6 +290,41 @@ func CheckTaskSandbox(ctx context.Context, m *hostops.Manifest, task pluginjob.T
 		return check(ctx, m)
 	}
 	return nil
+}
+
+func SandboxEgressApproved(m *hostops.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	trust, err := HostTrust(m)
+	if err != nil {
+		return false
+	}
+	policy, err := ReadLocalPolicy(m, trust)
+	return err == nil && policy.AllowSandboxEgress
+}
+
+func ReadCapabilityFlags(ctx context.Context, m *hostops.Manifest) CapabilityFlags {
+	var flags CapabilityFlags
+	if m != nil && os.Getuid() == 0 && os.Geteuid() == 0 {
+		if trust, err := HostTrust(m); err == nil {
+			if policy, err := ReadLocalPolicy(m, trust); err == nil {
+				flags.SandboxEgressApproved = policy.AllowSandboxEgress
+			}
+			if features, err := hostToolFeatures(ctx, m); err == nil {
+				flags.SupportsHostExec = slices.Contains(features, HostExecHostToolFeature)
+				if _, err := checkSandbox(ctx, m); err == nil {
+					flags.SupportsSandboxExec = slices.Contains(features, SandboxExecHostToolFeature)
+				}
+			}
+		}
+	}
+	if !flags.SupportsSandboxExec {
+		if CheckOfflineSandbox(ctx, m) == nil {
+			flags.SupportsSandboxExec = true
+		}
+	}
+	return flags
 }
 
 func Availability(ctx context.Context, m *hostops.Manifest) (pluginjobv1.Availability, *hostops.Trust, []Grant, []pluginjob.TaskKey) {
@@ -284,10 +349,29 @@ func AvailabilityWithDiagnostics(ctx context.Context, m *hostops.Manifest) (plug
 		if ctx.Err() == nil {
 			log.Printf("Agent plugin sandbox self-check failed for %s: %v", m.ServiceName, err)
 		}
-		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, classifySandboxError(err), SanitizeDiagnosticDetail(err), nil, nil, nil, nil
+		sandboxDiag := classifySandboxError(err)
+		sandboxDetail := SanitizeDiagnosticDetail(err)
+		// host.exec runs unsandboxed on hosts that may lack bwrap; keep its support
+		// and SHA-256 grants visible without downgrading any sandboxed task.
+		hostFeatures, featErr := hostToolFeatures(ctx, m)
+		hostKey := pluginjob.TaskKey{Name: "host.exec", Version: 1}
+		if featErr == nil && slices.Contains(hostFeatures, HostExecHostToolFeature) {
+			grants := slices.DeleteFunc(policy.Grants, func(grant Grant) bool {
+				task, _ := grant.RegisteredTask()
+				return task.Key() != hostKey
+			})
+			diagnostics := []*pluginjobv1.TaskReadiness{
+				{Task: hostKey.Ref(), Diagnostic: pluginjobv1.TaskDiagnostic_TASK_DIAGNOSTIC_READY},
+			}
+			return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, sandboxDiag, sandboxDetail, trust, grants, []pluginjob.TaskKey{hostKey}, diagnostics
+		}
+		return pluginjobv1.Availability_AVAILABILITY_SANDBOX_UNAVAILABLE, sandboxDiag, sandboxDetail, nil, nil, nil, nil
 	}
 	keys := make([]pluginjob.TaskKey, 0, len(runners))
 	for task := range runners {
+		if def, _ := pluginjob.ByKey(task); def.PolicyTask {
+			continue
+		}
 		keys = append(keys, task)
 	}
 	slices.SortFunc(keys, func(a, b pluginjob.TaskKey) int {
@@ -456,6 +540,7 @@ var runners = map[pluginjob.TaskKey]taskRunner{
 	}, probe: probeIPQA},
 	{Name: "ipqa.readArchive", Version: 1}:  {run: runIPQAArchive, probe: probeIPQAArchive, check: checkIPQAArchive},
 	{Name: "mediaUnlock.probe", Version: 1}: {run: runMediaUnlock, probe: probeMediaUnlock, check: checkMediaUnlock},
+	{Name: "host.exec", Version: 1}:         {run: runHostExec},
 }
 
 func RunTask(ctx context.Context, m *hostops.Manifest, lease *pluginjobv1.PluginLease) (proto.Message, error) {
@@ -587,9 +672,15 @@ func SandboxProbe(out io.Writer, action string) error {
 		return err
 	}
 	for task, runner := range runners {
-		if sandboxSpecs[task].command == action {
+		if sandboxSpecs[task].command == action && runner.probe != nil {
 			return runner.probe(out)
 		}
+	}
+	if action == SandboxExecCommand {
+		return probeSandboxExec(out, false)
+	}
+	if action == SandboxExecNetCommand {
+		return probeSandboxExec(out, true)
 	}
 	return errors.New("unknown sandbox probe command")
 }

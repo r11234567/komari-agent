@@ -162,7 +162,7 @@ func (c *Client) pluginJobStream(parent context.Context) error {
 	if rejectsPluginCapabilities(err) {
 		err = c.pluginJobStreamWithProbes(parent, true, false)
 	}
-	if rejectsPluginCapabilities(err) && c.pluginProbeSettings().Enabled {
+	if rejectsPluginCapabilities(err) {
 		return c.pluginJobStreamWithProbes(parent, false, false)
 	}
 	return err
@@ -244,6 +244,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 	if trust != nil && (trust.AgentID != c.agentIDValue() || trust.Endpoint != c.endpoint) {
 		return errors.New("plugin stream identity differs from protected host trust")
 	}
+	capFlags := pluginprobe.ReadCapabilityFlags(ctx, manifest)
 
 	challenge := make([]byte, 32)
 	rand.Read(challenge)
@@ -256,6 +257,9 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		request.Msg.Versioned.SandboxDiagnosticDetail = sandboxDetail
 		request.Msg.Versioned.TaskDiagnostics = taskDiags
 		request.Msg.Versioned.SupportsPreparePlugin = pluginprobe.SupportsPreparePlugin(ctx, manifest)
+		request.Msg.Versioned.SandboxEgressApproved = capFlags.SandboxEgressApproved
+		request.Msg.Versioned.SupportsSandboxExec = capFlags.SupportsSandboxExec
+		request.Msg.Versioned.SupportsHostExec = capFlags.SupportsHostExec
 	}
 	for _, key := range supported {
 		task, known := pluginjob.ByKey(key)
@@ -271,20 +275,25 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		if legacy := grant.Proto(false); legacy != nil {
 			request.Msg.Grants = append(request.Msg.Grants, legacy)
 		}
-		request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
+		if advertiseDiagnostics || availability == pluginjobv1.Availability_AVAILABILITY_READY {
+			request.Msg.Versioned.Grants = append(request.Msg.Versioned.Grants, grant.Proto(true))
+		}
 	}
 	if advertiseProbes {
 		_, hasPanelKey := c.pluginProbeIdentity()
 		diagnostic := pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_ENABLED
-		switch {
-		case !settings.Enabled:
-			diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED
-		case !hasPanelKey:
+		if !hasPanelKey {
 			diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_PANEL_KEY_REQUIRED
-		default:
-			request.Msg.Versioned.ExportNames = exports
-			for _, key := range c.policyPluginTasks(len(exports) != 0) {
+		} else {
+			keys := c.policyPluginTasks(settings, len(exports) != 0, capFlags)
+			if settings.Enabled {
+				request.Msg.Versioned.ExportNames = exports
+			}
+			for _, key := range keys {
 				request.Msg.Versioned.PolicyTasks = append(request.Msg.Versioned.PolicyTasks, key.Ref())
+			}
+			if len(keys) == 0 && !settings.Enabled {
+				diagnostic = pluginjobv1.ProbePolicyState_PROBE_POLICY_STATE_DISABLED
 			}
 		}
 		if advertiseDiagnostics {

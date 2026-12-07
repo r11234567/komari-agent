@@ -128,6 +128,70 @@ func setupPluginSandbox(args []string, out io.Writer) error {
 	return err
 }
 
+func authorizeSandboxEgress(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("authorize-sandbox-egress", flag.ContinueOnError)
+	flags.SetOutput(out)
+	path := flags.String("manifest", "", "protected systemd manifest")
+	revoke := flags.Bool("revoke", false, "revoke node-wide sandboxed network egress")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *path == "" {
+		return errors.New("provide --manifest from a direct SSH session")
+	}
+	m, err := hostops.ReadManifest(*path)
+	if err != nil {
+		return err
+	}
+	trust, err := pluginprobe.HostTrust(m)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "Agent %s · sandbox network egress · revoke=%t\n", trust.AgentID, *revoke); err != nil {
+		return err
+	}
+	if _, _, err := authenticateOperator(m); err != nil {
+		return err
+	}
+	unlock, err := acquireHostLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m, err = hostops.ReadManifest(*path)
+	if err != nil {
+		return err
+	}
+	currentTrust, err := pluginprobe.HostTrust(m)
+	if err != nil {
+		return err
+	}
+	if currentTrust.AgentID != trust.AgentID || currentTrust.ServiceID != trust.ServiceID {
+		return errors.New("Agent identity changed during approval")
+	}
+	policy, err := pluginprobe.ReadLocalPolicy(m, currentTrust)
+	if err != nil {
+		return err
+	}
+	if !*revoke {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := ensurePluginSandboxReady(ctx, m, out); err != nil {
+			return err
+		}
+	}
+	policy.AllowSandboxEgress = !*revoke
+	if err := hostops.WriteJSON(pluginprobe.PolicyPath(m), policy, 0600); err != nil {
+		return err
+	}
+	if *revoke {
+		_, err = fmt.Fprintln(out, "Node sandbox network egress capability revoked.")
+	} else {
+		_, err = fmt.Fprintln(out, "Node sandbox network egress capability authorized.")
+	}
+	return err
+}
+
 func installPluginSandboxPackage(ctx context.Context, out io.Writer) error {
 	type pkgInstall struct {
 		path string
@@ -287,7 +351,13 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	grants, err := buildPluginJobGrants(*pluginID, *digest, keys)
+	var grantKeys []pluginjob.TaskKey
+	for _, k := range keys {
+		if def, _ := pluginjob.ByKey(k); !def.PolicyTask {
+			grantKeys = append(grantKeys, k)
+		}
+	}
+	grants, err := buildPluginJobGrants(*pluginID, *digest, grantKeys)
 	if err != nil {
 		return err
 	}
@@ -304,6 +374,11 @@ func authorizePluginJob(args []string, out io.Writer) error {
 	}
 	for _, key := range keys {
 		if _, err := fmt.Fprintf(out, "  %s@%d\n", key.Name, key.Version); err != nil {
+			return err
+		}
+	}
+	if slices.ContainsFunc(keys, func(k pluginjob.TaskKey) bool { return k.Name == "host.exec" }) {
+		if _, err := fmt.Fprintln(out, "HIGH RISK WARNING: host.exec@1 runs unsandboxed commands directly on this host, strictly pinned to this package SHA-256."); err != nil {
 			return err
 		}
 	}
@@ -339,6 +414,7 @@ func preparePlugin(args []string, out io.Writer) error {
 	offline := flags.String("file", "", "absolute path to the offline MediaUnlockTest binary")
 	ipqaSource := flags.String("ipqa-source", "", "absolute path to the IPQA data directory")
 	ipqaTimer := flags.String("ipqa-timer", "install", "IPQA sync timer action (install or none)")
+	allowSandboxEgress := flags.Bool("allow-sandbox-egress", false, "authorize node-wide sandboxed network egress (Tier 1)")
 	var rawRefs []string
 	flags.Func("task-ref", "registered task in name@version form, repeatable", func(raw string) error {
 		rawRefs = append(rawRefs, raw)
@@ -366,7 +442,13 @@ func preparePlugin(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	grants, err := buildPluginJobGrants(*pluginID, *digest, keys)
+	var grantKeys []pluginjob.TaskKey
+	for _, k := range keys {
+		if def, _ := pluginjob.ByKey(k); !def.PolicyTask {
+			grantKeys = append(grantKeys, k)
+		}
+	}
+	grants, err := buildPluginJobGrants(*pluginID, *digest, grantKeys)
 	if err != nil {
 		return err
 	}
@@ -386,6 +468,11 @@ func preparePlugin(args []string, out io.Writer) error {
 			return err
 		}
 	}
+	if slices.ContainsFunc(keys, func(k pluginjob.TaskKey) bool { return k.Name == "host.exec" }) {
+		if _, err := fmt.Fprintln(out, "HIGH RISK WARNING: host.exec@1 runs unsandboxed commands directly on this host, strictly pinned to this package SHA-256."); err != nil {
+			return err
+		}
+	}
 	if _, _, err := authenticateOperator(m); err != nil {
 		return err
 	}
@@ -400,8 +487,10 @@ func preparePlugin(args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	if err := ensurePluginSandboxReady(ctx, m, out); err != nil {
-		return err
+	if *allowSandboxEgress || slices.ContainsFunc(keys, func(k pluginjob.TaskKey) bool { return k.Name != "host.exec" }) {
+		if err := ensurePluginSandboxReady(ctx, m, out); err != nil {
+			return err
+		}
 	}
 	needsMedia := slices.ContainsFunc(keys, func(k pluginjob.TaskKey) bool { return k.Name == "mediaUnlock.probe" })
 	if needsMedia {
@@ -419,8 +508,23 @@ func preparePlugin(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if err := commitPluginJobGrants(m, trust, *pluginID, *digest, keys, grants, false); err != nil {
-		return err
+	needsSandboxExecNet := *allowSandboxEgress || slices.ContainsFunc(keys, func(k pluginjob.TaskKey) bool { return k.Name == "sandbox.execNet" })
+	if needsSandboxExecNet {
+		policy, err := pluginprobe.ReadLocalPolicy(m, trust)
+		if err != nil {
+			return err
+		}
+		if !policy.AllowSandboxEgress {
+			policy.AllowSandboxEgress = true
+			if err := hostops.WriteJSON(pluginprobe.PolicyPath(m), policy, 0600); err != nil {
+				return err
+			}
+		}
+	}
+	if len(grantKeys) > 0 {
+		if err := commitPluginJobGrants(m, trust, *pluginID, *digest, grantKeys, grants, false); err != nil {
+			return err
+		}
 	}
 	_, err = fmt.Fprintln(out, "Plugin prepared and locally authorized.")
 	return err

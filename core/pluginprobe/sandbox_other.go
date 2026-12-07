@@ -40,6 +40,20 @@ func AvailabilityWithDiagnostics(context.Context, *hostops.Manifest) (pluginjobv
 	return pluginjobv1.Availability_AVAILABILITY_ROOT_REQUIRED, pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_UNSPECIFIED, "requires-linux", nil, nil, nil, diagnostics
 }
 
+type CapabilityFlags struct {
+	SandboxEgressApproved bool
+	SupportsSandboxExec   bool
+	SupportsHostExec      bool
+}
+
+func SandboxEgressApproved(*hostops.Manifest) bool {
+	return false
+}
+
+func ReadCapabilityFlags(context.Context, *hostops.Manifest) CapabilityFlags {
+	return CapabilityFlags{}
+}
+
 func SupportsPreparePlugin(context.Context, *hostops.Manifest) bool { return false }
 
 func SandboxProbe(io.Writer, string) error {

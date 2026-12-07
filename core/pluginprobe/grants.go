@@ -16,6 +16,9 @@ const HostToolFeature = "plugin-probe-cpu=v1"
 const IPQAHostToolFeature = "plugin-probe-ipqa=v1"
 const IPQAArchiveHostToolFeature = "plugin-probe-ipqa-archive=v1"
 const MediaUnlockHostToolFeature = "plugin-probe-media-unlock=v1"
+const SandboxExecHostToolFeature = "plugin-probe-sandbox-exec=v1"
+const SandboxEgressHostToolFeature = "plugin-probe-sandbox-egress=v1"
+const HostExecHostToolFeature = "plugin-probe-host-exec=v1"
 const PluginPrepareFeature = "plugin-prepare=v1"
 const SandboxDropNobodyFlag = "--sandbox-drop-nobody"
 const ProbeCommand = "plugin-probe-cpu"
@@ -23,6 +26,8 @@ const CheckCommand = "plugin-probe-check"
 const IPQAProbeCommand = "plugin-probe-ipqa"
 const IPQAArchiveProbeCommand = "plugin-probe-ipqa-archive"
 const MediaUnlockProbeCommand = "plugin-probe-media-unlock"
+const SandboxExecCommand = "plugin-probe-sandbox-exec"
+const SandboxExecNetCommand = "plugin-probe-sandbox-exec-net"
 
 var pluginIDPattern = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 
@@ -36,6 +41,9 @@ var sandboxSpecs = map[pluginjob.TaskKey]sandboxSpec{
 	{Name: "ipqa.readSnapshot", Version: 1}: {command: IPQAProbeCommand, feature: IPQAHostToolFeature},
 	{Name: "ipqa.readArchive", Version: 1}:  {command: IPQAArchiveProbeCommand, feature: IPQAArchiveHostToolFeature},
 	{Name: "mediaUnlock.probe", Version: 1}: {command: MediaUnlockProbeCommand, feature: MediaUnlockHostToolFeature},
+	{Name: "sandbox.exec", Version: 1}:      {command: SandboxExecCommand, feature: SandboxExecHostToolFeature},
+	{Name: "sandbox.execNet", Version: 1}:   {command: SandboxExecNetCommand, feature: SandboxEgressHostToolFeature},
+	{Name: "host.exec", Version: 1}:         {feature: HostExecHostToolFeature},
 }
 
 func IsSandboxCommand(command string) bool {
@@ -43,7 +51,7 @@ func IsSandboxCommand(command string) bool {
 		return true
 	}
 	for _, spec := range sandboxSpecs {
-		if spec.command == command {
+		if spec.command != "" && spec.command == command {
 			return true
 		}
 	}
