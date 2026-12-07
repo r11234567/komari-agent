@@ -257,6 +257,7 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 		request.Msg.Versioned.TaskDiagnostics = snap.TaskDiagnostics
 		request.Msg.Versioned.SupportsPreparePlugin = snap.SupportsPreparePlugin
 		request.Msg.Versioned.SandboxEgressApproved = snap.Flags.SandboxEgressApproved
+		request.Msg.Versioned.SandboxEgressDenied = snap.Flags.SandboxEgressDenied
 		request.Msg.Versioned.SupportsSandboxExec = snap.Flags.SupportsSandboxExec
 		request.Msg.Versioned.SupportsHostExec = snap.Flags.SupportsHostExec
 	}

@@ -17,6 +17,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == pluginprobe.SandboxExecNetRunnerFlag {
+		if err := pluginprobe.ExecSandboxNetRunner(os.Stdout); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(126)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == files.WorkerArgument {
 		if err := files.ServeWorker(os.Stdin, os.Stdout); err != nil {
 			os.Exit(1)

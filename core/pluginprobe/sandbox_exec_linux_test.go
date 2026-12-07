@@ -6,9 +6,14 @@ import (
 	"bufio"
 	"io"
 	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/r11234567/komari-proto/pluginjob"
 )
@@ -29,9 +34,12 @@ func TestHostToolFeaturesIncludesExecTiers(t *testing.T) {
 }
 
 func TestSandboxExecMountsReadOnlyViewsAndNeverSensitivePaths(t *testing.T) {
-	mounts := sandboxExecMounts()
+	mounts := sandboxExecMounts("", nil)
 	if !slices.Contains(mounts, "--tmpfs") || !slices.Contains(mounts, "/tmp") {
 		t.Fatalf("expected isolated /tmp tmpfs in mounts: %v", mounts)
+	}
+	if idx := slices.Index(mounts, "PATH"); idx < 0 || idx+1 >= len(mounts) || !strings.Contains(mounts[idx+1], "/tmp/.local/bin") {
+		t.Fatalf("expected /tmp/.local/bin in sandbox PATH: %v", mounts)
 	}
 	for _, forbidden := range []string{"/root", "/home", "/etc/shadow", "/etc/komari", "/var/lib/komari", "/var/lib/komari-host", "/run/komari"} {
 		if slices.Contains(mounts, forbidden) {
@@ -63,7 +71,7 @@ func TestSandboxExecHTTPProxyRejectsNonHTTPPlaintextAndDecodeTimedOut(t *testing
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
-	go serveSandboxHTTPProxy(t.Context(), serverConn, bufio.NewReader(serverConn))
+	go serveSandboxHTTPProxy(t.Context(), serverConn, bufio.NewReader(serverConn), 0, nil)
 	if _, err := io.WriteString(clientConn, "GET https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -89,10 +97,59 @@ func TestSandboxExecHTTPProxyRejectsNonHTTPPlaintextAndDecodeTimedOut(t *testing
 	if _, err := sandboxExportMounts([]string{"../bad"}, map[string]string{"../bad": "/tmp"}); err == nil {
 		t.Fatal("expected error for invalid export name")
 	}
-	if SandboxExecChildFlag != "--sandbox-exec-child" {
-		t.Fatalf("unexpected child flag: %q", SandboxExecChildFlag)
+	if SandboxExecChildFlag != "--sandbox-exec-child" || SandboxExecNetRunnerFlag != "--sandbox-exec-net-runner" {
+		t.Fatalf("unexpected flags: %q %q", SandboxExecChildFlag, SandboxExecNetRunnerFlag)
 	}
 	if err := ExecSandboxChild(""); err == nil {
 		t.Fatal("expected empty sandbox child command to be rejected")
+	}
+}
+
+func TestSandboxGuardrailsPortsBudgetsScratchAndFsize(t *testing.T) {
+	if sandboxExecRlimitFsize < 64<<20 {
+		t.Fatalf("sandboxExecRlimitFsize too small for MediaUnlockTest: %d", sandboxExecRlimitFsize)
+	}
+	if !isAllowedEgressPort(80) || !isAllowedEgressPort(443) {
+		t.Fatal("ports 80 and 443 must be allowed")
+	}
+	for _, blocked := range []uint16{22, 25, 3333, 4444, 8080} {
+		if isAllowedEgressPort(blocked) {
+			t.Fatalf("unexpectedly allowed egress port %d", blocked)
+		}
+	}
+	v4 := netip.MustParseAddr("1.1.1.1")
+	v6 := netip.MustParseAddr("2606:4700:4700::1111")
+	if !matchesEgressFamily(v4, 4) || matchesEgressFamily(v6, 4) {
+		t.Fatal("IPv4 family filter mismatch")
+	}
+	if !matchesEgressFamily(v6, 6) || matchesEgressFamily(v4, 6) {
+		t.Fatal("IPv6 family filter mismatch")
+	}
+
+	budget := &sandboxEgressBudget{runUsed: &atomic.Int64{}}
+	if !budget.consume(sandboxExecRunEgressMax) {
+		t.Fatal("expected exact run egress budget to succeed")
+	}
+	if budget.consume(1) {
+		t.Fatal("expected exceeding run egress budget to fail")
+	}
+
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "old.bin")
+	newFile := filepath.Join(dir, "new.bin")
+	if err := os.WriteFile(oldFile, make([]byte, 2048), 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(oldFile, past, past)
+	if err := os.WriteFile(newFile, make([]byte, 2048), 0600); err != nil {
+		t.Fatal(err)
+	}
+	enforceScratchBudget(dir, 2048)
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatal("expected oldest scratch file to be evicted")
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatal("expected newest scratch file to remain")
 	}
 }
