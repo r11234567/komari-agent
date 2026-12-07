@@ -24,6 +24,7 @@ import (
 	pluginjobv1 "github.com/r11234567/komari-proto/gen/go/komari/pluginjob/v1"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	"github.com/r11234567/komari-proto/pluginjob"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -526,6 +527,10 @@ func runSandbox(ctx context.Context, m *hostops.Manifest, action string, mounts 
 }
 
 func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int, files []*os.File) (*limitedBuffer, error) {
+	return runSandboxWithFilesAndNetNS(ctx, m, action, mounts, input, limit, files, netns.None())
+}
+
+func runSandboxWithFilesAndNetNS(ctx context.Context, m *hostops.Manifest, action string, mounts []string, input io.Reader, limit int, files []*os.File, netNS netns.NsHandle) (*limitedBuffer, error) {
 	bwrapPath, err := trustedBwrapPath()
 	if err != nil {
 		return nil, err
@@ -543,35 +548,45 @@ func runSandboxWithFiles(ctx context.Context, m *hostops.Manifest, action string
 			return nil, err
 		}
 	}
-	output, err := runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, false)
+	output, err := runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, false, netNS)
 	if err == nil || os.Geteuid() != 0 || classifySandboxError(err) != pluginjobv1.SandboxDiagnostic_SANDBOX_DIAGNOSTIC_USERNS_RESTRICTED {
 		return output, err
 	}
 	// When unprivileged userns is restricted by AppArmor/kernel/container policy,
-	// create IPC/PID/NET/UTS/mount namespaces as root and immediately drop to UID/GID
+	// create IPC/PID/UTS/mount (and optional NET) namespaces as root and immediately drop to UID/GID
 	// 65534 + NO_NEW_PRIVS + the identical seccomp filter inside /probe.
-	return runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, true)
+	return runSandboxAttempt(ctx, bwrapPath, m.HostTool, action, mounts, inputData, limit, files, true, netNS)
 }
 
 func sandboxBwrapArgs(hostTool, action string, mounts []string, rootFallback bool) []string {
+	return sandboxBwrapArgsWithNetNS(hostTool, action, mounts, rootFallback, false)
+}
+
+func sandboxBwrapArgsWithNetNS(hostTool, action string, mounts []string, rootFallback, shareExistingNetNS bool) []string {
 	var args []string
 	if rootFallback {
-		args = []string{
-			"--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
-			"--die-with-parent", "--new-session", "--clearenv", "--chdir", "/",
+		args = []string{"--unshare-ipc", "--unshare-pid"}
+		if !shareExistingNetNS {
+			args = append(args, "--unshare-net")
+		}
+		args = append(args,
+			"--unshare-uts", "--die-with-parent", "--new-session", "--clearenv", "--chdir", "/",
 			"--cap-drop", "ALL",
 			"--cap-add", "CAP_SETUID",
 			"--cap-add", "CAP_SETGID",
 			"--cap-add", "CAP_SETPCAP",
 			"--ro-bind", hostTool, "/probe",
-		}
+		)
 	} else {
-		args = []string{
-			"--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
-			"--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
+		args = []string{"--unshare-user", "--unshare-ipc", "--unshare-pid"}
+		if !shareExistingNetNS {
+			args = append(args, "--unshare-net")
+		}
+		args = append(args,
+			"--unshare-uts", "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL", "--seccomp", "3",
 			"--uid", "65534", "--gid", "65534", "--chdir", "/",
 			"--ro-bind", hostTool, "/probe",
-		}
+		)
 	}
 	args = append(args, mounts...)
 	if rootFallback {
@@ -582,13 +597,48 @@ func sandboxBwrapArgs(hostTool, action string, mounts []string, rootFallback boo
 	return args
 }
 
-func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, mounts []string, inputData []byte, limit int, files []*os.File, rootFallback bool) (*limitedBuffer, error) {
+func startCmdInNetNS(cmd *exec.Cmd, target netns.NsHandle) error {
+	if !target.IsOpen() {
+		return cmd.Start()
+	}
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		origNS, err := netns.Get()
+		if err != nil {
+			runtime.UnlockOSThread()
+			done <- err
+			return
+		}
+		defer origNS.Close()
+		if err := netns.Set(target); err != nil {
+			runtime.UnlockOSThread()
+			done <- err
+			return
+		}
+		startErr := cmd.Start()
+		if restoreErr := netns.Set(origNS); restoreErr != nil {
+			// Never unlock an OS thread still attached to the child netns;
+			// exiting while locked instructs Go to terminate that OS thread.
+			if startErr == nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			done <- fmt.Errorf("restore host network namespace: %w", restoreErr)
+			return
+		}
+		runtime.UnlockOSThread()
+		done <- startErr
+	}()
+	return <-done
+}
+
+func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, mounts []string, inputData []byte, limit int, files []*os.File, rootFallback bool, netNS netns.NsHandle) (*limitedBuffer, error) {
 	filter, err := sandboxFilter()
 	if err != nil {
 		return nil, err
 	}
 	defer filter.Close()
-	args := sandboxBwrapArgs(hostTool, action, mounts, rootFallback)
+	args := sandboxBwrapArgsWithNetNS(hostTool, action, mounts, rootFallback, netNS.IsOpen())
 	cmd := exec.CommandContext(ctx, bwrapPath, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.ExtraFiles = append([]*os.File{filter}, files...)
@@ -605,12 +655,21 @@ func runSandboxAttempt(ctx context.Context, bwrapPath, hostTool, action string, 
 	}
 	cmd.Stdout = &output
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	var runErr error
+	if netNS.IsOpen() {
+		if startErr := startCmdInNetNS(cmd, netNS); startErr != nil {
+			return nil, fmt.Errorf("plugin probe sandbox could not start in isolated netns: %w", startErr)
+		}
+		runErr = cmd.Wait()
+	} else {
+		runErr = cmd.Run()
+	}
+	if runErr != nil {
 		diagnostic := strings.TrimSpace(stderr.buffer.String())
 		if strings.HasPrefix(diagnostic, "bwrap:") || strings.HasPrefix(diagnostic, "komari-host:") {
 			return nil, fmt.Errorf("plugin probe sandbox could not run: %s", diagnostic)
 		}
-		return nil, fmt.Errorf("plugin probe sandbox could not run: %w", err)
+		return nil, fmt.Errorf("plugin probe sandbox could not run: %w", runErr)
 	}
 	return &output, nil
 }
