@@ -173,10 +173,43 @@ func syncPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hosto
 	return syncPanelUpgradeWithOptionsLocked(m, t, policy, false, out)
 }
 
-func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent PanelUpgradeIntent, phase, message string) {
+func statusWarnWriter(out io.Writer) io.Writer {
+	if out != nil {
+		return out
+	}
+	return os.Stderr
+}
+
+func sendPanelUpgradeStatus(ctx context.Context, client *http.Client, endpoint string, body []byte, phase string, out io.Writer) {
+	warn := statusWarnWriter(out)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to build upgrade status request (%s): %v\n", phase, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to report upgrade status (%s) to %s: %v\n", phase, endpoint, err)
+		return
+	}
+	snippet, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+	_ = res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(snippet))
+		if msg != "" {
+			fmt.Fprintf(warn, "Warning: panel rejected upgrade status (%s) with HTTP %d: %s\n", phase, res.StatusCode, msg)
+		} else {
+			fmt.Fprintf(warn, "Warning: panel rejected upgrade status (%s) with HTTP %d\n", phase, res.StatusCode)
+		}
+	}
+}
+
+func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent PanelUpgradeIntent, phase, message string, out io.Writer) {
 	if intent.AgentID == "" || intent.Nonce == "" {
 		return
 	}
+	warn := statusWarnWriter(out)
 	report := PanelUpgradeStatusReport{
 		AgentID:       intent.AgentID,
 		Nonce:         intent.Nonce,
@@ -192,23 +225,28 @@ func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent Pane
 	}
 	store, err := credentials.Open(m.CredentialsFile)
 	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to open agent credentials for upgrade status report (%s): %v\n", phase, err)
 		return
 	}
 	id, ok := store.Identity()
 	if !ok || id.PrivateKey == "" {
+		fmt.Fprintf(warn, "Warning: missing agent identity for upgrade status report (%s)\n", phase)
 		return
 	}
 	priv, err := base64.StdEncoding.DecodeString(id.PrivateKey)
 	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to decode agent private key for upgrade status report (%s): %v\n", phase, err)
 		return
 	}
 	signed, err := signPanelUpgradeStatus(report, id.Algorithm(), priv)
 	clear(priv)
 	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to sign upgrade status report (%s): %v\n", phase, err)
 		return
 	}
 	body, err := json.Marshal(signed)
 	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to marshal upgrade status report (%s): %v\n", phase, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -220,20 +258,11 @@ func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent Pane
 		},
 	})
 	if err != nil {
+		fmt.Fprintf(warn, "Warning: failed to build panel HTTP client for upgrade status report (%s): %v\n", phase, err)
 		return
 	}
 	endpoint := strings.TrimRight(t.Endpoint, "/") + "/api/agent-upgrade/status"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := httpClient.Do(req)
-	if err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10))
-	_ = res.Body.Close()
+	sendPanelUpgradeStatus(ctx, httpClient, endpoint, body, phase, warn)
 }
 
 func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
@@ -258,40 +287,40 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	applied := readAppliedUpgradeRecord(m)
 	alreadyApplied, err := checkPanelUpgradePolicy(*intent, ReleaseVersion, applied, allowDowngrade)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
 	}
 	if alreadyApplied {
 		return nil
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
-	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries")
+	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries", out)
 	client := newReleaseClient()
 	agentBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-agent", intent.TargetVersion, client)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
 	}
 	hostBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-host", intent.TargetVersion, client)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
 	}
 	var helperBytes []byte
 	if policy.HelperInstalled {
 		helperBytes, _, _, err = downloadSignedComponent(ctx, t, "komari-agent-rescue", intent.TargetVersion, client)
 		if err != nil {
-			reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
+			reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 			return err
 		}
 	}
-	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement")
+	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
 	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentBytes, hostBytes, helperBytes, out); err != nil {
 		phase := "failed"
 		if strings.Contains(err.Error(), "previous binaries restored") {
 			phase = "rolled_back"
 		}
-		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error())
+		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error(), out)
 		return err
 	}
 	recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
@@ -306,7 +335,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	}, 0o600); err != nil {
 		return err
 	}
-	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion)
+	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
 	return nil
 }
 
