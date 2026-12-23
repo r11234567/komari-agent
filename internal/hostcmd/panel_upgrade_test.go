@@ -107,3 +107,104 @@ func TestVerifyPanelUpgradeIntent(t *testing.T) {
 		}
 	})
 }
+
+func TestCompareSemver(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"v2.4.11", "v2.4.10", 1},
+		{"v2.4.10", "v2.4.11", -1},
+		{"v2.4.11", "2.4.11", 0},
+		{"v2.5.0", "v2.4.99", 1},
+		{"v2.4.11", "v2.4.11-rc.1", 1},
+		{"v2.4.11-rc.2", "v2.4.11-rc.10", -1},
+	}
+	for _, tc := range cases {
+		got, err := compareSemver(tc.a, tc.b)
+		if err != nil {
+			t.Fatalf("compareSemver(%q, %q) unexpected error: %v", tc.a, tc.b, err)
+		}
+		if got != tc.want {
+			t.Fatalf("compareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestCheckPanelUpgradePolicy(t *testing.T) {
+	t1 := "2026-12-23T06:00:00Z"
+	t2 := "2026-12-23T06:05:00Z"
+	t0 := "2026-12-23T05:55:00Z"
+
+	applied := &appliedUpgradeRecord{
+		Version:  "v2.4.10",
+		Nonce:    "nonce-1",
+		IssuedAt: t1,
+	}
+
+	t.Run("allows monotonic upgrade with newer issued_at", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.11",
+			Nonce:         "nonce-2",
+			IssuedAt:      t2,
+		}, "v2.4.10", applied, false)
+		if err != nil || skip {
+			t.Fatalf("expected upgrade to proceed, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("skips same version", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.10",
+			Nonce:         "nonce-2",
+			IssuedAt:      t2,
+		}, "v2.4.10", applied, false)
+		if err != nil || !skip {
+			t.Fatalf("expected same version to skip, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("rejects downgrade by default", func(t *testing.T) {
+		_, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.9",
+			Nonce:         "nonce-2",
+			IssuedAt:      t2,
+		}, "v2.4.10", applied, false)
+		if err == nil {
+			t.Fatal("expected downgrade to be rejected")
+		}
+	})
+
+	t.Run("allows downgrade when explicitly permitted", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.9",
+			Nonce:         "nonce-2",
+			IssuedAt:      t2,
+		}, "v2.4.10", applied, true)
+		if err != nil || skip {
+			t.Fatalf("expected explicit downgrade to proceed, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("skips replayed applied nonce", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.11",
+			Nonce:         "nonce-1",
+			IssuedAt:      t1,
+		}, "v2.4.10", applied, false)
+		if err != nil || !skip {
+			t.Fatalf("expected duplicate nonce to skip, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("rejects older issued_at watermark with different nonce", func(t *testing.T) {
+		_, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.11",
+			Nonce:         "nonce-old",
+			IssuedAt:      t0,
+		}, "v2.4.10", applied, false)
+		if err == nil {
+			t.Fatal("expected stale issued_at watermark to be rejected")
+		}
+	})
+}

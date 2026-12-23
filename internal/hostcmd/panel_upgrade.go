@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,9 +32,10 @@ type PanelUpgradeIntent struct {
 }
 
 type appliedUpgradeRecord struct {
-	Version string    `json:"version"`
-	Nonce   string    `json:"nonce"`
-	At      time.Time `json:"at"`
+	Version  string    `json:"version"`
+	Nonce    string    `json:"nonce"`
+	IssuedAt string    `json:"issued_at,omitempty"`
+	At       time.Time `json:"at"`
 }
 
 func panelUpgradeSigningBytes(intent PanelUpgradeIntent) ([]byte, error) {
@@ -142,4 +144,169 @@ func verifyPanelUpgradeIntent(intent PanelUpgradeIntent, expectedAgentID string,
 		}
 	}
 	return errors.New("upgrade intent signature is not trusted by pinned panel keys")
+}
+
+type parsedSemver struct {
+	major int
+	minor int
+	patch int
+	pre   []string
+}
+
+func parseSemver(raw string) (parsedSemver, error) {
+	s := normalizeUpgradeVersion(raw)
+	if s == "" {
+		return parsedSemver{}, errors.New("empty version")
+	}
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var prePart string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		prePart = s[idx+1:]
+		s = s[:idx]
+		if prePart == "" {
+			return parsedSemver{}, fmt.Errorf("invalid semver prerelease in %q", raw)
+		}
+	}
+	core := strings.Split(s, ".")
+	if len(core) != 3 {
+		return parsedSemver{}, fmt.Errorf("invalid semver %q", raw)
+	}
+	nums := make([]int, 3)
+	for i, part := range core {
+		if part == "" || (len(part) > 1 && part[0] == '0') {
+			return parsedSemver{}, fmt.Errorf("invalid semver component in %q", raw)
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return parsedSemver{}, fmt.Errorf("invalid semver component in %q", raw)
+		}
+		nums[i] = n
+	}
+	var pre []string
+	if prePart != "" {
+		pre = strings.Split(prePart, ".")
+		for _, id := range pre {
+			if id == "" {
+				return parsedSemver{}, fmt.Errorf("invalid semver prerelease identifier in %q", raw)
+			}
+		}
+	}
+	return parsedSemver{major: nums[0], minor: nums[1], patch: nums[2], pre: pre}, nil
+}
+
+func compareSemver(a, b string) (int, error) {
+	va, err := parseSemver(a)
+	if err != nil {
+		return 0, err
+	}
+	vb, err := parseSemver(b)
+	if err != nil {
+		return 0, err
+	}
+	if va.major != vb.major {
+		if va.major < vb.major {
+			return -1, nil
+		}
+		return 1, nil
+	}
+	if va.minor != vb.minor {
+		if va.minor < vb.minor {
+			return -1, nil
+		}
+		return 1, nil
+	}
+	if va.patch != vb.patch {
+		if va.patch < vb.patch {
+			return -1, nil
+		}
+		return 1, nil
+	}
+	if len(va.pre) == 0 && len(vb.pre) == 0 {
+		return 0, nil
+	}
+	if len(va.pre) == 0 {
+		return 1, nil
+	}
+	if len(vb.pre) == 0 {
+		return -1, nil
+	}
+	limit := len(va.pre)
+	if len(vb.pre) < limit {
+		limit = len(vb.pre)
+	}
+	for i := 0; i < limit; i++ {
+		if va.pre[i] == vb.pre[i] {
+			continue
+		}
+		na, errA := strconv.Atoi(va.pre[i])
+		nb, errB := strconv.Atoi(vb.pre[i])
+		switch {
+		case errA == nil && errB == nil:
+			if na < nb {
+				return -1, nil
+			}
+			return 1, nil
+		case errA == nil:
+			return -1, nil
+		case errB == nil:
+			return 1, nil
+		default:
+			if va.pre[i] < vb.pre[i] {
+				return -1, nil
+			}
+			return 1, nil
+		}
+	}
+	if len(va.pre) < len(vb.pre) {
+		return -1, nil
+	}
+	if len(va.pre) > len(vb.pre) {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// checkPanelUpgradePolicy enforces nonce/issued_at replay protection and
+// monotonic semver upgrades unless allowDowngrade is explicitly set.
+func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, applied *appliedUpgradeRecord, allowDowngrade bool) (bool, error) {
+	if applied != nil {
+		if applied.Nonce != "" && applied.Nonce == intent.Nonce {
+			return true, nil
+		}
+		if applied.IssuedAt != "" {
+			prevIssuedAt, prevErr := time.Parse(time.RFC3339, applied.IssuedAt)
+			intentIssuedAt, intentErr := time.Parse(time.RFC3339, intent.IssuedAt)
+			if prevErr == nil && intentErr == nil && !intentIssuedAt.After(prevIssuedAt) {
+				return false, fmt.Errorf("rejected replayed or stale upgrade intent (issued_at %s <= applied watermark %s)", intent.IssuedAt, applied.IssuedAt)
+			}
+		}
+	}
+	effectiveCurrent := strings.TrimSpace(currentVersion)
+	if effectiveCurrent == "" && applied != nil {
+		effectiveCurrent = strings.TrimSpace(applied.Version)
+	}
+	if effectiveCurrent != "" {
+		cmp, err := compareSemver(intent.TargetVersion, effectiveCurrent)
+		if err != nil {
+			if normalizeUpgradeVersion(intent.TargetVersion) == normalizeUpgradeVersion(effectiveCurrent) {
+				return true, nil
+			}
+			if !allowDowngrade {
+				return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
+			}
+		} else {
+			if cmp == 0 {
+				return true, nil
+			}
+			if cmp < 0 && !allowDowngrade {
+				return false, fmt.Errorf("refusing to downgrade from %s to %s without --allow-downgrade", effectiveCurrent, intent.TargetVersion)
+			}
+		}
+	}
+	if applied != nil && applied.Version != "" && normalizeUpgradeVersion(applied.Version) == normalizeUpgradeVersion(intent.TargetVersion) {
+		return true, nil
+	}
+	return false, nil
 }
