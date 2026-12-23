@@ -91,6 +91,8 @@ func TestServiceConfigPreservesExplicitPathsAndEnvironment(t *testing.T) {
 }
 
 func TestServiceConfigMissingVersusBroken(t *testing.T) {
+	restore := setServiceDiscoveryPathsForTest(filepath.Join(t.TempDir(), "empty-registry"), filepath.Join(t.TempDir(), "missing-service-config.json"))
+	t.Cleanup(restore)
 	dir, executable := writeServiceFixture(t)
 	path := filepath.Join(dir, "service-config.json")
 	if err := os.WriteFile(path, []byte("broken json"), 0o644); err != nil {
