@@ -232,6 +232,46 @@ func TestCheckPanelUpgradePolicy(t *testing.T) {
 			t.Fatal("expected stable -> Snapshot to be rejected without allowDowngrade")
 		}
 	})
+
+	t.Run("allows monotonic Snapshot to newer Snapshot upgrade", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612231230",
+			Nonce:         "nonce-snap-up",
+			IssuedAt:      t2,
+		}, "Snapshot-2612230953", nil, false)
+		if err != nil || skip {
+			t.Fatalf("expected newer snapshot upgrade to proceed, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("skips same Snapshot timestamp", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612231230",
+			Nonce:         "nonce-snap-same",
+			IssuedAt:      t2,
+		}, "Snapshot-2612231230", nil, false)
+		if err != nil || !skip {
+			t.Fatalf("expected same snapshot timestamp to skip, got skip=%v err=%v", skip, err)
+		}
+	})
+
+	t.Run("rejects Snapshot downgrade unless allow-downgrade is set", func(t *testing.T) {
+		if _, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612230953",
+			Nonce:         "nonce-snap-older",
+			IssuedAt:      t2,
+		}, "Snapshot-2612231230", nil, false); err == nil {
+			t.Fatal("expected snapshot downgrade to be rejected without allowDowngrade")
+		}
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612230953",
+			Nonce:         "nonce-snap-older",
+			IssuedAt:      t2,
+		}, "Snapshot-2612231230", nil, true)
+		if err != nil || skip {
+			t.Fatalf("expected explicit snapshot downgrade to proceed, got skip=%v err=%v", skip, err)
+		}
+	})
 }
 
 func TestSignPanelUpgradeStatus(t *testing.T) {
