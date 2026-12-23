@@ -29,6 +29,7 @@ func syncPanelUpgrade(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("sync-panel-upgrade", flag.ContinueOnError)
 	fs.SetOutput(out)
 	manifest := fs.String("manifest", "", "installed service manifest")
+	allowDowngrade := fs.Bool("allow-downgrade", false, "allow downgrading to an older signed release version")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -55,7 +56,7 @@ func syncPanelUpgrade(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return syncPanelUpgradeLocked(m, t, policy, out)
+	return syncPanelUpgradeWithOptionsLocked(m, t, policy, *allowDowngrade, out)
 }
 
 func fetchPanelUpgradeIntent(ctx context.Context, t *hostops.Trust) (*PanelUpgradeIntent, error) {
@@ -98,19 +99,12 @@ func fetchPanelUpgradeIntent(ctx context.Context, t *hostops.Trust) (*PanelUpgra
 	return &intent, nil
 }
 
-func isUpgradeAlreadyApplied(m *hostops.Manifest, targetVersion string) bool {
-	want := normalizeUpgradeVersion(targetVersion)
-	if want == "" {
-		return false
-	}
-	if ReleaseVersion != "" && normalizeUpgradeVersion(ReleaseVersion) == want {
-		return true
-	}
+func readAppliedUpgradeRecord(m *hostops.Manifest) *appliedUpgradeRecord {
 	var rec appliedUpgradeRecord
 	if err := hostops.ReadJSON(filepath.Join(journalDir(m), panelUpgradeAppliedFile), &rec, true); err == nil {
-		return normalizeUpgradeVersion(rec.Version) == want
+		return &rec
 	}
-	return false
+	return nil
 }
 
 func downloadSignedComponent(ctx context.Context, t *hostops.Trust, component, version string, client *http.Client) ([]byte, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
@@ -173,6 +167,10 @@ func downloadSignedComponent(ctx context.Context, t *hostops.Trust, component, v
 
 // syncPanelUpgradeLocked runs while the caller holds acquireHostLock().
 func syncPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, out io.Writer) error {
+	return syncPanelUpgradeWithOptionsLocked(m, t, policy, false, out)
+}
+
+func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
 	if err := noPendingHostTransaction(m); err != nil {
 		return err
 	}
@@ -191,7 +189,12 @@ func syncPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hosto
 	if err := verifyPanelUpgradeIntent(*intent, t.AgentID, t.PanelKeys, time.Now().UTC()); err != nil {
 		return fmt.Errorf("rejected panel upgrade intent: %w", err)
 	}
-	if isUpgradeAlreadyApplied(m, intent.TargetVersion) {
+	applied := readAppliedUpgradeRecord(m)
+	alreadyApplied, err := checkPanelUpgradePolicy(*intent, ReleaseVersion, applied, allowDowngrade)
+	if err != nil {
+		return err
+	}
+	if alreadyApplied {
 		return nil
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
@@ -219,9 +222,10 @@ func syncPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hosto
 		return err
 	}
 	if err := hostops.WriteJSON(recordPath, appliedUpgradeRecord{
-		Version: intent.TargetVersion,
-		Nonce:   intent.Nonce,
-		At:      time.Now().UTC(),
+		Version:  intent.TargetVersion,
+		Nonce:    intent.Nonce,
+		IssuedAt: intent.IssuedAt,
+		At:       time.Now().UTC(),
 	}, 0o600); err != nil {
 		return err
 	}
