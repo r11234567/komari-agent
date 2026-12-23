@@ -156,6 +156,27 @@ func normalizeUpgradeVersion(version string) string {
 	return strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 
+// parseSnapshotTimestamp extracts the numeric build timestamp from a
+// "Snapshot-<digits>" tag (e.g., Snapshot-2612230953) so newer snapshots can
+// upgrade older snapshots monotonically.
+func parseSnapshotTimestamp(raw string) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < len("Snapshot-")+8 || !strings.EqualFold(s[:len("Snapshot-")], "Snapshot-") {
+		return 0, false
+	}
+	digits := s[len("Snapshot-"):]
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
 func verifyPanelUpgradeIntent(intent PanelUpgradeIntent, expectedAgentID string, panelKeys []credentials.PinnedKey, now time.Time) error {
 	if expectedAgentID == "" || intent.AgentID != expectedAgentID {
 		return errors.New("upgrade intent agent_id mismatch")
@@ -363,14 +384,27 @@ func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, a
 			if normalizeUpgradeVersion(intent.TargetVersion) == normalizeUpgradeVersion(effectiveCurrent) {
 				return true, nil
 			}
-			// Allow non-semver builds (e.g., Snapshot-* / dev-*) to upgrade automatically
-			// to a valid 3-part semver release without requiring --allow-downgrade.
-			_, targetErr := parseSemver(intent.TargetVersion)
-			_, currentErr := parseSemver(effectiveCurrent)
-			if targetErr == nil && currentErr != nil {
+			// Allow monotonic Snapshot-YYMMDDHHMM -> newer Snapshot-YYMMDDHHMM upgrades.
+			targetSnap, targetIsSnap := parseSnapshotTimestamp(intent.TargetVersion)
+			currentSnap, currentIsSnap := parseSnapshotTimestamp(effectiveCurrent)
+			if targetIsSnap && currentIsSnap {
+				if targetSnap == currentSnap {
+					return true, nil
+				}
+				if targetSnap < currentSnap && !allowDowngrade {
+					return false, fmt.Errorf("refusing to downgrade snapshot from %s to %s without --allow-downgrade", effectiveCurrent, intent.TargetVersion)
+				}
 				// Proceed to applied.Version deduplication check below.
-			} else if !allowDowngrade {
-				return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
+			} else {
+				// Allow non-semver builds (e.g., Snapshot-* / dev-*) to upgrade automatically
+				// to a valid 3-part semver release without requiring --allow-downgrade.
+				_, targetErr := parseSemver(intent.TargetVersion)
+				_, currentErr := parseSemver(effectiveCurrent)
+				if targetErr == nil && currentErr != nil {
+					// Proceed to applied.Version deduplication check below.
+				} else if !allowDowngrade {
+					return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
+				}
 			}
 		} else {
 			if cmp == 0 {
