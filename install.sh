@@ -292,6 +292,7 @@ metrics_only=false
 panel_key_id=""
 panel_public_key=""
 panel_fingerprint=""
+preauth_token=""
 legacy_release=false
 legacy_enrollment=false
 host_service_user=""
@@ -401,6 +402,11 @@ while [[ $# -gt 0 ]]; do
         --panel-fingerprint)
             [ "$#" -ge 2 ] && [[ "$2" =~ ^[a-fA-F0-9]{64}$ ]] || { log_error "--panel-fingerprint needs the complete SHA-256 shown on /bind."; exit 64; }
             panel_fingerprint="$2"
+            shift 2
+            ;;
+        --preauth-token)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || { log_error "--preauth-token requires a non-empty token."; exit 64; }
+            preauth_token="$2"
             shift 2
             ;;
         --endpoint=*)
@@ -1323,13 +1329,11 @@ IDENTITY_FIELDS
             login_options=()
             if [ "$legacy_enrollment" = true ]; then
                 login_options+=(--legacy)
-            elif [ -z "${KOMARI_AGENT_PQ_PIN_FILE:-}${KOMARI_AGENT_PQ_CA:-}" ]; then
-                if [ -z "$panel_fingerprint" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-                    log_info "Sign in at ${rescue_endpoint%/}/bind and copy the panel SHA-256 fingerprint."
-                    read -r -p 'SHA-256: ' panel_fingerprint </dev/tty
-                fi
-                [[ "$panel_fingerprint" =~ ^[a-fA-F0-9]{64}$ ]] || { log_error "Provide the panel's verified SHA-256 with --panel-fingerprint."; exit 1; }
+            elif [ -n "$panel_fingerprint" ]; then
                 login_options+=(--panel-fingerprint "$panel_fingerprint")
+            fi
+            if [ -n "$preauth_token" ]; then
+                login_options+=(--preauth-token "$preauth_token")
             fi
             runuser -u "$service_user" -- env "KOMARI_AGENT_PQ_CA=${KOMARI_AGENT_PQ_CA:-}" \
                 "KOMARI_AGENT_PQ_PIN_FILE=${KOMARI_AGENT_PQ_PIN_FILE:-}" \
@@ -2304,6 +2308,9 @@ if [ "$agent_ready" != true ]; then
             login_command+=(--legacy)
         elif [ -n "$panel_fingerprint" ]; then
             login_command+=(--panel-fingerprint "$panel_fingerprint")
+        fi
+        if [ -n "$preauth_token" ]; then
+            login_command+=(--preauth-token "$preauth_token")
         fi
         printf '   '
         for arg in "${login_command[@]}"; do printf ' %s' "$(shell_quote "$arg")"; done

@@ -17,6 +17,7 @@ $InstallDir = ""
 $KomariArgs = @()
 $AgentEndpoint = ""
 $PanelFingerprint = ""
+$PreauthToken = ""
 $LegacyRelease = $false
 $LegacyEnrollment = $false
 $AgentToken = ""
@@ -37,6 +38,11 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         "--panel-fingerprint" {
             $PanelFingerprint = $args[++$i]
             if ($PanelFingerprint -notmatch '^[a-fA-F0-9]{64}$') { throw "--panel-fingerprint needs the complete SHA-256 shown on /bind." }
+            continue
+        }
+        "--preauth-token" {
+            $PreauthToken = $args[++$i]
+            if ([string]::IsNullOrWhiteSpace($PreauthToken)) { throw "--preauth-token requires a non-empty token." }
             continue
         }
         "--install-runtime-identity" { $RuntimeIdentity = $args[++$i]; continue }
@@ -662,10 +668,10 @@ try {
         [IO.File]::Move($StagedPin, $PanelPinPath)
         $CreatedPanelPin = $true
     }
-    if (-not $PreviousService -and -not $AgentReady -and $AgentEndpoint -and
-        ($PanelFingerprint -or $LegacyEnrollment -or $PanelPin -or $env:KOMARI_AGENT_PQ_CA)) {
+    if (-not $PreviousService -and -not $AgentReady -and $AgentEndpoint) {
         $LoginOptions = @('login', '--endpoint', $AgentEndpoint, '--credentials-file', $CredentialsPath)
         if ($PanelFingerprint) { $LoginOptions += @('--panel-fingerprint', $PanelFingerprint) }
+        if ($PreauthToken) { $LoginOptions += @('--preauth-token', $PreauthToken) }
         if ($LegacyEnrollment) { $LoginOptions += '--legacy' }
         $OriginalPin = $env:KOMARI_AGENT_PQ_PIN_FILE
         try {

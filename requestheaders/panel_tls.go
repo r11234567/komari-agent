@@ -41,6 +41,10 @@ func FetchPanelKey(ctx context.Context, base *http.Client, endpoint, fingerprint
 	return agenttransport.FetchPanelKey(ctx, standardPanelClient(base), endpoint, fingerprint, panelAccess())
 }
 
+func DiscoverPanelKey(ctx context.Context, base *http.Client, endpoint string) ([]byte, string, error) {
+	return agenttransport.DiscoverPanelKey(ctx, standardPanelClient(base), endpoint, panelAccess())
+}
+
 func standardPanelClient(base *http.Client) *http.Client {
 	if base != nil {
 		if streaming, ok := base.Transport.(*dnsresolver.SmartStreamTransport); ok {
