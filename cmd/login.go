@@ -42,6 +42,7 @@ var (
 	loginNoPin                bool
 	loginLegacy               bool
 	loginFingerprint          string
+	loginPreauthToken         string
 	reauthFingerprint         string
 	reauthPostQuantumEndpoint string
 	reauthPostQuantum         bool
@@ -107,31 +108,39 @@ is the step where a human decides this machine may join.`,
 			client, err = enrollment.New(endpoint, base)
 		case loginFingerprint == "" && configuredPin:
 			client, err = enrollment.NewPostQuantum(endpoint, base)
-		default:
-			fingerprint := loginFingerprint
-			if fingerprint == "" {
-				fingerprint, err = askPanelFingerprint(cmd, endpoint)
-				if err != nil {
-					return err
-				}
+		case loginFingerprint == "":
+			key, fp, discoverErr := enrollment.DiscoverPanelKey(ctx, endpoint, base)
+			if discoverErr != nil {
+				return discoverErr
 			}
+			fmt.Printf("Verified HTTPS panel key (SHA-256: %s)\n", fp)
+			client, err = enrollment.NewForIdentity(credentials.Identity{Endpoint: endpoint, KeyAlgorithm: signatures.MLDSA65, AgentPanelKey: key}, base)
+		default:
 			if configuredPin {
 				return errors.New("--panel-fingerprint cannot be combined with a panel pin or CA override")
 			}
-			key, err := enrollment.VerifyPanelFingerprint(ctx, endpoint, base, fingerprint)
+			key, err := enrollment.VerifyPanelFingerprint(ctx, endpoint, base, loginFingerprint)
 			if err != nil {
 				return err
 			}
 			client, err = enrollment.NewForIdentity(credentials.Identity{Endpoint: endpoint, KeyAlgorithm: signatures.MLDSA65, AgentPanelKey: key}, base)
-			if err != nil {
-				return err
-			}
 		}
 		if err != nil {
 			return err
 		}
+		preauthToken := strings.TrimSpace(loginPreauthToken)
+		if preauthToken == "" {
+			preauthToken = strings.TrimSpace(os.Getenv("KOMARI_PREAUTH_TOKEN"))
+		}
+		progress := printInstruction
+		if preauthToken != "" {
+			client.SetPreauthToken(preauthToken)
+			progress = func(enrollment.Instruction) {
+				fmt.Println("Enrolling with panel pre-authorization token...")
+			}
+		}
 		fmt.Printf("Enrolling with %s\n\n", client.Endpoint())
-		identity, err := client.Enroll(ctx, nil, printInstruction)
+		identity, err := client.Enroll(ctx, nil, progress)
 		if err != nil {
 			return err
 		}
@@ -662,6 +671,7 @@ func init() {
 	loginCmd.Flags().BoolVar(&loginNoPin, "no-pin", false, "Skip pinning the panel signing keys during enrollment")
 	loginCmd.Flags().BoolVar(&loginLegacy, "legacy", false, "Use traditional Agent enrollment on a panel that explicitly allows it")
 	loginCmd.Flags().StringVar(&loginFingerprint, "panel-fingerprint", "", "Verified SHA-256 fingerprint shown on the panel's bind page")
+	loginCmd.Flags().StringVar(&loginPreauthToken, "preauth-token", "", "Short-lived pre-authorization token issued by the panel's /bind page [env: KOMARI_PREAUTH_TOKEN]")
 	reauthCmd.Flags().StringVar(&reauthPostQuantumEndpoint, "pq-endpoint", "", "Reapprove this Agent with an ML-DSA-65 identity on the dedicated HTTPS endpoint")
 	reauthCmd.Flags().BoolVar(&reauthPostQuantum, "post-quantum", false, "Reapprove this Agent with an ML-DSA-65 identity on its existing HTTPS origin")
 	reauthCmd.Flags().StringVar(&reauthFingerprint, "panel-fingerprint", "", "Migrate or rebind using the verified panel SHA-256 fingerprint")

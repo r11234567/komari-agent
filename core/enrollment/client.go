@@ -55,6 +55,13 @@ type Client struct {
 	agentCAFile   string
 	agentPinFile  string
 	agentPanelKey string
+	preauthToken  string
+}
+
+// SetPreauthToken attaches a short-lived panel pre-authorization token to
+// BeginEnrollment so the panel can auto-approve this machine immediately.
+func (c *Client) SetPreauthToken(token string) {
+	c.preauthToken = strings.TrimSpace(token)
 }
 
 // Progress reports what the operator should do. It is a callback rather than
@@ -111,6 +118,20 @@ func VerifyPanelFingerprint(ctx context.Context, endpoint string, base *http.Cli
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(key), nil
+}
+
+// DiscoverPanelKey retrieves the active ML-DSA-65 panel key over verified HTTPS
+// without requiring a pre-shared SHA-256 fingerprint.
+func DiscoverPanelKey(ctx context.Context, endpoint string, base *http.Client) (string, string, error) {
+	endpoint, err := normalizeEndpoint(endpoint)
+	if err != nil {
+		return "", "", err
+	}
+	key, fingerprint, err := requestheaders.DiscoverPanelKey(ctx, base, endpoint)
+	if err != nil {
+		return "", "", err
+	}
+	return base64.StdEncoding.EncodeToString(key), fingerprint, nil
 }
 
 func newPostQuantum(endpoint string, base *http.Client, identity credentials.Identity) (*Client, error) {
@@ -285,7 +306,11 @@ func (c *Client) beginEnrollment(ctx context.Context, scopes []string, existing 
 	if existing != nil {
 		req.ExistingAgentId = &existing.AgentID
 	}
-	begin, err := c.service.BeginEnrollment(ctx, connect.NewRequest(req))
+	connectReq := connect.NewRequest(req)
+	if c.preauthToken != "" {
+		connectReq.Header().Set("X-Komari-Preauth-Token", c.preauthToken)
+	}
+	begin, err := c.service.BeginEnrollment(ctx, connectReq)
 	if err != nil {
 		return PendingReauth{}, fmt.Errorf("begin enrollment: %w", err)
 	}
@@ -323,14 +348,20 @@ func (c *Client) finishEnrollment(ctx context.Context, pending PendingReauth) (c
 		}
 	}
 
+	firstPoll := true
 	for {
+		wait := interval
+		if firstPoll && c.preauthToken != "" {
+			wait = 300 * time.Millisecond
+		}
+		firstPoll = false
 		// Waiting before the first poll is deliberate: the human has not had
 		// time to open the link yet, so an immediate poll only ever returns
 		// pending.
 		select {
 		case <-ctx.Done():
 			return credentials.Identity{}, ctx.Err()
-		case <-time.After(interval):
+		case <-time.After(wait):
 		}
 
 		poll, err := c.service.PollEnrollment(ctx, connect.NewRequest(&enrollmentv1.PollEnrollmentRequest{
