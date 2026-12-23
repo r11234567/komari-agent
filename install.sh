@@ -1388,9 +1388,13 @@ if t.get('agent_ca_file', '') != sys.argv[8] or t.get('agent_pin_file', '') != s
 CHECK_TRUST
             else
                 if [ -n "$node_panel" ]; then
-                    if [ -z "$panel_fingerprint" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-                        log_info "Sign in at ${node_endpoint%/}/bind and copy the panel SHA-256 fingerprint for Host trust."
-                        read -r -p 'SHA-256: ' panel_fingerprint </dev/tty
+                    if [ -z "$panel_fingerprint" ]; then
+                        panel_fingerprint=$(python3 - "$node_panel" <<'DERIVE_PIN'
+import base64, hashlib, sys
+print(hashlib.sha256(base64.b64decode(sys.argv[1], validate=True)).hexdigest())
+DERIVE_PIN
+                        ) || { log_error "Could not derive panel SHA-256 fingerprint from enrolled credentials."; exit 1; }
+                        log_info "Derived panel SHA-256 fingerprint from HTTPS enrollment: $panel_fingerprint"
                     fi
                     [[ "$panel_fingerprint" =~ ^[a-fA-F0-9]{64}$ ]] || { log_error "Host trust requires --panel-fingerprint from the verified panel."; exit 1; }
                     python3 - "$node_panel" "$panel_fingerprint" <<'CHECK_PIN' || exit 1

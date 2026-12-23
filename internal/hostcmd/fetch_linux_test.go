@@ -232,3 +232,23 @@ func TestHostRescuePrepareOnDemand(t *testing.T) {
 		t.Fatal("tampered cache accepted or fetched without diagnosing corruption")
 	}
 }
+
+func TestReleaseDownloadURL(t *testing.T) {
+	t.Setenv("KOMARI_GHPROXY", "")
+	t.Setenv("GH_PROXY", "")
+	wantDirect := "https://github.com/r11234567/komari-agent/releases/download/1.2.101/komari-agent-linux-amd64"
+	if got := releaseDownloadURL("1.2.101", "komari-agent-linux-amd64"); got != wantDirect {
+		t.Fatalf("direct URL = %q, want %q", got, wantDirect)
+	}
+	t.Setenv("KOMARI_GHPROXY", "https://mirror.example/")
+	wantMirror := "https://mirror.example/" + wantDirect
+	if got := releaseDownloadURL("1.2.101", "komari-agent-linux-amd64"); got != wantMirror {
+		t.Fatalf("mirror URL = %q, want %q", got, wantMirror)
+	}
+	for _, bad := range []string{"http://insecure.example", "https://user:pass@mirror.example", "https://mirror.example?x=1", "https://mirror.example:8443", "https://mirror.example bad"} {
+		t.Setenv("KOMARI_GHPROXY", bad)
+		if got := releaseDownloadURL("1.2.101", "komari-agent-linux-amd64"); got != wantDirect {
+			t.Fatalf("invalid proxy %q should fall back to direct URL, got %q", bad, got)
+		}
+	}
+}

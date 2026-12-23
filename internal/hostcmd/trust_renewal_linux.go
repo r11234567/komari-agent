@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"time"
@@ -47,6 +48,9 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	}
 	if *enable {
 		return enablePanelTrustTimer(m)
+	}
+	if err := ensurePanelTrustTimerCurrent(m); err != nil {
+		fmt.Fprintf(out, "Warning: failed to refresh panel trust timer: %v\n", err)
 	}
 	if err = noPendingHostTransaction(m); err != nil {
 		return err
@@ -137,18 +141,37 @@ func restartRotatedServices(m *hostops.Manifest, policy *hostops.Policy) error {
 	return nil
 }
 
+func panelTrustTimerUnits(m *hostops.Manifest) (name, service, timer string) {
+	name = "komari-trust-renew-" + m.ServiceName
+	service = "[Unit]\nDescription=Verify Komari panel key rotation\nAfter=network-online.target\n" +
+		"[Service]\nType=oneshot\nTimeoutStartSec=5m\nExecStart=" + unitQuote(m.HostTool) +
+		" renew-panel-trust --manifest " + unitQuote(m.ManifestPath) + "\n"
+	timer = "[Unit]\nDescription=Verify Komari panel key rotation periodically\n" +
+		"[Timer]\nOnBootSec=5m\nOnUnitActiveSec=2m\nRandomizedDelaySec=20s\n" +
+		"[Install]\nWantedBy=timers.target\n"
+	return name, service, timer
+}
+
+func ensurePanelTrustTimerCurrent(m *hostops.Manifest) error {
+	const unitDir = "/etc/systemd/system"
+	name, service, timer := panelTrustTimerUnits(m)
+	curService, sErr := os.ReadFile(filepath.Join(unitDir, name+".service"))
+	curTimer, tErr := os.ReadFile(filepath.Join(unitDir, name+".timer"))
+	if sErr == nil && tErr == nil && string(curService) == service && string(curTimer) == timer {
+		return nil
+	}
+	if errors.Is(sErr, os.ErrNotExist) && errors.Is(tErr, os.ErrNotExist) {
+		return nil
+	}
+	return enablePanelTrustTimer(m)
+}
+
 func enablePanelTrustTimer(m *hostops.Manifest) error {
 	const unitDir = "/etc/systemd/system"
 	if err := ensureTrustedDir(unitDir); err != nil {
 		return err
 	}
-	name := "komari-trust-renew-" + m.ServiceName
-	service := "[Unit]\nDescription=Verify Komari panel key rotation\nAfter=network-online.target\n" +
-		"[Service]\nType=oneshot\nTimeoutStartSec=45s\nExecStart=" + unitQuote(m.HostTool) +
-		" renew-panel-trust --manifest " + unitQuote(m.ManifestPath) + "\n"
-	timer := "[Unit]\nDescription=Verify Komari panel key rotation periodically\n" +
-		"[Timer]\nOnBootSec=5m\nOnUnitActiveSec=10m\nRandomizedDelaySec=1m\n" +
-		"[Install]\nWantedBy=timers.target\n"
+	name, service, timer := panelTrustTimerUnits(m)
 	for _, unit := range []struct{ suffix, content string }{{".service", service}, {".timer", timer}} {
 		if err := hostops.AtomicWrite(filepath.Join(unitDir, name+unit.suffix), []byte(unit.content), 0o644); err != nil {
 			return err
