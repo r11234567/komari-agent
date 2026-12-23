@@ -15,7 +15,77 @@ import (
 	"github.com/r11234567/komari-proto/signatures"
 )
 
-const panelUpgradeIntentSchema = "komari-agent-upgrade-v1"
+const (
+	panelUpgradeIntentSchema = "komari-agent-upgrade-v1"
+	panelUpgradeStatusSchema = "komari-agent-upgrade-status-v1"
+	panelUpgradeStatusFile   = "panel-upgrade-status.json"
+	maxUpgradeStatusMessage  = 512
+)
+
+// PanelUpgradeStatusReport is signed by the enrolled Agent key and sent to the
+// panel so operators can observe real-time upgrade progress and failure reasons.
+type PanelUpgradeStatusReport struct {
+	AgentID       string `json:"agent_id"`
+	Nonce         string `json:"nonce"`
+	TargetVersion string `json:"target_version"`
+	Phase         string `json:"phase"`
+	Message       string `json:"message"`
+	ReportedAt    string `json:"reported_at"`
+	Algorithm     string `json:"algorithm"`
+	Signature     string `json:"signature"`
+}
+
+func truncateStatusMessage(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if len(msg) <= maxUpgradeStatusMessage {
+		return msg
+	}
+	return msg[:maxUpgradeStatusMessage]
+}
+
+func panelUpgradeStatusSigningBytes(report PanelUpgradeStatusReport) ([]byte, error) {
+	tuple := []string{
+		panelUpgradeStatusSchema,
+		report.AgentID,
+		report.Nonce,
+		report.TargetVersion,
+		report.Phase,
+		report.Message,
+		report.ReportedAt,
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(tuple); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func signPanelUpgradeStatus(report PanelUpgradeStatusReport, alg securityv1.SignatureAlgorithm, priv []byte) (PanelUpgradeStatusReport, error) {
+	switch alg {
+	case signatures.MLDSA65:
+		report.Algorithm = "ML-DSA-65"
+	case signatures.Ed25519:
+		report.Algorithm = "Ed25519"
+	default:
+		return PanelUpgradeStatusReport{}, fmt.Errorf("unsupported status signing algorithm %s", alg)
+	}
+	report.Message = truncateStatusMessage(report.Message)
+	if report.ReportedAt == "" {
+		report.ReportedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	payload, err := panelUpgradeStatusSigningBytes(report)
+	if err != nil {
+		return PanelUpgradeStatusReport{}, err
+	}
+	sig, err := signatures.Sign(alg, priv, payload)
+	if err != nil {
+		return PanelUpgradeStatusReport{}, err
+	}
+	report.Signature = base64.StdEncoding.EncodeToString(sig)
+	return report, nil
+}
 
 // PanelUpgradeIntent is a panel-signed request asking komari-host to upgrade
 // the local installation to an exact publisher-signed release tag. It does not
@@ -293,7 +363,13 @@ func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, a
 			if normalizeUpgradeVersion(intent.TargetVersion) == normalizeUpgradeVersion(effectiveCurrent) {
 				return true, nil
 			}
-			if !allowDowngrade {
+			// Allow non-semver builds (e.g., Snapshot-* / dev-*) to upgrade automatically
+			// to a valid 3-part semver release without requiring --allow-downgrade.
+			_, targetErr := parseSemver(intent.TargetVersion)
+			_, currentErr := parseSemver(effectiveCurrent)
+			if targetErr == nil && currentErr != nil {
+				// Proceed to applied.Version deduplication check below.
+			} else if !allowDowngrade {
 				return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
 			}
 		} else {

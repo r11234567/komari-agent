@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/hostops"
@@ -59,13 +61,44 @@ func fetchHelper(args []string, out io.Writer) error {
 	return err
 }
 
+func configuredGHProxy() (base string, host string) {
+	raw := strings.TrimSpace(os.Getenv("KOMARI_GHPROXY"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("GH_PROXY"))
+	}
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return "", ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", ""
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return "", ""
+	}
+	return strings.TrimRight(raw, "/"), strings.ToLower(parsed.Hostname())
+}
+
+func releaseDownloadURL(version, asset string) string {
+	githubURL := "https://github.com/r11234567/komari-agent/releases/download/" + version + "/" + asset
+	if proxy, _ := configuredGHProxy(); proxy != "" {
+		return proxy + "/" + githubURL
+	}
+	return githubURL
+}
+
 func newReleaseClient() *http.Client {
+	_, proxyHost := configuredGHProxy()
 	return &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Port() != "" && req.URL.Port() != "443" {
 			return errors.New("invalid release redirect")
 		}
-		switch req.URL.Hostname() {
+		host := strings.ToLower(req.URL.Hostname())
+		switch host {
 		case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
+			return nil
+		}
+		if proxyHost != "" && host == proxyHost {
 			return nil
 		}
 		return errors.New("release redirected outside the fixed publisher hosts")
@@ -82,7 +115,7 @@ func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, c
 		return nil, signed, payload, errors.New("pin an independently verified release signing key first")
 	}
 	name := "komari-agent-rescue-" + runtime.GOOS + "-" + runtime.GOARCH
-	base := "https://github.com/r11234567/komari-agent/releases/download/" + version + "/" + name
+	base := releaseDownloadURL(version, name)
 	download := func(url string, limit int64) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {

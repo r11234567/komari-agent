@@ -2,6 +2,7 @@ package hostcmd
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,4 +208,75 @@ func TestCheckPanelUpgradePolicy(t *testing.T) {
 			t.Fatal("expected stale issued_at watermark to be rejected")
 		}
 	})
+
+	t.Run("allows Snapshot and dev builds to upgrade to stable semver", func(t *testing.T) {
+		for _, cur := range []string{"Snapshot-2612230953", "dev-abc1234"} {
+			skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+				TargetVersion: "1.2.101",
+				Nonce:         "nonce-snap",
+				IssuedAt:      t2,
+			}, cur, nil, false)
+			if err != nil || skip {
+				t.Fatalf("%s -> 1.2.101 expected allowed, got skip=%v err=%v", cur, skip, err)
+			}
+		}
+	})
+
+	t.Run("rejects stable semver to Snapshot without allow-downgrade", func(t *testing.T) {
+		_, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612230953",
+			Nonce:         "nonce-snap-down",
+			IssuedAt:      t2,
+		}, "1.2.101", nil, false)
+		if err == nil {
+			t.Fatal("expected stable -> Snapshot to be rejected without allowDowngrade")
+		}
+	})
+}
+
+func TestSignPanelUpgradeStatus(t *testing.T) {
+	longMsg := strings.Repeat("x", maxUpgradeStatusMessage+50)
+	for _, tc := range []struct {
+		name string
+		alg  securityv1.SignatureAlgorithm
+		want string
+	}{
+		{"ML-DSA-65", signatures.MLDSA65, "ML-DSA-65"},
+		{"Ed25519", signatures.Ed25519, "Ed25519"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, priv, err := signatures.Generate(tc.alg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := signPanelUpgradeStatus(PanelUpgradeStatusReport{
+				AgentID:       "agent-1",
+				Nonce:         "nonce-1",
+				TargetVersion: "1.2.101",
+				Phase:         "failed",
+				Message:       longMsg,
+				ReportedAt:    "2026-12-23T12:00:00Z",
+			}, tc.alg, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if signed.Algorithm != tc.want {
+				t.Fatalf("algorithm = %q, want %q", signed.Algorithm, tc.want)
+			}
+			if len(signed.Message) != maxUpgradeStatusMessage {
+				t.Fatalf("message len = %d, want %d", len(signed.Message), maxUpgradeStatusMessage)
+			}
+			payload, err := panelUpgradeStatusSigningBytes(signed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig, err := base64.StdEncoding.DecodeString(signed.Signature)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !signatures.Verify(tc.alg, pub, payload, sig) {
+				t.Fatal("expected signed upgrade status to verify")
+			}
+		})
+	}
 }

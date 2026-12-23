@@ -3,7 +3,9 @@
 package hostcmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/rescue"
 	"github.com/r11234567/komari-proto/signatures"
@@ -114,7 +117,7 @@ func downloadSignedComponent(ctx context.Context, t *hostops.Trust, component, v
 		return nil, signed, payload, errors.New("pin an independently verified release signing key first")
 	}
 	asset := component + "-" + runtime.GOOS + "-" + runtime.GOARCH
-	base := "https://github.com/r11234567/komari-agent/releases/download/" + version + "/" + asset
+	base := releaseDownloadURL(version, asset)
 	download := func(rawURL string, limit int64) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
@@ -170,6 +173,69 @@ func syncPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hosto
 	return syncPanelUpgradeWithOptionsLocked(m, t, policy, false, out)
 }
 
+func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent PanelUpgradeIntent, phase, message string) {
+	if intent.AgentID == "" || intent.Nonce == "" {
+		return
+	}
+	report := PanelUpgradeStatusReport{
+		AgentID:       intent.AgentID,
+		Nonce:         intent.Nonce,
+		TargetVersion: intent.TargetVersion,
+		Phase:         phase,
+		Message:       truncateStatusMessage(message),
+		ReportedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	// Persist locally so operators inspecting disk can always see the latest phase.
+	statusPath := filepath.Join(journalDir(m), panelUpgradeStatusFile)
+	if err := ensureTrustedDir(filepath.Dir(statusPath)); err == nil {
+		_ = hostops.WriteJSON(statusPath, report, 0o600)
+	}
+	store, err := credentials.Open(m.CredentialsFile)
+	if err != nil {
+		return
+	}
+	id, ok := store.Identity()
+	if !ok || id.PrivateKey == "" {
+		return
+	}
+	priv, err := base64.StdEncoding.DecodeString(id.PrivateKey)
+	if err != nil {
+		return
+	}
+	signed, err := signPanelUpgradeStatus(report, id.Algorithm(), priv)
+	clear(priv)
+	if err != nil {
+		return
+	}
+	body, err := json.Marshal(signed)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	httpClient, err := t.PanelHTTPClient(&http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	})
+	if err != nil {
+		return
+	}
+	endpoint := strings.TrimRight(t.Endpoint, "/") + "/api/agent-upgrade/status"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10))
+	_ = res.Body.Close()
+}
+
 func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
 	if err := noPendingHostTransaction(m); err != nil {
 		return err
@@ -192,29 +258,40 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	applied := readAppliedUpgradeRecord(m)
 	alreadyApplied, err := checkPanelUpgradePolicy(*intent, ReleaseVersion, applied, allowDowngrade)
 	if err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
 		return err
 	}
 	if alreadyApplied {
 		return nil
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
+	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries")
 	client := newReleaseClient()
 	agentBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-agent", intent.TargetVersion, client)
 	if err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
 		return err
 	}
 	hostBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-host", intent.TargetVersion, client)
 	if err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
 		return err
 	}
 	var helperBytes []byte
 	if policy.HelperInstalled {
 		helperBytes, _, _, err = downloadSignedComponent(ctx, t, "komari-agent-rescue", intent.TargetVersion, client)
 		if err != nil {
+			reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error())
 			return err
 		}
 	}
+	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement")
 	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentBytes, hostBytes, helperBytes, out); err != nil {
+		phase := "failed"
+		if strings.Contains(err.Error(), "previous binaries restored") {
+			phase = "rolled_back"
+		}
+		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error())
 		return err
 	}
 	recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
@@ -229,6 +306,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	}, 0o600); err != nil {
 		return err
 	}
+	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion)
 	return nil
 }
 
