@@ -128,7 +128,7 @@ launchctl() {{
         else:
             renderer = between(SH, 'elif [ "$init_system" = "launchd" ]; then', 'elif [ "$init_system" = "upstart" ]; then')
             renderer = renderer.replace('plist_dir="/Library/LaunchDaemons"', 'plist_dir="$test_root/LaunchDaemons"').replace('log_dir="/var/log"', 'log_dir="$test_root"')
-        seed = '\nprintf "{}" > "$credentials_path"\n' if enrolled else ""
+        seed = '\nmkdir -p "$(dirname "$credentials_path")" && printf "{}" > "$credentials_path"\n' if enrolled else ""
         script = setup + parser + paths + serializer + seed + manifest + renderer
         # Save the exact raw argv to verify service serialization independently.
         script += '\nprintf "%s\\0" "${komari_argv[@]}" > "$test_root/argv"\n'
