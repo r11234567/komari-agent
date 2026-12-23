@@ -38,6 +38,8 @@ func readServiceConfig(executable string) (*serviceConfig, error) {
 			if err := diagnoseMissingManifest(realPath); err != nil {
 				return nil, err
 			}
+			explicitCreds := flags != nil && strings.TrimSpace(flags.CredentialsFile) != ""
+			return discoverRegisteredServiceManifest(explicitCreds)
 		}
 		return nil, nil
 	}

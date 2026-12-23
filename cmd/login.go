@@ -163,6 +163,9 @@ is the step where a human decides this machine may join.`,
 		if enrolled, ok := store.Identity(); ok {
 			printPanelSigningKeys(cmd.OutOrStdout(), enrolled.ControlPlaneKeys)
 		}
+		if installedService == nil && !cmd.Flags().Changed("credentials-file") {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Note: no installed service manifest was found; using standalone credentials path %s.\n", store.Path())
+		}
 		fmt.Printf("Credentials stored at %s\n", store.Path())
 		if !identity.RefreshTokenExpiresAt.IsZero() {
 			fmt.Printf("Sign-in valid until %s (renewed automatically)\n",

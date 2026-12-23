@@ -1576,18 +1576,17 @@ if [[ ! "$service_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
 fi
 [[ "$target_dir" = /* ]] || target_dir="$PWD/$target_dir"
 komari_agent_path="${target_dir}/agent"
-runtime_state_path="${runtime_state_override:-${target_dir}/runtime-config.json}"
-# Credentials and privileged state live beside the installation rather than in
+# Credentials and privileged state live under $target_dir/state rather than in
 # a user home. The service runs as an unprivileged account whose home may not
 # exist, and the separately privileged helper has to read the same files
 # without guessing which user installed the Agent.
-credentials_path="${credentials_override:-${target_dir}/credentials.json}"
-privileged_state_path="${privileged_state_override:-${target_dir}/privileged.json}"
-replay_state_path="${replay_state_override:-${target_dir}/nonces.json}"
-[[ "$runtime_state_path" = /* ]] || runtime_state_path="$target_dir/$runtime_state_path"
-[[ "$credentials_path" = /* ]] || credentials_path="$target_dir/$credentials_path"
-[[ "$privileged_state_path" = /* ]] || privileged_state_path="$target_dir/$privileged_state_path"
-[[ "$replay_state_path" = /* ]] || replay_state_path="$target_dir/$replay_state_path"
+runtime_state_path="${runtime_state_override:-$target_dir/state/runtime-config.json}"
+credentials_path="${credentials_override:-$target_dir/state/credentials.json}"
+privileged_state_path="${privileged_state_override:-$target_dir/state/privileged.json}"
+replay_state_path="${replay_state_override:-$target_dir/state/nonces.json}"
+for name in runtime_state_path credentials_path privileged_state_path replay_state_path; do
+    [[ "${!name}" = /* ]] || printf -v "$name" '%s/%s' "$target_dir" "${!name}"
+done
 
 echo -e "${WHITE}===========================================${NC}"
 echo -e "${WHITE}    Komari Agent Installation Script     ${NC}"
@@ -1885,13 +1884,6 @@ for name in ("credentials.json", "runtime-config.json", "privileged.json", "nonc
         finally:
             os.unlink(temporary)
 PY
-runtime_state_path="${runtime_state_override:-$target_dir/state/runtime-config.json}"
-credentials_path="${credentials_override:-$target_dir/state/credentials.json}"
-privileged_state_path="${privileged_state_override:-$target_dir/state/privileged.json}"
-replay_state_path="${replay_state_override:-$target_dir/state/nonces.json}"
-for name in runtime_state_path credentials_path privileged_state_path replay_state_path; do
-    [[ "${!name}" = /* ]] || printf -v "$name" '%s/%s' "$target_dir" "${!name}"
-done
 
 if [ -L "$komari_agent_path" ] || { [ -e "$komari_agent_path" ] && [ ! -f "$komari_agent_path" ]; }; then
     log_error "Invalid existing executable path: $komari_agent_path"
