@@ -1,8 +1,11 @@
 package clientcore
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,9 +65,36 @@ func openTrafficSpool(dir string) (*trafficSpool, func(), error) {
 	return spool, release, nil
 }
 
+func isJSONCorruptError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &syntaxErr) ||
+		errors.As(err, &typeErr) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (s *trafficSpool) load() error {
+	needsSync := false
+	sawLoss := false
+	lossGapAt := time.Time{}
+	recordLoss := func(seq uint64) {
+		sawLoss = true
+		if lossGapAt.IsZero() && !s.state.LastObserved.IsZero() {
+			lossGapAt = s.state.LastObserved
+		}
+		if seq > s.state.Sequence {
+			s.state.Sequence = seq
+		}
+	}
+
 	if err := hostops.ReadJSON(filepath.Join(s.dir, "state.json"), &s.state, false); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		if !isJSONCorruptError(err) {
+			return err
+		}
+		log.Printf("Traffic spool state.json is corrupt; resetting state: %v", err)
+		s.state = trafficSpoolState{Stream: uuid.NewString()}
+		sawLoss = true
 	}
 	if s.state.Stream == "" {
 		s.state.Stream = uuid.NewString()
@@ -80,30 +110,84 @@ func (s *trafficSpool) load() error {
 		if !strings.HasSuffix(entry.Name(), ".sample") {
 			continue
 		}
+		fullPath := filepath.Join(s.dir, entry.Name())
+		if !entry.Type().IsRegular() {
+			log.Printf("Skipping non-regular traffic spool entry %q", entry.Name())
+			continue
+		}
 		seq, err := strconv.ParseUint(strings.TrimSuffix(entry.Name(), ".sample"), 10, 64)
-		if err != nil || seq == 0 || !entry.Type().IsRegular() || entry.Name() != sampleFilename(seq) {
-			return errors.New("invalid traffic spool file")
+		if err != nil || seq == 0 || entry.Name() != sampleFilename(seq) {
+			log.Printf("Discarding malformed traffic spool file %q", entry.Name())
+			if remErr := os.Remove(fullPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				log.Printf("Failed to remove malformed traffic spool file %q: %v", entry.Name(), remErr)
+			} else {
+				needsSync = true
+			}
+			recordLoss(0)
+			continue
 		}
 		if seq <= s.state.Acknowledged {
-			if err := os.Remove(filepath.Join(s.dir, entry.Name())); err != nil {
-				return err
+			if remErr := os.Remove(fullPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				log.Printf("Failed to remove acknowledged traffic spool file %q: %v", entry.Name(), remErr)
+			} else {
+				needsSync = true
 			}
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
-			return err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			log.Printf("Skipping unreadable traffic spool file %q: %v", entry.Name(), err)
+			recordLoss(seq)
+			continue
 		}
-		if info.Size() > 16<<10 || info.Size() > int64(trafficSpoolBytes-s.bytes) {
-			return errors.New("traffic spool exceeds its size budget")
+		if info.Size() > 16<<10 {
+			log.Printf("Discarding oversized traffic spool file %q (%d bytes)", entry.Name(), info.Size())
+			if remErr := os.Remove(fullPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				log.Printf("Failed to remove oversized traffic spool file %q: %v", entry.Name(), remErr)
+			} else {
+				needsSync = true
+			}
+			recordLoss(seq)
+			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.dir, entry.Name()))
+		data, err := os.ReadFile(fullPath)
 		if err != nil {
-			return err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			log.Printf("Skipping unreadable traffic spool file %q: %v", entry.Name(), err)
+			recordLoss(seq)
+			continue
 		}
 		var sample metricsv1.TrafficSample
-		if err := proto.Unmarshal(data, &sample); err != nil || sample.Sequence != seq || sample.ObservedAt == nil || sample.ObservedAt.CheckValid() != nil {
-			return errors.New("invalid persisted traffic sample")
+		if len(data) > 16<<10 || proto.Unmarshal(data, &sample) != nil || sample.Sequence != seq || sample.ObservedAt == nil || sample.ObservedAt.CheckValid() != nil {
+			log.Printf("Discarding corrupt traffic spool sample %q", entry.Name())
+			if remErr := os.Remove(fullPath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				log.Printf("Failed to remove corrupt traffic spool sample %q: %v", entry.Name(), remErr)
+			} else {
+				needsSync = true
+			}
+			recordLoss(seq)
+			continue
+		}
+		if s.bytes+len(data) > trafficSpoolBytes {
+			evictCount := 0
+			evictBytes := 0
+			for evictCount < len(s.pending) && s.bytes-evictBytes+len(data) > trafficSpoolBytes {
+				evictBytes += s.pending[evictCount].size
+				evictCount++
+			}
+			if evictCount > 0 {
+				if err := s.noteGapLocked(s.pending[0].sample.ObservedAt.AsTime()); err != nil {
+					return err
+				}
+				if err := s.removePrefix(evictCount); err != nil {
+					return err
+				}
+			}
 		}
 		s.pending = append(s.pending, pendingTrafficSample{sample: &sample, size: len(data)})
 		s.bytes += len(data)
@@ -114,6 +198,21 @@ func (s *trafficSpool) load() error {
 				s.state.Gap = time.Time{}
 			}
 		}
+	}
+	if sawLoss {
+		gapAt := lossGapAt
+		if gapAt.IsZero() {
+			gapAt = s.state.LastObserved
+		}
+		if gapAt.IsZero() {
+			gapAt = time.Now().UTC()
+		}
+		if s.state.Gap.IsZero() || gapAt.Before(s.state.Gap) {
+			s.state.Gap = gapAt
+		}
+	}
+	if needsSync {
+		_ = statelock.SyncDirectory(s.dir)
 	}
 	return s.saveState()
 }

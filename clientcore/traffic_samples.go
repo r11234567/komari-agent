@@ -20,9 +20,21 @@ const agentTrafficAccountingHeader = "X-Komari-Agent-Traffic-Accounting"
 func (c *Client) runTrafficSamples(ctx context.Context, identity credentials.Identity) {
 	binding := sha256.Sum256([]byte(identity.Endpoint + "\n" + identity.AgentID + "\n" + identity.PublicKey + "\n" + identity.EnrolledAt.UTC().Format(time.RFC3339Nano)))
 	dir := filepath.Join(filepath.Dir(c.credentialStore.Path()), fmt.Sprintf("traffic-pending-%x", binding[:16]))
-	spool, release, err := openTrafficSpool(dir)
-	if err != nil {
-		log.Printf("Traffic queue unavailable: %v", err)
+	var spool *trafficSpool
+	var release func()
+	var retry retryPolicy
+	for ctx.Err() == nil {
+		var err error
+		spool, release, err = openTrafficSpool(dir)
+		if err == nil {
+			break
+		}
+		log.Printf("Traffic queue unavailable (will retry): %v", err)
+		if !retry.Wait(ctx, err) {
+			return
+		}
+	}
+	if spool == nil {
 		return
 	}
 	defer release()
