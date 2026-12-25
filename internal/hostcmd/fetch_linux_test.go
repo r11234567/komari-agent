@@ -70,9 +70,14 @@ func releaseFixtureClient(t *testing.T, binary, metadata []byte, calls *int) *ht
 func TestRescueDownloadVerifiesFixedPublisherAndSignature(t *testing.T) {
 	trust, binary, metadata := helperReleaseFixture(t)
 	calls := 0
-	got, _, payload, err := downloadHelper(context.Background(), trust, "ci-stage6", releaseFixtureClient(t, binary, metadata, &calls))
-	if err != nil || !bytes.Equal(got, binary) || payload.Version != "ci-stage6" || calls != 2 {
+	destDir := t.TempDir()
+	gotPath, _, payload, err := downloadHelperToFile(context.Background(), trust, "ci-stage6", releaseFixtureClient(t, binary, metadata, &calls), destDir)
+	if err != nil || payload.Version != "ci-stage6" || calls != 2 {
 		t.Fatalf("download: version=%s calls=%d error=%v", payload.Version, calls, err)
+	}
+	got, err := os.ReadFile(gotPath)
+	if err != nil || !bytes.Equal(got, binary) {
+		t.Fatalf("staged helper bytes mismatch: err=%v len=%d", err, len(got))
 	}
 	for _, tc := range []struct {
 		name             string
@@ -83,14 +88,22 @@ func TestRescueDownloadVerifiesFixedPublisherAndSignature(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			if _, _, _, err := downloadHelper(context.Background(), trust, "ci-stage6", releaseFixtureClient(t, tc.binary, tc.metadata, &calls)); err == nil {
+			badDir := t.TempDir()
+			if _, _, _, err := downloadHelperToFile(context.Background(), trust, "ci-stage6", releaseFixtureClient(t, tc.binary, tc.metadata, &calls), badDir); err == nil {
 				t.Fatal("unverified download accepted")
+			}
+			if entries, err := os.ReadDir(badDir); err != nil || len(entries) != 0 {
+				t.Fatalf("expected clean dir on failure, got %v (err=%v)", entries, err)
 			}
 		})
 	}
 	other, _, _ := helperReleaseFixture(t)
-	if _, _, _, err = downloadHelper(context.Background(), other, "ci-stage6", releaseFixtureClient(t, binary, metadata, &calls)); err == nil {
+	otherDir := t.TempDir()
+	if _, _, _, err = downloadHelperToFile(context.Background(), other, "ci-stage6", releaseFixtureClient(t, binary, metadata, &calls), otherDir); err == nil {
 		t.Fatal("wrong publisher key accepted")
+	}
+	if entries, err := os.ReadDir(otherDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected clean dir on wrong publisher key, got %v (err=%v)", entries, err)
 	}
 	for _, tc := range []struct {
 		name         string
@@ -107,7 +120,7 @@ func TestRescueDownloadVerifiesFixedPublisherAndSignature(t *testing.T) {
 				}
 				return &http.Response{StatusCode: tc.status, ContentLength: tc.length, Body: io.NopCloser(strings.NewReader(""))}, nil
 			})}
-			if _, _, _, err := downloadHelper(context.Background(), trust, "ci-stage6", client); err == nil {
+			if _, _, _, err := downloadHelperToFile(context.Background(), trust, "ci-stage6", client, t.TempDir()); err == nil {
 				t.Fatal("unavailable release accepted")
 			}
 		})
@@ -153,9 +166,15 @@ func TestPostQuantumRescueDownloadSelectsOnlyItsPublisherManifest(t *testing.T) 
 			}
 			return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewReader(data))}, nil
 		})}
-		got, _, _, err := downloadHelper(t.Context(), trust, "ci-stage6", client)
-		if status == http.StatusOK && (err != nil || calls != 2 || !bytes.Equal(got, binary)) {
-			t.Fatalf("PQ download: calls=%d err=%v", calls, err)
+		gotPath, _, _, err := downloadHelperToFile(t.Context(), trust, "ci-stage6", client, t.TempDir())
+		if status == http.StatusOK {
+			if err != nil || calls != 2 {
+				t.Fatalf("PQ download: calls=%d err=%v", calls, err)
+			}
+			got, readErr := os.ReadFile(gotPath)
+			if readErr != nil || !bytes.Equal(got, binary) {
+				t.Fatalf("PQ staged bytes mismatch: err=%v", readErr)
+			}
 		}
 		if status == http.StatusNotFound && (err == nil || calls != 1) {
 			t.Fatalf("missing PQ profile: calls=%d err=%v", calls, err)
@@ -218,17 +237,21 @@ func TestHostRescuePrepareOnDemand(t *testing.T) {
 	trust, binary, metadata := helperReleaseFixture(t)
 	calls := 0
 	client := releaseFixtureClient(t, binary, metadata, &calls)
-	got, version, err := prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, os.Stdout)
-	if err != nil || version != "ci-stage6" || !bytes.Equal(got, binary) || calls != 2 {
+	gotPath, version, err := prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, t.TempDir(), os.Stdout)
+	if err != nil || version != "ci-stage6" || calls != 2 {
 		t.Fatalf("automatic first download: calls=%d version=%s error=%v", calls, version, err)
 	}
-	if _, _, err = prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, os.Stdout); err != nil || calls != 2 {
+	got, err := os.ReadFile(gotPath)
+	if err != nil || !bytes.Equal(got, binary) {
+		t.Fatalf("prepared helper bytes mismatch: err=%v", err)
+	}
+	if _, _, err = prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, t.TempDir(), os.Stdout); err != nil || calls != 2 {
 		t.Fatalf("verified cache should avoid download: calls=%d error=%v", calls, err)
 	}
 	if err = hostops.AtomicWrite(path, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, os.Stdout); err == nil || calls != 2 {
+	if _, _, err = prepareHelper(context.Background(), m, trust, "", "", "ci-stage6", client, t.TempDir(), os.Stdout); err == nil || calls != 2 {
 		t.Fatal("tampered cache accepted or fetched without diagnosing corruption")
 	}
 }

@@ -105,18 +105,18 @@ func newReleaseClient() *http.Client {
 	}}
 }
 
-func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, client *http.Client) ([]byte, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
+func downloadHelperToFile(ctx context.Context, trust *hostops.Trust, version string, client *http.Client, destDir string) (string, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
 	var signed hostops.ReleaseManifest
 	var payload hostops.ReleasePayload
 	if err := validateReleaseTag(version); err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
 	if len(trust.ReleaseKeys) == 0 {
-		return nil, signed, payload, errors.New("pin an independently verified release signing key first")
+		return "", signed, payload, errors.New("pin an independently verified release signing key first")
 	}
 	name := "komari-agent-rescue-" + runtime.GOOS + "-" + runtime.GOARCH
 	base := releaseDownloadURL(version, name)
-	download := func(url string, limit int64) ([]byte, error) {
+	downloadMeta := func(url string, limit int64) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return nil, err
@@ -139,28 +139,40 @@ func downloadHelper(ctx context.Context, trust *hostops.Trust, version string, c
 	if trust.ReleaseAlgorithm() == signatures.MLDSA65 {
 		manifestSuffix = ".release.pq.json"
 	}
-	metadata, err := download(base+manifestSuffix, 16<<10)
+	metadata, err := downloadMeta(base+manifestSuffix, 16<<10)
 	if err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
 	if err = json.Unmarshal(metadata, &signed); err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
-	binary, err := download(base, 256<<20)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 	if err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
-	payload, err = hostops.VerifyRelease(trust, signed, binary)
+	res, err := client.Do(req)
 	if err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.ContentLength > 256<<20 {
+		return "", signed, payload, errors.New("release asset unavailable or exceeds size limit")
+	}
+	stagedPath := filepath.Join(destDir, "komari-agent-rescue")
+	digest, err := copyAndVerifyELF(res.Body, stagedPath, 256<<20)
+	if err != nil {
+		return "", signed, payload, err
+	}
+	payload, err = hostops.VerifyComponentReleaseDigestWithPublisher(trust.ReleaseAlgorithm(), trust.ReleaseKeys, signed, digest, "komari-agent-rescue")
+	if err != nil {
+		_ = os.Remove(stagedPath)
+		return "", signed, payload, err
 	}
 	if payload.Version != version {
-		return nil, signed, payload, errors.New("signed release does not match the requested exact tag")
+		_ = os.Remove(stagedPath)
+		return "", signed, payload, errors.New("signed release does not match the requested exact tag")
 	}
-	if len(binary) < 4 || string(binary[:4]) != "\x7fELF" {
-		return nil, signed, payload, errors.New("Linux helper must be ELF")
-	}
-	return binary, signed, payload, nil
+	return stagedPath, signed, payload, nil
 }
 
 func helperCache(m *hostops.Manifest) string {
@@ -169,79 +181,77 @@ func helperCache(m *hostops.Manifest) string {
 
 // cacheHelper is called only by a root CLI holding the host lock. Caller apply
 // has already obtained fresh PAM authentication; fetch-helper only stages files.
-func cacheHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust, version string, client *http.Client) ([]byte, hostops.ReleasePayload, error) {
-	binary, signed, payload, err := downloadHelper(ctx, trust, version, client)
-	if err != nil {
-		return nil, payload, err
-	}
+func cacheHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust, version string, client *http.Client) (string, hostops.ReleasePayload, error) {
 	path := helperCache(m)
-	if err = ensureTrustedDir(filepath.Dir(path)); err != nil {
-		return nil, payload, err
+	if err := ensureTrustedDir(filepath.Dir(path)); err != nil {
+		return "", hostops.ReleasePayload{}, err
 	}
-	if err = hostops.AtomicWrite(path, binary, 0o600); err != nil {
-		return nil, payload, err
+	stageDir, err := os.MkdirTemp(filepath.Dir(path), "stage-")
+	if err != nil {
+		return "", hostops.ReleasePayload{}, err
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return "", hostops.ReleasePayload{}, err
+	}
+	stagedPath, signed, payload, err := downloadHelperToFile(ctx, trust, version, client, stageDir)
+	if err != nil {
+		return "", payload, err
+	}
+	if err = hostops.AtomicCopyFile(path, stagedPath, 0o600); err != nil {
+		return "", payload, err
 	}
 	if err = hostops.WriteJSON(path+".release.json", signed, 0o644); err != nil {
-		return nil, payload, err
+		return "", payload, err
 	}
-	return binary, payload, nil
+	return path, payload, nil
 }
 
-func readHelper(trust *hostops.Trust, artifact, release string) ([]byte, hostops.ReleasePayload, error) {
-	binary, signed, err := readStagedHelper(artifact, release)
-	if err != nil {
-		return nil, hostops.ReleasePayload{}, err
-	}
-	payload, err := hostops.VerifyRelease(trust, signed, binary)
-	if err != nil {
-		return nil, payload, err
-	}
-	return binary, payload, nil
-}
-
-func readStagedHelper(artifact, release string) ([]byte, hostops.ReleaseManifest, error) {
+func stageVerifiedHelper(trust *hostops.Trust, artifact, release, dstPath string) (hostops.ReleasePayload, error) {
 	var signed hostops.ReleaseManifest
 	if err := hostops.ReadJSON(release, &signed, true); err != nil {
-		return nil, signed, err
+		return hostops.ReleasePayload{}, err
 	}
-	if err := hostops.TrustedPath(artifact); err != nil {
-		return nil, signed, err
-	}
-	st, err := os.Stat(artifact)
+	digest, err := stageVerifiedELFFile(artifact, dstPath, 256<<20)
 	if err != nil {
-		return nil, signed, err
+		return hostops.ReleasePayload{}, err
 	}
-	if st.Size() > 256<<20 || !st.Mode().IsRegular() {
-		return nil, signed, errors.New("invalid helper artifact")
-	}
-	binary, err := os.ReadFile(artifact)
+	payload, err := hostops.VerifyComponentReleaseDigestWithPublisher(trust.ReleaseAlgorithm(), trust.ReleaseKeys, signed, digest, "komari-agent-rescue")
 	if err != nil {
-		return nil, signed, err
+		_ = os.Remove(dstPath)
+		return payload, err
 	}
-	if len(binary) < 4 || string(binary[:4]) != "\x7fELF" {
-		return nil, signed, errors.New("Linux helper must be ELF")
-	}
-	return binary, signed, nil
+	return payload, nil
 }
 
-func prepareHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust, artifact, release, version string, client *http.Client, out io.Writer) ([]byte, string, error) {
+func prepareHelper(ctx context.Context, m *hostops.Manifest, trust *hostops.Trust, artifact, release, version string, client *http.Client, stageDir string, out io.Writer) (string, string, error) {
+	stagedPath := filepath.Join(stageDir, "komari-agent-rescue")
 	if artifact != "" {
-		binary, payload, err := readHelper(trust, artifact, release)
-		return binary, payload.Version, err
+		payload, err := stageVerifiedHelper(trust, artifact, release, stagedPath)
+		if err != nil {
+			return "", "", err
+		}
+		return stagedPath, payload.Version, nil
 	}
 	if err := validateReleaseTag(version); err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	path := helperCache(m)
-	binary, payload, err := readHelper(trust, path, path+".release.json")
+	payload, err := stageVerifiedHelper(trust, path, path+".release.json", stagedPath)
 	if err == nil && payload.Version == version {
 		fmt.Fprintf(out, "Using verified cached rescue release %s.\n", version)
-		return binary, payload.Version, nil
+		return stagedPath, payload.Version, nil
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, "", fmt.Errorf("invalid rescue cache: %w", err)
+		return "", "", fmt.Errorf("invalid rescue cache: %w", err)
 	}
 	fmt.Fprintf(out, "Fetching rescue release %s from the fixed publisher for %s/%s; verifying signature and SHA-256 before changing services.\n", version, runtime.GOOS, runtime.GOARCH)
-	binary, payload, err = cacheHelper(ctx, m, trust, version, client)
-	return binary, payload.Version, err
+	cachedPath, payload, err := cacheHelper(ctx, m, trust, version, client)
+	if err != nil {
+		return "", "", err
+	}
+	if err := hostops.AtomicCopyFile(stagedPath, cachedPath, 0o600); err != nil {
+		return "", "", err
+	}
+	return stagedPath, payload.Version, nil
 }

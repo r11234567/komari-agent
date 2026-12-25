@@ -3,8 +3,6 @@
 package hostcmd
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -55,32 +53,19 @@ func ensureTrustedDir(dir string) error {
 	}
 	return hostops.TrustedPath(dir)
 }
-func verifiedArtifact(path, want string) ([]byte, error) {
+func stageVerifiedArtifact(srcPath, dstPath, want string) error {
 	if len(want) != 64 {
-		return nil, errors.New("a trusted SHA-256 digest is required")
+		return errors.New("a trusted SHA-256 digest is required")
 	}
-	if err := hostops.TrustedPath(path); err != nil {
-		return nil, err
-	}
-	st, err := os.Stat(path)
+	digest, err := stageVerifiedELFFile(srcPath, dstPath, 256<<20)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if !st.Mode().IsRegular() || st.Size() > 256<<20 {
-		return nil, errors.New("invalid binary size or type")
+	if !strings.EqualFold(want, digest) {
+		_ = os.Remove(dstPath)
+		return errors.New("artifact checksum mismatch")
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(b)
-	if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
-		return nil, errors.New("artifact checksum mismatch")
-	}
-	if len(b) < 4 || string(b[:4]) != "\x7fELF" {
-		return nil, errors.New("Linux ELF executable required")
-	}
-	return b, nil
+	return nil
 }
 
 func update(args []string, out io.Writer) (result error) {
@@ -121,10 +106,6 @@ func update(args []string, out io.Writer) (result error) {
 	if err = hostops.TrustedPath(m.Executable); err != nil {
 		return err
 	}
-	data, err := verifiedArtifact(*artifact, *digest)
-	if err != nil {
-		return err
-	}
 	if err := ensureExecutionAccount(); err != nil {
 		return err
 	}
@@ -132,11 +113,20 @@ func update(args []string, out io.Writer) (result error) {
 	if err = ensureTrustedDir(journal); err != nil {
 		return err
 	}
-	old, err := os.ReadFile(m.Executable)
+	stageDir, err := os.MkdirTemp(journal, "stage-")
 	if err != nil {
 		return err
 	}
-	if err = hostops.AtomicWrite(filepath.Join(journal, "agent.previous"), old, 0o700); err != nil {
+	defer os.RemoveAll(stageDir)
+	if err = os.Chmod(stageDir, 0o700); err != nil {
+		return err
+	}
+	stagedAgent := filepath.Join(stageDir, "agent")
+	if err = stageVerifiedArtifact(*artifact, stagedAgent, *digest); err != nil {
+		return err
+	}
+	prevPath := filepath.Join(journal, "agent.previous")
+	if err = hostops.AtomicCopyFile(prevPath, m.Executable, 0o700); err != nil {
 		return err
 	}
 	if err = hostops.WriteJSON(filepath.Join(journal, "update.json"), map[string]any{"phase": "prepared", "sha256": *digest, "service": m.ServiceName, "at": time.Now().UTC()}, 0o600); err != nil {
@@ -149,7 +139,7 @@ func update(args []string, out io.Writer) (result error) {
 		if result == nil {
 			return
 		}
-		if restoreErr := hostops.AtomicWrite(m.Executable, old, 0o755); restoreErr != nil {
+		if restoreErr := hostops.AtomicCopyFile(m.Executable, prevPath, 0o755); restoreErr != nil {
 			result = fmt.Errorf("update failed: %v; Agent rollback failed: %w; backup=%s", result, restoreErr, journal)
 			return
 		}
@@ -157,7 +147,7 @@ func update(args []string, out io.Writer) (result error) {
 			result = fmt.Errorf("update failed: %v; previous Agent restored but journal write failed: %w", result, journalErr)
 		}
 	}()
-	if err = hostops.AtomicWrite(m.Executable, data, 0o755); err != nil {
+	if err = hostops.AtomicCopyFile(m.Executable, stagedAgent, 0o755); err != nil {
 		return err
 	}
 	if err = hostops.WriteJSON(filepath.Join(journal, "update.json"), map[string]any{"phase": "binary_replaced", "sha256": *digest, "service": m.ServiceName, "at": time.Now().UTC()}, 0o600); err != nil {
@@ -334,8 +324,16 @@ func migrate(args []string, out io.Writer) error {
 	}
 	defer unlock()
 
-	binary, err := verifiedArtifact(*artifact, *digest)
+	stageDir, err := os.MkdirTemp("", "komari-migrate-stage-")
 	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	if err = os.Chmod(stageDir, 0o700); err != nil {
+		return err
+	}
+	stagedAgent := filepath.Join(stageDir, "agent")
+	if err = stageVerifiedArtifact(*artifact, stagedAgent, *digest); err != nil {
 		return err
 	}
 	if err := ensureExecutionAccount(); err != nil {
@@ -352,8 +350,8 @@ func migrate(args []string, out io.Writer) error {
 	if err = hostops.TrustedPath(self); err != nil {
 		return err
 	}
-	hostBinary, err := os.ReadFile(self)
-	if err != nil {
+	stagedHost := filepath.Join(stageDir, "host")
+	if err = hostops.AtomicCopyFile(stagedHost, self, 0o600); err != nil {
 		return err
 	}
 	m := &plan.Manifest
@@ -419,10 +417,10 @@ func migrate(args []string, out io.Writer) error {
 			return err
 		}
 	}
-	if err = hostops.AtomicWrite(m.Executable, binary, 0o755); err != nil {
+	if err = hostops.AtomicCopyFile(m.Executable, stagedAgent, 0o755); err != nil {
 		return err
 	}
-	if err = hostops.AtomicWrite(m.HostTool, hostBinary, 0o755); err != nil {
+	if err = hostops.AtomicCopyFile(m.HostTool, stagedHost, 0o755); err != nil {
 		return err
 	}
 	if err = hostops.AtomicWriteOwned(m.ConfigFile, bootstrapData, 0o640, 0, bootstrapGID); err != nil {
