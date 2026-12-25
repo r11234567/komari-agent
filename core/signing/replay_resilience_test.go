@@ -57,6 +57,51 @@ func TestReplayGuardBackupFallbackAndCrossInstanceReload(t *testing.T) {
 	}
 }
 
+func TestReplayGuardSameTickReplaceAndMissingPrimaryRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nonces.json")
+	g1 := NewReplayGuard(path)
+	g2 := NewReplayGuard(path)
+	exp := time.Now().Add(10 * time.Minute)
+
+	// Same-size, same-tick atomic replace via sibling ReplayGuard must reload via os.SameFile.
+	if err := g1.Consume("nonce-aaaa", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := g2.Consume("nonce-bbbb", exp); err != nil {
+		t.Fatal(err)
+	}
+	if !g1.Seen("nonce-bbbb") {
+		t.Fatal("g1 did not detect atomic replace of nonces.json for same-tick/same-size write")
+	}
+	if err := g1.Consume("nonce-bbbb", exp); err == nil {
+		t.Fatal("g1 must reject nonce-bbbb already consumed by sibling ReplayGuard")
+	}
+
+	// Delete primary while valid .bak exists (contains nonce-aaaa from before nonce-bbbb write).
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	g3 := NewReplayGuard(path)
+	if !g3.Seen("nonce-aaaa") {
+		t.Fatal("fresh ReplayGuard did not recover backed-up nonce-aaaa when primary was deleted")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected nonces.json to be healed from .bak: %v", err)
+	}
+
+	// Delete primary and corrupt .bak; must fail closed.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".bak", []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g4 := NewReplayGuard(path)
+	if err := g4.Consume("nonce-cccc", exp); err == nil {
+		t.Fatal("ReplayGuard must fail closed when primary is deleted and backup is corrupt")
+	}
+}
+
 func TestVerifyEnvelopeSignaturesAllowsClockSkew(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {

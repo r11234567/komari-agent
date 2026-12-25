@@ -269,8 +269,17 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	if err := noPendingHostTransaction(m); err != nil {
 		return err
 	}
-	if err := rejectPendingSoftwareUpgrade(m); err != nil {
+	pending, pendingBackup, err := pendingSoftwareUpgrade(m)
+	if err != nil {
 		return err
+	}
+	if pending != nil {
+		if err := pendingUpgradeMatchesPolicy(pending, policy.HelperInstalled); err != nil {
+			return err
+		}
+		if _, err := readUpgradeBackups(m, pending, pendingBackup); err != nil {
+			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
@@ -289,6 +298,9 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	if err != nil {
 		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
+	}
+	if pending != nil {
+		alreadyApplied = false
 	}
 	if alreadyApplied {
 		if applied == nil || applied.Nonce != intent.Nonce {
@@ -330,7 +342,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		}
 	}
 	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
-	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentBytes, hostBytes, helperBytes, out); err != nil {
+	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentBytes, hostBytes, helperBytes, pending, pendingBackup, out); err != nil {
 		phase := "failed"
 		if strings.Contains(err.Error(), "previous binaries restored") {
 			phase = "rolled_back"
@@ -354,7 +366,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	return nil
 }
 
-func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, version string, agentBytes, hostBytes, helperBytes []byte, out io.Writer) (result error) {
+func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, version string, agentBytes, hostBytes, helperBytes []byte, pending *softwareUpgrade, pendingBackup string, out io.Writer) (result error) {
 	if err := ensureExecutionAccount(); err != nil {
 		return err
 	}
@@ -362,13 +374,25 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 	paths := []string{m.Executable, m.HostTool}
 	modes := []os.FileMode{0o755, 0o755}
 	replacements := [][]byte{agentBytes, hostBytes}
+	var originals [][]byte
+	if pending != nil {
+		var err error
+		originals, err = readUpgradeBackups(m, pending, pendingBackup)
+		if err != nil {
+			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
+		}
+	}
 	if policy.HelperInstalled {
 		units = append(units, helperUnit(m))
 		paths = upgradePaths(m)
 		modes = []os.FileMode{0o755, 0o755, 0o755, 0o600}
 		replacements = [][]byte{agentBytes, hostBytes, helperBytes}
+		configPath := helperConfig(m)
+		if pending != nil {
+			configPath = filepath.Join(pendingBackup, "3")
+		}
 		var cfg rescue.Config
-		if err := hostops.ReadJSON(helperConfig(m), &cfg, true); err != nil {
+		if err := hostops.ReadJSON(configPath, &cfg, true); err != nil {
 			return err
 		}
 		if err := validateUpgradeConfig(m, t, cfg); err != nil {
@@ -399,53 +423,70 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 		replacements = append(replacements, cfgBytes)
 	}
 	active := make([]bool, len(units))
-	for i, unit := range units {
+	backup := pendingBackup
+	previousAttempt := ""
+	if pending != nil {
+		active, modes = pending.Active, pending.Modes
+		previousAttempt = fmt.Sprintf("attempt-%d.json", time.Now().UnixNano())
+		previousBytes, err := os.ReadFile(filepath.Join(backup, "upgrade.json"))
+		if err != nil {
+			return err
+		}
+		if err := hostops.AtomicWrite(filepath.Join(backup, previousAttempt), previousBytes, 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Recovering pending upgrade phase=%s version=%s using original protected backups; previous attempt=%s/%s\n", pending.Phase, pending.Version, backup, previousAttempt)
+	} else {
+		for i, unit := range units {
+			var err error
+			active[i], err = upgradeServiceActive(unit, i == 1)
+			if err != nil {
+				return err
+			}
+		}
+		parent := journalDir(m)
+		if err := ensureTrustedDir(parent); err != nil {
+			return err
+		}
+		originals = make([][]byte, len(paths))
+		for i, path := range paths {
+			if err := hostops.TrustedPath(path); err != nil {
+				return err
+			}
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<20 {
+				return fmt.Errorf("invalid installed upgrade file: %s", path)
+			}
+			originals[i], err = os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			modes[i] = info.Mode().Perm()
+		}
 		var err error
-		active[i], err = upgradeServiceActive(unit, i == 1)
+		backup, err = os.MkdirTemp(parent, "upgrade-")
 		if err != nil {
 			return err
 		}
-	}
-	parent := journalDir(m)
-	if err := ensureTrustedDir(parent); err != nil {
-		return err
-	}
-	originals := make([][]byte, len(paths))
-	for i, path := range paths {
-		if err := hostops.TrustedPath(path); err != nil {
+		if err := os.Chmod(backup, 0o700); err != nil {
 			return err
 		}
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<20 {
-			return fmt.Errorf("invalid installed upgrade file: %s", path)
-		}
-		originals[i], err = os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		modes[i] = info.Mode().Perm()
-	}
-	backup, err := os.MkdirTemp(parent, "upgrade-")
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(backup, 0o700); err != nil {
-		return err
-	}
-	for i, data := range originals {
-		if err := hostops.AtomicWrite(filepath.Join(backup, strconv.Itoa(i)), data, 0o600); err != nil {
-			return err
+		for i, data := range originals {
+			if err := hostops.AtomicWrite(filepath.Join(backup, strconv.Itoa(i)), data, 0o600); err != nil {
+				return err
+			}
 		}
 	}
 	writePhase := func(phase string) error {
 		return hostops.WriteJSON(filepath.Join(backup, "upgrade.json"), softwareUpgrade{
-			Phase:    phase,
-			Version:  version,
-			Manifest: m.ManifestPath,
-			Paths:    paths,
-			Modes:    modes,
-			Active:   active,
-			At:       time.Now().UTC(),
+			Phase:           phase,
+			Version:         version,
+			Manifest:        m.ManifestPath,
+			Paths:           paths,
+			Modes:           modes,
+			Active:          active,
+			At:              time.Now().UTC(),
+			PreviousAttempt: previousAttempt,
 		}, 0o600)
 	}
 	if err := writePhase("prepared"); err != nil {
@@ -522,6 +563,6 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 	if err := writePhase("completed"); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "Upgraded installation to signed release %s; backups=%s\n", version, backup)
+	_, err := fmt.Fprintf(out, "Upgraded installation to signed release %s; backups=%s\n", version, backup)
 	return err
 }

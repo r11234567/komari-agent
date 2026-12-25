@@ -35,12 +35,11 @@ const (
 
 // ReplayGuard remembers which instruction nonces have been accepted.
 type ReplayGuard struct {
-	mu          sync.Mutex
-	path        string
-	entries     map[string]time.Time
-	loaded      bool
-	lastModTime time.Time
-	lastSize    int64
+	mu       sync.Mutex
+	path     string
+	entries  map[string]time.Time
+	loaded   bool
+	lastInfo os.FileInfo
 }
 
 // NewReplayGuard opens the persisted nonce record.
@@ -154,16 +153,37 @@ func (g *ReplayGuard) load() error {
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			if !g.loaded {
+				bakData, bakErr := os.ReadFile(g.path + ".bak")
+				if bakErr == nil {
+					var bakStored map[string]time.Time
+					if err := json.Unmarshal(bakData, &bakStored); err != nil {
+						return err
+					}
+					if bakStored == nil {
+						bakStored = make(map[string]time.Time)
+					}
+					g.entries = bakStored
+					g.loaded = true
+					if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
+						return healErr
+					}
+					if healedInfo, err := os.Stat(g.path); err == nil {
+						g.lastInfo = healedInfo
+					}
+					return nil
+				}
+				if !errors.Is(bakErr, os.ErrNotExist) {
+					return bakErr
+				}
 				g.entries = make(map[string]time.Time)
 				g.loaded = true
-				g.lastModTime = time.Time{}
-				g.lastSize = 0
+				g.lastInfo = nil
 			}
 			return nil
 		}
 		return statErr
 	}
-	if g.loaded && info.ModTime().Equal(g.lastModTime) && info.Size() == g.lastSize {
+	if g.loaded && g.lastInfo != nil && os.SameFile(g.lastInfo, info) && info.ModTime().Equal(g.lastInfo.ModTime()) && info.Size() == g.lastInfo.Size() {
 		return nil
 	}
 	data, err := os.ReadFile(g.path)
@@ -177,8 +197,7 @@ func (g *ReplayGuard) load() error {
 		}
 		g.entries = stored
 		g.loaded = true
-		g.lastModTime = info.ModTime()
-		g.lastSize = info.Size()
+		g.lastInfo = info
 		return nil
 	} else {
 		// Fall back to validated backup only; if both primary and backup are
@@ -200,8 +219,7 @@ func (g *ReplayGuard) load() error {
 			return healErr
 		}
 		if healedInfo, err := os.Stat(g.path); err == nil {
-			g.lastModTime = healedInfo.ModTime()
-			g.lastSize = healedInfo.Size()
+			g.lastInfo = healedInfo
 		}
 		return nil
 	}
@@ -266,8 +284,7 @@ func (g *ReplayGuard) persistLocked() error {
 		return err
 	}
 	if info, err := os.Stat(g.path); err == nil {
-		g.lastModTime = info.ModTime()
-		g.lastSize = info.Size()
+		g.lastInfo = info
 	}
 	return nil
 }

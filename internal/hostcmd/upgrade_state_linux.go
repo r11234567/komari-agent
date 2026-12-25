@@ -194,8 +194,8 @@ func checkUpgrade(args []string, out io.Writer) error {
 		return err
 	}
 	if pending != nil {
-		if !p.HelperInstalled {
-			return errors.New("pending rescue upgrade conflicts with current installation policy; restore the host transaction first")
+		if err := pendingUpgradeMatchesPolicy(pending, p.HelperInstalled); err != nil {
+			return err
 		}
 		if _, err = readUpgradeBackups(m, pending, backup); err != nil {
 			return fmt.Errorf("pending upgrade backups incomplete; no installed files changed: %w", err)
@@ -206,13 +206,33 @@ func checkUpgrade(args []string, out io.Writer) error {
 	return err
 }
 
+func pendingUpgradeMatchesPolicy(pending *softwareUpgrade, helperInstalled bool) error {
+	if pending == nil {
+		return nil
+	}
+	if len(pending.Paths) == 4 && !helperInstalled {
+		return errors.New("pending rescue upgrade conflicts with current installation policy; restore the host transaction first")
+	}
+	if len(pending.Paths) == 2 && helperInstalled {
+		return errors.New("pending non-rescue upgrade conflicts with current installation policy; restore the host transaction first")
+	}
+	return nil
+}
+
+func pendingUpgradeRejectionMessage(state *softwareUpgrade, backup string) string {
+	if len(state.Paths) == 2 {
+		return fmt.Sprintf("software upgrade interrupted (phase=%s); rerun komari-host sync-panel-upgrade or reinstall to recover %s before applying host changes", state.Phase, backup)
+	}
+	return fmt.Sprintf("software upgrade interrupted (phase=%s); rerun the current Linux installer with a signed rescue-capable release to recover %s before applying host changes", state.Phase, backup)
+}
+
 func rejectPendingSoftwareUpgrade(m *hostops.Manifest) error {
 	state, backup, err := pendingSoftwareUpgrade(m)
 	if err != nil {
 		return err
 	}
 	if state != nil {
-		return fmt.Errorf("software upgrade interrupted (phase=%s); rerun the current Linux installer with a signed rescue-capable release to recover %s before applying host changes", state.Phase, backup)
+		return errors.New(pendingUpgradeRejectionMessage(state, backup))
 	}
 	return nil
 }

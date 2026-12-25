@@ -130,6 +130,9 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	var cfg rescue.Config
 	configPath := helperConfig(m)
 	if pending != nil {
+		if err := pendingUpgradeMatchesPolicy(pending, true); err != nil {
+			return err
+		}
 		originals, err = readUpgradeBackups(m, pending, pendingBackup)
 		if err != nil {
 			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
