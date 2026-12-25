@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -99,6 +100,31 @@ func TestReplayGuardSameTickReplaceAndMissingPrimaryRecovery(t *testing.T) {
 	g4 := NewReplayGuard(path)
 	if err := g4.Consume("nonce-cccc", exp); err == nil {
 		t.Fatal("ReplayGuard must fail closed when primary is deleted and backup is corrupt")
+	}
+}
+
+func TestReplayGuardRecoversFromUnreadablePrimary(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0000 permission test requires non-root POSIX user")
+	}
+	path := filepath.Join(t.TempDir(), "nonces.json")
+	g1 := NewReplayGuard(path)
+	exp := time.Now().Add(10 * time.Minute)
+	if err := g1.Consume("nonce-1", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := g1.Consume("nonce-2", exp); err != nil {
+		t.Fatal(err)
+	}
+	// Make primary unreadable (EACCES); valid .bak contains nonce-1.
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	g2 := NewReplayGuard(path)
+	if !g2.Seen("nonce-1") {
+		t.Fatal("ReplayGuard did not recover from .bak when primary returned permission error")
 	}
 }
 

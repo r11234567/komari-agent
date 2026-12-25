@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -63,13 +64,19 @@ func Execute(operation filev1.FileOperation, args map[string]any) *filev1.AgentF
 
 // ExecuteWithScope runs one file operation bound to a workspace scope.
 func ExecuteWithScope(scope string, operation filev1.FileOperation, args map[string]any) *filev1.AgentFileEvent {
+	return ExecuteWithScopeContext(context.Background(), scope, operation, args)
+}
+
+// ExecuteWithScopeContext runs one file operation bound to a workspace scope and
+// forwards cancellation context to long-running operations.
+func ExecuteWithScopeContext(ctx context.Context, scope string, operation filev1.FileOperation, args map[string]any) *filev1.AgentFileEvent {
 	event := &filev1.AgentFileEvent{Operation: operation}
 	name := operationName(operation)
 	if name == "" {
 		event.Error = fmt.Sprintf("unsupported file operation: %s", operation.String())
 		return event
 	}
-	payload, err := executeScoped(scope, name, args)
+	payload, err := executeScopedContext(ctx, scope, name, args)
 	if err != nil {
 		event.Error = err.Error()
 		return event
@@ -243,6 +250,10 @@ func execute(operation string, args map[string]any) (json.RawMessage, error) {
 }
 
 func executeScoped(scope, operation string, args map[string]any) (json.RawMessage, error) {
+	return executeScopedContext(context.Background(), scope, operation, args)
+}
+
+func executeScopedContext(ctx context.Context, scope, operation string, args map[string]any) (json.RawMessage, error) {
 	switch operation {
 	case "list":
 		return listFiles(argString(args, "path"))
@@ -265,11 +276,11 @@ func executeScoped(scope, operation string, args map[string]any) (json.RawMessag
 	case "chown":
 		return chownPath(args)
 	case "search":
-		return searchFiles(args)
+		return searchFilesContext(ctx, args)
 	case "download_stream":
-		return sendDownloadStream(args)
+		return sendDownloadStreamContext(ctx, args)
 	case "upload_stream":
-		return receiveUploadStreamScoped(scope, args)
+		return receiveUploadStreamScopedContext(ctx, scope, args)
 	case "upload_commit":
 		return commitFileUploadScoped(scope, args)
 	case "upload_cancel":

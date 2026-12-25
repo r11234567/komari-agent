@@ -2,6 +2,7 @@ package files
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -322,6 +323,10 @@ func chownPath(args map[string]interface{}) (json.RawMessage, error) {
 }
 
 func searchFiles(args map[string]interface{}) (json.RawMessage, error) {
+	return searchFilesContext(context.Background(), args)
+}
+
+func searchFilesContext(ctx context.Context, args map[string]interface{}) (json.RawMessage, error) {
 	query := argString(args, "query")
 	includeContent := argBool(args, "content")
 	if query == "" {
@@ -339,6 +344,9 @@ func searchFiles(args map[string]interface{}) (json.RawMessage, error) {
 	matches := make([]searchMatch, 0)
 	searchRootFiles := func(root string) error {
 		return filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if len(matches) >= searchResultLimit {
 				return fs.SkipAll
 			}

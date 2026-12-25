@@ -1,11 +1,16 @@
 package clientcore
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -60,4 +65,53 @@ func TestTrafficSpoolHandlesNTPClockRollback(t *testing.T) {
 	if rolled.GapStartedAt == nil || !rolled.GapStartedAt.AsTime().Equal(t0) {
 		t.Fatalf("expected gap marker at %v after >1m rollback, got %v", t0, rolled.GapStartedAt)
 	}
+}
+
+type hangingMetricsHandler struct {
+	metricsv1connect.UnimplementedMetricsServiceHandler
+	attempts atomic.Int32
+	second   chan struct{}
+}
+
+func (h *hangingMetricsHandler) StreamMetrics(ctx context.Context, stream *connect.BidiStream[metricsv1.StreamMetricsRequest, metricsv1.StreamMetricsResponse]) error {
+	if h.attempts.Add(1) == 2 {
+		close(h.second)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRunMetricStreamTimesOutAndReconnectsOnHungAck(t *testing.T) {
+	orig := metricStreamAckTimeout
+	metricStreamAckTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { metricStreamAckTimeout = orig })
+
+	h := &hangingMetricsHandler{second: make(chan struct{})}
+	mux := http.NewServeMux()
+	path, handler := metricsv1connect.NewMetricsServiceHandler(h)
+	mux.Handle(path, handler)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c := &Client{
+		metrics: metricsv1connect.NewMetricsServiceClient(srv.Client(), srv.URL),
+		agentID: "agent-metric-watchdog",
+		token:   "tok",
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.runMetricStream(ctx)
+	}()
+
+	select {
+	case <-h.second:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runMetricStream did not reconnect after hung ACK (attempts=%d)", h.attempts.Load())
+	}
+	cancel()
+	<-done
 }

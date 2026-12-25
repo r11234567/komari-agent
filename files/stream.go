@@ -87,6 +87,10 @@ func fileStreamHTTPClient() *http.Client {
 }
 
 func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
+	return sendDownloadStreamContext(context.Background(), args)
+}
+
+func sendDownloadStreamContext(parentCtx context.Context, args map[string]interface{}) (json.RawMessage, error) {
 	path := resolveFilePath(argString(args, "path"))
 	offset := argInt64(args, "offset")
 	length := argInt64(args, "length")
@@ -111,7 +115,7 @@ func sendDownloadStream(args map[string]interface{}) (json.RawMessage, error) {
 	if !matchesDownloadSnapshot(info, args) {
 		return nil, errors.New("download_stream: file changed while opening stream")
 	}
-	streamContext, cancel := context.WithTimeout(context.Background(), fileStreamHTTPTimeout)
+	streamContext, cancel := context.WithTimeout(parentCtx, fileStreamHTTPTimeout)
 	defer cancel()
 	if err := acquireFileStreamSlot(streamContext); err != nil {
 		return nil, fmt.Errorf("download_stream: acquire stream slot: %w", err)
@@ -173,6 +177,10 @@ func receiveUploadStream(args map[string]interface{}) (json.RawMessage, error) {
 }
 
 func receiveUploadStreamScoped(scope string, args map[string]interface{}) (json.RawMessage, error) {
+	return receiveUploadStreamScopedContext(context.Background(), scope, args)
+}
+
+func receiveUploadStreamScopedContext(parentCtx context.Context, scope string, args map[string]interface{}) (json.RawMessage, error) {
 	spec, err := parseUploadStreamSpecScoped(scope, args)
 	if err != nil {
 		return nil, fmt.Errorf("upload_stream: invalid metadata: %w", err)
@@ -181,7 +189,7 @@ func receiveUploadStreamScoped(scope string, args map[string]interface{}) (json.
 	if err != nil {
 		return nil, fmt.Errorf("upload_stream: build transfer URL: %w", err)
 	}
-	streamContext, cancel := context.WithCancel(context.Background())
+	streamContext, cancel := context.WithCancel(parentCtx)
 	streamKey := strings.TrimSpace(argString(args, "transfer_id"))
 	endActive, lifecycleErr := beginUploadStream(spec.UploadID, streamKey, cancel)
 	if lifecycleErr != nil {

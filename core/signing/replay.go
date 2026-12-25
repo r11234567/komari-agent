@@ -148,6 +148,31 @@ func (g *ReplayGuard) Seen(nonce string) bool {
 	return seen
 }
 
+func (g *ReplayGuard) recoverFromBackupLocked(primaryErr error) error {
+	// Fall back to validated backup only; if both primary and backup are
+	// unreadable/missing/corrupt, stay fail-closed.
+	bakData, bakErr := os.ReadFile(g.path + ".bak")
+	if bakErr != nil {
+		return primaryErr
+	}
+	var bakStored map[string]time.Time
+	if json.Unmarshal(bakData, &bakStored) != nil {
+		return primaryErr
+	}
+	if bakStored == nil {
+		bakStored = make(map[string]time.Time)
+	}
+	g.entries = bakStored
+	g.loaded = true
+	if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
+		return healErr
+	}
+	if healedInfo, err := os.Stat(g.path); err == nil {
+		g.lastInfo = healedInfo
+	}
+	return nil
+}
+
 func (g *ReplayGuard) load() error {
 	info, statErr := os.Stat(g.path)
 	if statErr != nil {
@@ -188,41 +213,19 @@ func (g *ReplayGuard) load() error {
 	}
 	data, err := os.ReadFile(g.path)
 	if err != nil {
-		return err
+		return g.recoverFromBackupLocked(err)
 	}
 	var stored map[string]time.Time
-	if err := json.Unmarshal(data, &stored); err == nil {
-		if stored == nil {
-			stored = make(map[string]time.Time)
-		}
-		g.entries = stored
-		g.loaded = true
-		g.lastInfo = info
-		return nil
-	} else {
-		// Fall back to validated backup only; if both primary and backup are
-		// unreadable/missing, stay fail-closed.
-		bakData, bakErr := os.ReadFile(g.path + ".bak")
-		if bakErr != nil {
-			return err
-		}
-		var bakStored map[string]time.Time
-		if json.Unmarshal(bakData, &bakStored) != nil {
-			return err
-		}
-		if bakStored == nil {
-			bakStored = make(map[string]time.Time)
-		}
-		g.entries = bakStored
-		g.loaded = true
-		if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
-			return healErr
-		}
-		if healedInfo, err := os.Stat(g.path); err == nil {
-			g.lastInfo = healedInfo
-		}
-		return nil
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return g.recoverFromBackupLocked(err)
 	}
+	if stored == nil {
+		stored = make(map[string]time.Time)
+	}
+	g.entries = stored
+	g.loaded = true
+	g.lastInfo = info
+	return nil
 }
 
 func (g *ReplayGuard) pruneLocked(now time.Time) {
