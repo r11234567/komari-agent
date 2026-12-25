@@ -3,6 +3,7 @@
 package files
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -13,6 +14,13 @@ import (
 )
 
 func copyPathSafe(source, destination string, recursive, overwrite, removeSource bool) error {
+	return copyPathSafeContext(context.Background(), source, destination, recursive, overwrite, removeSource)
+}
+
+func copyPathSafeContext(ctx context.Context, source, destination string, recursive, overwrite, removeSource bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	srcDir, srcName, err := openParentNoSymlinks(source, false, 0)
 	if err != nil {
 		return err
@@ -40,7 +48,7 @@ func copyPathSafe(source, destination string, recursive, overwrite, removeSource
 		return err
 	}
 	defer dstDir.Close()
-	if err := copyEntryInDir(srcDir, srcName, src, dstDir, dstName, overwrite); err != nil {
+	if err := copyEntryInDir(ctx, srcDir, srcName, src, dstDir, dstName, overwrite); err != nil {
 		return err
 	}
 	if removeSource {
@@ -105,7 +113,10 @@ func openCopySource(parent *os.File, name string, expected *unix.Stat_t, flags i
 	return file, info, nil
 }
 
-func copyEntryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, overwrite bool) error {
+func copyEntryInDir(ctx context.Context, srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, overwrite bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dst, err := statNoFollowInDir(dstDir, dstName)
 	if err != nil {
 		return err
@@ -121,12 +132,12 @@ func copyEntryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *o
 
 	switch src.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
-		return copyDirectoryInDir(srcDir, srcName, src, dstDir, dstName, dst, overwrite)
+		return copyDirectoryInDir(ctx, srcDir, srcName, src, dstDir, dstName, dst, overwrite)
 	case unix.S_IFREG:
 		if dst != nil && dst.Mode&unix.S_IFMT != unix.S_IFREG {
 			return errors.New("cannot replace a non-regular destination with a file")
 		}
-		return copyRegularInDir(srcDir, srcName, src, dstDir, dstName, overwrite)
+		return copyRegularInDir(ctx, srcDir, srcName, src, dstDir, dstName, overwrite)
 	case unix.S_IFLNK:
 		if dst != nil && dst.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return errors.New("cannot replace destination directory with a symlink")
@@ -137,7 +148,7 @@ func copyEntryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *o
 	}
 }
 
-func copyDirectoryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, dst *unix.Stat_t, overwrite bool) error {
+func copyDirectoryInDir(ctx context.Context, srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, dst *unix.Stat_t, overwrite bool) error {
 	input, info, err := openCopySource(srcDir, srcName, src, unix.O_DIRECTORY)
 	if err != nil {
 		return err
@@ -167,8 +178,14 @@ func copyDirectoryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDi
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		names, readErr := input.Readdirnames(128)
 		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			entry, err := statNoFollowInDir(input, name)
 			if err != nil {
 				return err
@@ -176,7 +193,7 @@ func copyDirectoryInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDi
 			if entry == nil {
 				return &os.PathError{Op: "copy", Path: name, Err: os.ErrNotExist}
 			}
-			if err := copyEntryInDir(input, name, entry, output, name, overwrite); err != nil {
+			if err := copyEntryInDir(ctx, input, name, entry, output, name, overwrite); err != nil {
 				return err
 			}
 		}
@@ -219,7 +236,10 @@ func createCopyStage(parent *os.File) (*os.File, func(), error) {
 	return nil, nil, errors.New("exhausted temporary directory names")
 }
 
-func copyRegularInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, overwrite bool) error {
+func copyRegularInDir(ctx context.Context, srcDir *os.File, srcName string, src *unix.Stat_t, dstDir *os.File, dstName string, overwrite bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	input, info, err := openCopySource(srcDir, srcName, src, 0)
 	if err != nil {
 		return err
@@ -235,7 +255,7 @@ func copyRegularInDir(srcDir *os.File, srcName string, src *unix.Stat_t, dstDir 
 		return err
 	}
 	defer output.Close()
-	if _, err := io.Copy(output, input); err != nil {
+	if _, err := io.Copy(output, ctxReader{ctx: ctx, r: input}); err != nil {
 		return err
 	}
 	if err := output.Chmod(info.Mode().Perm()); err != nil {

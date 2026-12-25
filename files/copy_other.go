@@ -3,6 +3,7 @@
 package files
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,16 +13,23 @@ import (
 )
 
 func copyPathSafe(source, destination string, recursive, overwrite, removeSource bool) error {
-	if err := copyEntry(source, destination, recursive, overwrite); err != nil {
+	return copyPathSafeContext(context.Background(), source, destination, recursive, overwrite, removeSource)
+}
+
+func copyPathSafeContext(ctx context.Context, source, destination string, recursive, overwrite, removeSource bool) error {
+	if err := copyEntry(ctx, source, destination, recursive, overwrite); err != nil {
 		return err
 	}
 	if removeSource {
-		return os.RemoveAll(source)
+		return deletePathSafeContext(ctx, source, true)
 	}
 	return nil
 }
 
-func copyEntry(source, destination string, recursive, overwrite bool) error {
+func copyEntry(ctx context.Context, source, destination string, recursive, overwrite bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -33,7 +41,7 @@ func copyEntry(source, destination string, recursive, overwrite bool) error {
 		if pathContains(source, destination) {
 			return errors.New("cannot copy a directory into itself")
 		}
-		if err := copyDirectory(source, destination, overwrite); err != nil {
+		if err := copyDirectory(ctx, source, destination, overwrite); err != nil {
 			return err
 		}
 		return nil
@@ -44,13 +52,16 @@ func copyEntry(source, destination string, recursive, overwrite bool) error {
 		}
 		return nil
 	}
-	if err := copyRegularFile(source, destination, overwrite); err != nil {
+	if err := copyRegularFile(ctx, source, destination, overwrite); err != nil {
 		return err
 	}
 	return nil
 }
 
-func copyRegularFile(source, destination string, overwrite bool) error {
+func copyRegularFile(ctx context.Context, source, destination string, overwrite bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	input, fdInfo, err := openRegularNoSymlinks(source, os.O_RDONLY, 0)
 	if err != nil {
 		return err
@@ -78,7 +89,7 @@ func copyRegularFile(source, destination string, overwrite bool) error {
 	}
 	defer os.Remove(output.Name())
 	defer output.Close()
-	if _, err = io.Copy(output, input); err != nil {
+	if _, err = io.Copy(output, ctxReader{ctx: ctx, r: input}); err != nil {
 		return err
 	}
 	if err = output.Chmod(fdInfo.Mode().Perm()); err != nil {
@@ -120,7 +131,7 @@ func copySymlink(source, destination string, overwrite bool) error {
 	return os.Symlink(target, destination)
 }
 
-func copyDirectory(source, destination string, overwrite bool) error {
+func copyDirectory(ctx context.Context, source, destination string, overwrite bool) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 		return err
 	}
@@ -130,6 +141,9 @@ func copyDirectory(source, destination string, overwrite bool) error {
 		}
 	}
 	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -162,6 +176,6 @@ func copyDirectory(source, destination string, overwrite bool) error {
 			}
 			return os.Chtimes(target, info.ModTime(), info.ModTime())
 		}
-		return copyRegularFile(path, target, overwrite)
+		return copyRegularFile(ctx, path, target, overwrite)
 	})
 }

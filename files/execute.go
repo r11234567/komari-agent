@@ -254,6 +254,9 @@ func executeScoped(scope, operation string, args map[string]any) (json.RawMessag
 }
 
 func executeScopedContext(ctx context.Context, scope, operation string, args map[string]any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch operation {
 	case "list":
 		return listFiles(argString(args, "path"))
@@ -266,11 +269,11 @@ func executeScopedContext(ctx context.Context, scope, operation string, args map
 	case "mkdir":
 		return mkdir(argString(args, "path"), argString(args, "mode"))
 	case "delete":
-		return deletePath(argString(args, "path"), argBool(args, "recursive"))
+		return deletePathContext(ctx, argString(args, "path"), argBool(args, "recursive"))
 	case "move":
-		return movePath(argString(args, "source"), argString(args, "destination"), argBool(args, "overwrite"))
+		return movePathContext(ctx, argString(args, "source"), argString(args, "destination"), argBool(args, "overwrite"))
 	case "copy":
-		return copyPath(argString(args, "source"), argString(args, "destination"), argBool(args, "recursive"), argBool(args, "overwrite"))
+		return copyPathContext(ctx, argString(args, "source"), argString(args, "destination"), argBool(args, "recursive"), argBool(args, "overwrite"))
 	case "chmod":
 		return chmodPath(argString(args, "path"), argString(args, "mode"))
 	case "chown":

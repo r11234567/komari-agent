@@ -5,9 +5,13 @@ package files
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,19 +35,21 @@ func TestWorkerSingleRequestCancelPreservesSharedWorker(t *testing.T) {
 		_ = cmd.Wait()
 	})
 	w := &fileWorker{
-		username: "fixture",
-		cmd:      cmd,
-		input:    pw,
-		encoder:  json.NewEncoder(pw),
-		pending:  make(map[string]chan *filev1.AgentFileEvent),
-		lastUsed: time.Now(),
-		done:     make(chan struct{}),
+		username:   "fixture",
+		cmd:        cmd,
+		input:      pw,
+		encoder:    json.NewEncoder(pw),
+		pending:    make(map[uint64]chan *filev1.AgentFileEvent),
+		pendingIDs: make(map[string]struct{}),
+		cancelling: make(map[uint64]chan struct{}),
+		lastUsed:   time.Now(),
+		done:       make(chan struct{}),
 	}
 	executor.mu.Lock()
 	executor.workers["workspace-c"] = w
 	executor.mu.Unlock()
 
-	received := make(chan string, 2)
+	received := make(chan string, 4)
 	go func() {
 		dec := json.NewDecoder(pr)
 		for {
@@ -51,10 +57,20 @@ func TestWorkerSingleRequestCancelPreservesSharedWorker(t *testing.T) {
 			if err := dec.Decode(&req); err != nil {
 				return
 			}
+			if req.Cancel {
+				w.mu.Lock()
+				ackCh := w.cancelling[req.Seq]
+				delete(w.cancelling, req.Seq)
+				w.mu.Unlock()
+				if ackCh != nil {
+					close(ackCh)
+				}
+				continue
+			}
 			received <- req.ID
 			if req.ID == "fast-op" {
 				w.mu.Lock()
-				ch := w.pending[req.ID]
+				ch := w.pending[req.Seq]
 				w.mu.Unlock()
 				if ch != nil {
 					ch <- &filev1.AgentFileEvent{RequestId: req.ID, Operation: req.Operation, Success: true}
@@ -128,6 +144,7 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 		id := fmt.Sprintf("req-%d", i)
 		if err := enc.Encode(workerRequest{
 			ID:        id,
+			Seq:       uint64(i),
 			Scope:     "ws",
 			Operation: filev1.FileOperation_FILE_OPERATION_LIST,
 			Args:      map[string]any{"test_id": id},
@@ -145,7 +162,7 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 
 	// Cancel all 4 requests; cancel frames must bypass slots and free all 4 slots.
 	for i := 1; i <= 4; i++ {
-		if err := enc.Encode(workerRequest{ID: fmt.Sprintf("req-%d", i), Cancel: true}); err != nil {
+		if err := enc.Encode(workerRequest{ID: fmt.Sprintf("req-%d", i), Seq: uint64(i), Cancel: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,6 +170,7 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 	// Submit a 5th request; it must execute and reply promptly.
 	if err := enc.Encode(workerRequest{
 		ID:        "req-5",
+		Seq:       5,
 		Scope:     "ws",
 		Operation: filev1.FileOperation_FILE_OPERATION_LIST,
 		Args:      map[string]any{"test_id": "req-5"},
@@ -164,12 +182,18 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 	respCh := make(chan workerResponse, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		var resp workerResponse
-		if err := dec.Decode(&resp); err != nil {
-			errCh <- err
+		for {
+			var resp workerResponse
+			if err := dec.Decode(&resp); err != nil {
+				errCh <- err
+				return
+			}
+			if resp.Cancelled {
+				continue
+			}
+			respCh <- resp
 			return
 		}
-		respCh <- resp
 	}()
 
 	select {
@@ -187,5 +211,289 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 	}
 	if err := <-workerDone; err != nil {
 		t.Fatalf("ServeWorker returned error: %v", err)
+	}
+}
+
+func TestCopyDeleteAndSearchRespectContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	if err := os.MkdirAll(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(src, "sample.txt")
+	if err := os.WriteFile(filePath, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := copyPathContext(cancelledCtx, src, dst, true, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("copyPathContext err = %v, want context.Canceled", err)
+	}
+	if _, err := deletePathContext(cancelledCtx, src, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("deletePathContext err = %v, want context.Canceled", err)
+	}
+	if _, err := searchFilesContext(cancelledCtx, map[string]any{"path": src, "query": "beta", "content": true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("searchFilesContext err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		t.Fatalf("cancelled deletePathContext removed file: %v", err)
+	}
+}
+
+func TestServeWorkerQueueLimitRejectsOverflow(t *testing.T) {
+	orig := executeWorkerOp
+	t.Cleanup(func() { executeWorkerOp = orig })
+
+	release := make(chan struct{})
+	executeWorkerOp = func(ctx context.Context, _ string, op filev1.FileOperation, _ map[string]any) *filev1.AgentFileEvent {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return &filev1.AgentFileEvent{Operation: op, Success: true}
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	enc := json.NewEncoder(inW)
+	dec := json.NewDecoder(outR)
+
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- ServeWorker(inR, outW)
+		_ = outW.Close()
+	}()
+
+	total := maxWorkerQueuedRequests + 4
+	go func() {
+		for i := 1; i <= total; i++ {
+			_ = enc.Encode(workerRequest{
+				ID:        fmt.Sprintf("q-%d", i),
+				Seq:       uint64(i),
+				Scope:     "ws",
+				Operation: filev1.FileOperation_FILE_OPERATION_LIST,
+			})
+		}
+		_ = inW.Close()
+	}()
+
+	queueFull := 0
+	for i := 0; i < total; i++ {
+		var resp workerResponse
+		if err := dec.Decode(&resp); err != nil {
+			t.Fatalf("decode response %d: %v", i, err)
+		}
+		if resp.Event != nil && strings.Contains(resp.Event.Error, "queue is full") {
+			queueFull++
+			if queueFull == 1 {
+				close(release)
+			}
+		}
+	}
+	if queueFull == 0 {
+		t.Fatal("expected overflow requests to be rejected with queue is full")
+	}
+	if err := <-workerDone; err != nil {
+		t.Fatalf("ServeWorker error: %v", err)
+	}
+}
+
+type failOnSecondWrite struct {
+	writes atomic.Int32
+}
+
+func (f *failOnSecondWrite) Write(p []byte) (int, error) {
+	if f.writes.Add(1) >= 2 {
+		return 0, errors.New("broken pipe")
+	}
+	return len(p), nil
+}
+
+func (f *failOnSecondWrite) Close() error { return nil }
+
+func TestExecutorCancelEncodeFailureStopsWorker(t *testing.T) {
+	execCtx, execCancel := context.WithCancel(context.Background())
+	defer execCancel()
+	executor := NewExecutor(execCtx)
+	defer executor.Close()
+
+	cmd := exec.CommandContext(execCtx, "sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	fw := &failOnSecondWrite{}
+	w := &fileWorker{
+		username:   "fixture",
+		cmd:        cmd,
+		input:      fw,
+		encoder:    json.NewEncoder(fw),
+		pending:    make(map[uint64]chan *filev1.AgentFileEvent),
+		pendingIDs: make(map[string]struct{}),
+		cancelling: make(map[uint64]chan struct{}),
+		lastUsed:   time.Now(),
+		done:       make(chan struct{}),
+	}
+	executor.mu.Lock()
+	executor.workers["ws-encode-fail"] = w
+	executor.mu.Unlock()
+
+	reqCtx, reqCancel := context.WithCancel(execCtx)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		reqCancel()
+	}()
+	ev := executor.Execute(reqCtx, "ws-encode-fail", "fixture", "req-enc", filev1.FileOperation_FILE_OPERATION_LIST, nil)
+	if ev.Success {
+		t.Fatal("expected cancelled request to fail")
+	}
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if !closed {
+		t.Fatal("worker must be stopped when cancel frame encode fails")
+	}
+}
+
+func TestExecutorSameRequestIDRetryIsolation(t *testing.T) {
+	execCtx, execCancel := context.WithCancel(context.Background())
+	defer execCancel()
+	executor := NewExecutor(execCtx)
+	defer executor.Close()
+
+	pr, pw := io.Pipe()
+	cmd := exec.CommandContext(execCtx, "sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	w := &fileWorker{
+		username:   "fixture",
+		cmd:        cmd,
+		input:      pw,
+		encoder:    json.NewEncoder(pw),
+		pending:    make(map[uint64]chan *filev1.AgentFileEvent),
+		pendingIDs: make(map[string]struct{}),
+		cancelling: make(map[uint64]chan struct{}),
+		lastUsed:   time.Now(),
+		done:       make(chan struct{}),
+	}
+	executor.mu.Lock()
+	executor.workers["ws-retry"] = w
+	executor.mu.Unlock()
+
+	var firstSeq atomic.Uint64
+	secondReady := make(chan struct{}, 1)
+	go func() {
+		dec := json.NewDecoder(pr)
+		for {
+			var req workerRequest
+			if err := dec.Decode(&req); err != nil {
+				return
+			}
+			if req.Cancel {
+				w.mu.Lock()
+				ackCh := w.cancelling[req.Seq]
+				delete(w.cancelling, req.Seq)
+				w.mu.Unlock()
+				if ackCh != nil {
+					close(ackCh)
+				}
+				continue
+			}
+			if firstSeq.Load() == 0 {
+				firstSeq.Store(req.Seq)
+				continue
+			}
+			secondReady <- struct{}{}
+			// Stale response carrying the OLD sequence must NOT be routed to the retry.
+			w.mu.Lock()
+			staleCh := w.pending[firstSeq.Load()]
+			newCh := w.pending[req.Seq]
+			w.mu.Unlock()
+			if staleCh != nil {
+				staleCh <- &filev1.AgentFileEvent{RequestId: req.ID, Path: "stale"}
+			}
+			if newCh != nil {
+				newCh <- &filev1.AgentFileEvent{RequestId: req.ID, Success: true, Path: "fresh"}
+			}
+		}
+	}()
+
+	ctx1, cancel1 := context.WithCancel(execCtx)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel1()
+	}()
+	ev1 := executor.Execute(ctx1, "ws-retry", "fixture", "same-id", filev1.FileOperation_FILE_OPERATION_LIST, nil)
+	if ev1.Success {
+		t.Fatal("first cancelled attempt must fail")
+	}
+
+	ev2 := executor.Execute(execCtx, "ws-retry", "fixture", "same-id", filev1.FileOperation_FILE_OPERATION_LIST, nil)
+	<-secondReady
+	if !ev2.Success || ev2.Path != "fresh" {
+		t.Fatalf("retry received wrong response: %+v", ev2)
+	}
+}
+
+func TestExecutorStuckWorkerRestartedAfterCancelGracePeriod(t *testing.T) {
+	origGrace := workerCancelGracePeriod
+	workerCancelGracePeriod = 60 * time.Millisecond
+	t.Cleanup(func() { workerCancelGracePeriod = origGrace })
+
+	execCtx, execCancel := context.WithCancel(context.Background())
+	defer execCancel()
+	executor := NewExecutor(execCtx)
+	defer executor.Close()
+
+	pr, pw := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	cmd := exec.CommandContext(execCtx, "sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	w := &fileWorker{
+		username:   "fixture",
+		cmd:        cmd,
+		input:      pw,
+		encoder:    json.NewEncoder(pw),
+		pending:    make(map[uint64]chan *filev1.AgentFileEvent),
+		pendingIDs: make(map[string]struct{}),
+		cancelling: make(map[uint64]chan struct{}),
+		lastUsed:   time.Now(),
+		done:       make(chan struct{}),
+	}
+	executor.mu.Lock()
+	executor.workers["ws-stuck"] = w
+	executor.mu.Unlock()
+
+	reqCtx, reqCancel := context.WithCancel(execCtx)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		reqCancel()
+	}()
+	ev := executor.Execute(reqCtx, "ws-stuck", "fixture", "stuck-op", filev1.FileOperation_FILE_OPERATION_LIST, nil)
+	if ev.Success {
+		t.Fatal("cancelled stuck request must fail")
+	}
+
+	select {
+	case <-w.done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("stuck worker was not stopped after cancel grace period elapsed")
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,11 +163,11 @@ func (g *ReplayGuard) recoverFromBackupLocked(primaryErr error) error {
 	if bakStored == nil {
 		bakStored = make(map[string]time.Time)
 	}
-	g.entries = bakStored
-	g.loaded = true
 	if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
 		return healErr
 	}
+	g.entries = bakStored
+	g.loaded = true
 	if healedInfo, err := os.Stat(g.path); err == nil {
 		g.lastInfo = healedInfo
 	}
@@ -187,11 +188,11 @@ func (g *ReplayGuard) load() error {
 					if bakStored == nil {
 						bakStored = make(map[string]time.Time)
 					}
-					g.entries = bakStored
-					g.loaded = true
 					if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
 						return healErr
 					}
+					g.entries = bakStored
+					g.loaded = true
 					if healedInfo, err := os.Stat(g.path); err == nil {
 						g.lastInfo = healedInfo
 					}
@@ -213,6 +214,10 @@ func (g *ReplayGuard) load() error {
 	}
 	data, err := os.ReadFile(g.path)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			log.Printf("WARNING: replay guard failing closed on permission error for %s: %v", g.path, err)
+			return err
+		}
 		return g.recoverFromBackupLocked(err)
 	}
 	var stored map[string]time.Time
@@ -284,6 +289,9 @@ func (g *ReplayGuard) persistLocked() error {
 		return err
 	}
 	if err := g.writeAtomicLocked(g.path, data); err != nil {
+		return err
+	}
+	if err := g.writeAtomicLocked(g.path+".bak", data); err != nil {
 		return err
 	}
 	if info, err := os.Stat(g.path); err == nil {

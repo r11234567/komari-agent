@@ -4,6 +4,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -200,6 +201,13 @@ func createTempInDir(dir *os.File, prefix string) (*os.File, string, error) {
 }
 
 func unlinkatSafe(dir *os.File, name string, recursive bool) error {
+	return unlinkatSafeContext(context.Background(), dir, name, recursive)
+}
+
+func unlinkatSafeContext(ctx context.Context, dir *os.File, name string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	st, err := statNoFollowInDir(dir, name)
 	if err != nil {
 		return err
@@ -230,7 +238,7 @@ func unlinkatSafe(dir *os.File, name string, recursive bool) error {
 		if entry == "." || entry == ".." {
 			continue
 		}
-		if err := unlinkatSafe(subDir, entry, true); err != nil {
+		if err := unlinkatSafeContext(ctx, subDir, entry, true); err != nil {
 			_ = subDir.Close()
 			return err
 		}
@@ -242,12 +250,19 @@ func unlinkatSafe(dir *os.File, name string, recursive bool) error {
 }
 
 func deletePathSafe(path string, recursive bool) error {
+	return deletePathSafeContext(context.Background(), path, recursive)
+}
+
+func deletePathSafeContext(ctx context.Context, path string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	parent, base, err := openParentNoSymlinks(path, false, 0)
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	return unlinkatSafe(parent, base, recursive)
+	return unlinkatSafeContext(ctx, parent, base, recursive)
 }
 
 func mkdirSafe(path string, mode fs.FileMode) error {
