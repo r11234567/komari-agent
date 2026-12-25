@@ -1307,13 +1307,17 @@ func (c *Client) advanceSequence(accepted uint64) {
 	}
 }
 
+var metricStreamAckTimeout = streamIdleTimeout
+
 func (c *Client) runMetricStream(ctx context.Context) error {
 	var pending *metricsv1.SubmitMetricsRequest
 	var streamRetry retryPolicy
 	infoInterval := time.Duration(max(flags_pkg.GlobalConfig.InfoReportInterval, 1)) * time.Minute
 	nextInfoReport := time.Now().Add(infoInterval)
 	for ctx.Err() == nil {
-		stream := c.metrics.StreamMetrics(ctx)
+		streamCtx, cancelStream := context.WithCancel(ctx)
+		var timedOut atomic.Bool
+		stream := c.metrics.StreamMetrics(streamCtx)
 		c.authorize(stream.RequestHeader())
 		var streamErr error
 		for ctx.Err() == nil {
@@ -1325,8 +1329,13 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 					Points:   report.Metrics(time.Now().UTC()),
 				}
 			}
+			ackTimer := time.AfterFunc(metricStreamAckTimeout, func() {
+				timedOut.Store(true)
+				cancelStream()
+			})
 			if err := stream.Send(&metricsv1.StreamMetricsRequest{Batch: pending}); err != nil {
 				_, receiveErr := stream.Receive()
+				ackTimer.Stop()
 				if receiveErr != nil {
 					streamErr = receiveErr
 				} else {
@@ -1335,6 +1344,7 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 				break
 			}
 			ack, err := stream.Receive()
+			ackTimer.Stop()
 			if err != nil {
 				streamErr = err
 				break
@@ -1370,8 +1380,12 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 				break
 			}
 		}
+		cancelStream()
 		_ = stream.CloseRequest()
 		_ = stream.CloseResponse()
+		if timedOut.Load() && ctx.Err() == nil {
+			streamErr = errStreamIdleTimeout
+		}
 		if ctx.Err() != nil {
 			return nil
 		}

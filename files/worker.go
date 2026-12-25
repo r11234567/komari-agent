@@ -23,11 +23,14 @@ type workerRequest struct {
 	Scope     string
 	Operation filev1.FileOperation
 	Args      map[string]any
+	Cancel    bool `json:"cancel,omitempty"`
 }
 type workerResponse struct {
 	ID    string
 	Event *filev1.AgentFileEvent
 }
+
+var executeWorkerOp = ExecuteWithScopeContext
 
 // ServeWorker runs only after exec has applied the target credentials. Keeping
 // one worker per grant preserves upload state without sharing it across users.
@@ -35,6 +38,8 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 	decoder, encoder := json.NewDecoder(input), json.NewEncoder(output)
 	decoder.UseNumber()
 	var outputMu sync.Mutex
+	var activeMu sync.Mutex
+	active := make(map[string]context.CancelFunc)
 	var tasks sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for {
@@ -46,16 +51,42 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 			}
 			return err
 		}
-		slots <- struct{}{}
+		if request.Cancel {
+			activeMu.Lock()
+			cancel := active[request.ID]
+			activeMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			continue
+		}
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		activeMu.Lock()
+		active[request.ID] = reqCancel
+		activeMu.Unlock()
 		tasks.Add(1)
-		go func(request workerRequest) {
-			defer tasks.Done()
-			defer func() { <-slots }()
-			event := ExecuteWithScope(request.Scope, request.Operation, request.Args)
+		go func(request workerRequest, reqCtx context.Context, reqCancel context.CancelFunc) {
+			defer func() {
+				activeMu.Lock()
+				delete(active, request.ID)
+				activeMu.Unlock()
+				reqCancel()
+				tasks.Done()
+			}()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-reqCtx.Done():
+				return
+			}
+			event := executeWorkerOp(reqCtx, request.Scope, request.Operation, request.Args)
+			if reqCtx.Err() != nil {
+				return
+			}
 			outputMu.Lock()
 			defer outputMu.Unlock()
 			_ = encoder.Encode(workerResponse{ID: request.ID, Event: event})
-		}(request)
+		}(request, reqCtx, reqCancel)
 	}
 }
 
@@ -232,6 +263,10 @@ func (e *Executor) Execute(ctx context.Context, scope, username, requestID strin
 	case <-ctx.Done():
 		if e.ctx.Err() != nil {
 			w.stop()
+		} else {
+			w.writeMu.Lock()
+			_ = w.encoder.Encode(workerRequest{ID: requestID, Cancel: true})
+			w.writeMu.Unlock()
 		}
 		return failure(ctx.Err())
 	case <-w.done:
