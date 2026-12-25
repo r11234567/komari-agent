@@ -195,3 +195,41 @@ func TestCopyAndVerifyELFAndVerifyUpgradeBackups(t *testing.T) {
 		t.Fatal("expected missing/untrusted backups to be rejected")
 	}
 }
+
+func TestSkipTerminalUpgradeReReportsStatus(t *testing.T) {
+	intent := PanelUpgradeIntent{Nonce: "nonce-lost-1", TargetVersion: "v2.6.0"}
+	for _, phase := range []string{"failed", "rolled_back"} {
+		rec := &terminalUpgradeRecord{
+			Nonce:         "nonce-lost-1",
+			TargetVersion: "v2.6.0",
+			Phase:         phase,
+			Message:       "service health check failed",
+		}
+		var out bytes.Buffer
+		var gotPhase, gotMsg string
+		calls := 0
+		skipped := skipTerminalUpgradeIfRecorded(intent, rec, false, &out, func(p, msg string) {
+			calls++
+			gotPhase, gotMsg = p, msg
+		})
+		if !skipped || calls != 1 || gotPhase != phase || gotMsg != rec.Message {
+			t.Fatalf("expected skip+re-report for %s: skipped=%v calls=%d phase=%q msg=%q", phase, skipped, calls, gotPhase, gotMsg)
+		}
+		if !strings.Contains(out.String(), "re-reporting terminal status") {
+			t.Fatalf("expected re-report log message, got %q", out.String())
+		}
+
+		// allowDowngrade=true must not skip or re-report.
+		calls = 0
+		if skipTerminalUpgradeIfRecorded(intent, rec, true, &out, func(string, string) { calls++ }) || calls != 0 {
+			t.Fatalf("expected allowDowngrade=true not to skip or re-report for %s", phase)
+		}
+
+		// A newer nonce must proceed instead of skipping.
+		calls = 0
+		newIntent := PanelUpgradeIntent{Nonce: "nonce-fresh-2", TargetVersion: "v2.6.0"}
+		if skipTerminalUpgradeIfRecorded(newIntent, rec, false, &out, func(string, string) { calls++ }) || calls != 0 {
+			t.Fatalf("expected new nonce not to skip or re-report for %s", phase)
+		}
+	}
+}

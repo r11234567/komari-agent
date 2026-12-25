@@ -110,6 +110,17 @@ func readAppliedUpgradeRecord(m *hostops.Manifest) *appliedUpgradeRecord {
 	return nil
 }
 
+func skipTerminalUpgradeIfRecorded(intent PanelUpgradeIntent, terminal *terminalUpgradeRecord, allowDowngrade bool, out io.Writer, report func(phase, message string)) bool {
+	if !shouldSkipTerminalUpgrade(intent, terminal, allowDowngrade) {
+		return false
+	}
+	fmt.Fprintf(out, "Skipping panel upgrade nonce %s (%s): previously ended in %s; re-reporting terminal status to panel.\n", intent.Nonce, intent.TargetVersion, terminal.Phase)
+	if report != nil {
+		report(terminal.Phase, terminal.Message)
+	}
+	return true
+}
+
 func readTerminalUpgradeRecord(m *hostops.Manifest) *terminalUpgradeRecord {
 	var rec terminalUpgradeRecord
 	if err := hostops.ReadJSON(filepath.Join(journalDir(m), panelUpgradeTerminalFile), &rec, true); err == nil {
@@ -335,8 +346,10 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		return fmt.Errorf("rejected panel upgrade intent: %w", err)
 	}
 	if pending == nil {
-		if terminal := readTerminalUpgradeRecord(m); shouldSkipTerminalUpgrade(*intent, terminal, allowDowngrade) {
-			fmt.Fprintf(out, "Skipping panel upgrade nonce %s (%s): previously ended in %s; schedule a new upgrade intent to retry.\n", intent.Nonce, intent.TargetVersion, terminal.Phase)
+		terminal := readTerminalUpgradeRecord(m)
+		if skipTerminalUpgradeIfRecorded(*intent, terminal, allowDowngrade, out, func(phase, message string) {
+			reportPanelUpgradeStatus(m, t, *intent, phase, message, out)
+		}) {
 			return nil
 		}
 	}
