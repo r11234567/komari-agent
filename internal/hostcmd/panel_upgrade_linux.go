@@ -110,6 +110,35 @@ func readAppliedUpgradeRecord(m *hostops.Manifest) *appliedUpgradeRecord {
 	return nil
 }
 
+func readTerminalUpgradeRecord(m *hostops.Manifest) *terminalUpgradeRecord {
+	var rec terminalUpgradeRecord
+	if err := hostops.ReadJSON(filepath.Join(journalDir(m), panelUpgradeTerminalFile), &rec, true); err == nil {
+		return &rec
+	}
+	return nil
+}
+
+func writeTerminalUpgradeRecord(m *hostops.Manifest, intent PanelUpgradeIntent, phase, message string) {
+	if intent.Nonce == "" {
+		return
+	}
+	path := filepath.Join(journalDir(m), panelUpgradeTerminalFile)
+	if err := ensureTrustedDir(filepath.Dir(path)); err != nil {
+		return
+	}
+	_ = hostops.WriteJSON(path, terminalUpgradeRecord{
+		Nonce:         intent.Nonce,
+		TargetVersion: intent.TargetVersion,
+		Phase:         phase,
+		Message:       truncateStatusMessage(message),
+		At:            time.Now().UTC(),
+	}, 0o600)
+}
+
+func clearTerminalUpgradeRecord(m *hostops.Manifest) {
+	_ = os.Remove(filepath.Join(journalDir(m), panelUpgradeTerminalFile))
+}
+
 func downloadSignedComponentToFile(ctx context.Context, t *hostops.Trust, component, version string, client *http.Client, destDir string) (string, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
 	var signed hostops.ReleaseManifest
 	var payload hostops.ReleasePayload
@@ -305,11 +334,21 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	if err := verifyPanelUpgradeIntent(*intent, t.AgentID, t.PanelKeys, time.Now().UTC()); err != nil {
 		return fmt.Errorf("rejected panel upgrade intent: %w", err)
 	}
+	if pending == nil {
+		if terminal := readTerminalUpgradeRecord(m); shouldSkipTerminalUpgrade(*intent, terminal, allowDowngrade) {
+			fmt.Fprintf(out, "Skipping panel upgrade nonce %s (%s): previously ended in %s; schedule a new upgrade intent to retry.\n", intent.Nonce, intent.TargetVersion, terminal.Phase)
+			return nil
+		}
+	}
+	recordFailure := func(phase string, err error) error {
+		writeTerminalUpgradeRecord(m, *intent, phase, err.Error())
+		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error(), out)
+		return err
+	}
 	applied := readAppliedUpgradeRecord(m)
 	alreadyApplied, err := checkPanelUpgradePolicy(*intent, ReleaseVersion, applied, allowDowngrade)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	if pending != nil {
 		alreadyApplied = false
@@ -328,6 +367,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 			}, 0o600); err != nil {
 				return err
 			}
+			clearTerminalUpgradeRecord(m)
 			reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
 		}
 		return nil
@@ -335,36 +375,30 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
 	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries", out)
 	if err := ensureTrustedDir(journalDir(m)); err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	stageDir, err := os.MkdirTemp(journalDir(m), "stage-")
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	defer os.RemoveAll(stageDir)
 	if err := os.Chmod(stageDir, 0o700); err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	client := newReleaseClient()
 	agentPath, _, _, err := downloadSignedComponentToFile(ctx, t, "komari-agent", intent.TargetVersion, client, stageDir)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	hostPath, _, _, err := downloadSignedComponentToFile(ctx, t, "komari-host", intent.TargetVersion, client, stageDir)
 	if err != nil {
-		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-		return err
+		return recordFailure("failed", err)
 	}
 	var helperPath string
 	if policy.HelperInstalled {
 		helperPath, _, _, err = downloadSignedComponentToFile(ctx, t, "komari-agent-rescue", intent.TargetVersion, client, stageDir)
 		if err != nil {
-			reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
-			return err
+			return recordFailure("failed", err)
 		}
 	}
 	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
@@ -373,8 +407,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		if strings.Contains(err.Error(), "previous binaries restored") {
 			phase = "rolled_back"
 		}
-		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error(), out)
-		return err
+		return recordFailure(phase, err)
 	}
 	recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
 	if err := ensureTrustedDir(filepath.Dir(recordPath)); err != nil {
@@ -388,6 +421,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	}, 0o600); err != nil {
 		return err
 	}
+	clearTerminalUpgradeRecord(m)
 	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
 	return nil
 }

@@ -19,6 +19,7 @@ const (
 	panelUpgradeIntentSchema = "komari-agent-upgrade-v1"
 	panelUpgradeStatusSchema = "komari-agent-upgrade-status-v1"
 	panelUpgradeStatusFile   = "panel-upgrade-status.json"
+	panelUpgradeTerminalFile = "panel-upgrade-terminal.json"
 	maxUpgradeStatusMessage  = 512
 )
 
@@ -106,6 +107,24 @@ type appliedUpgradeRecord struct {
 	Nonce    string    `json:"nonce"`
 	IssuedAt string    `json:"issued_at,omitempty"`
 	At       time.Time `json:"at"`
+}
+
+// terminalUpgradeRecord records a failed or rolled-back nonce so the periodic
+// renewal timer does not repeatedly download binaries, stop healthy services,
+// and fail again for the same intent. A newly scheduled intent uses a new nonce.
+type terminalUpgradeRecord struct {
+	Nonce         string    `json:"nonce"`
+	TargetVersion string    `json:"target_version"`
+	Phase         string    `json:"phase"`
+	Message       string    `json:"message,omitempty"`
+	At            time.Time `json:"at"`
+}
+
+func shouldSkipTerminalUpgrade(intent PanelUpgradeIntent, terminal *terminalUpgradeRecord, allowDowngrade bool) bool {
+	if allowDowngrade || terminal == nil || terminal.Nonce == "" || terminal.Nonce != intent.Nonce {
+		return false
+	}
+	return terminal.Phase == "failed" || terminal.Phase == "rolled_back"
 }
 
 func panelUpgradeSigningBytes(intent PanelUpgradeIntent) ([]byte, error) {
