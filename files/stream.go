@@ -121,7 +121,7 @@ func sendDownloadStreamContext(parentCtx context.Context, args map[string]interf
 		return nil, fmt.Errorf("download_stream: acquire stream slot: %w", err)
 	}
 	defer releaseFileStreamSlot()
-	request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, io.NewSectionReader(file, offset, length))
+	request, err := http.NewRequestWithContext(streamContext, http.MethodPost, transferURL, ctxReader{ctx: streamContext, r: io.NewSectionReader(file, offset, length)})
 	if err != nil {
 		return nil, fmt.Errorf("download_stream: create HTTP request: %w", err)
 	}

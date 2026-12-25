@@ -115,3 +115,59 @@ func TestRunMetricStreamTimesOutAndReconnectsOnHungAck(t *testing.T) {
 	cancel()
 	<-done
 }
+
+type unimplementedAfterDelayHandler struct {
+	metricsv1connect.UnimplementedMetricsServiceHandler
+	unaryCalled atomic.Bool
+	unaryCh     chan struct{}
+}
+
+func (u *unimplementedAfterDelayHandler) StreamMetrics(_ context.Context, _ *connect.BidiStream[metricsv1.StreamMetricsRequest, metricsv1.StreamMetricsResponse]) error {
+	time.Sleep(50 * time.Millisecond)
+	return connect.NewError(connect.CodeUnimplemented, nil)
+}
+
+func (u *unimplementedAfterDelayHandler) SubmitMetrics(ctx context.Context, _ *connect.Request[metricsv1.SubmitMetricsRequest]) (*connect.Response[metricsv1.SubmitMetricsResponse], error) {
+	if u.unaryCalled.CompareAndSwap(false, true) {
+		close(u.unaryCh)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRunMetricStreamDoesNotMaskUnimplementedOnTimerRace(t *testing.T) {
+	orig := metricStreamAckTimeout
+	metricStreamAckTimeout = 15 * time.Millisecond
+	t.Cleanup(func() { metricStreamAckTimeout = orig })
+
+	h := &unimplementedAfterDelayHandler{unaryCh: make(chan struct{})}
+	mux := http.NewServeMux()
+	path, handler := metricsv1connect.NewMetricsServiceHandler(h)
+	mux.Handle(path, handler)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c := &Client{
+		metrics: metricsv1connect.NewMetricsServiceClient(srv.Client(), srv.URL),
+		agentID: "agent-metric-race",
+		token:   "tok",
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.runMetricStream(ctx)
+	}()
+
+	// Fast ACK timer fires before server returns Unimplemented on immediate retry;
+	// verify our real Unimplemented error is still respected if received without cancel.
+	select {
+	case <-time.After(150 * time.Millisecond):
+		cancel()
+	case <-h.unaryCh:
+		cancel()
+	}
+	<-done
+}

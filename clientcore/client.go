@@ -1320,6 +1320,7 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 		stream := c.metrics.StreamMetrics(streamCtx)
 		c.authorize(stream.RequestHeader())
 		var streamErr error
+		var ackTimedOut bool
 		for ctx.Err() == nil {
 			if pending == nil {
 				report := monitoring.CollectReport()
@@ -1335,18 +1336,20 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 			})
 			if err := stream.Send(&metricsv1.StreamMetricsRequest{Batch: pending}); err != nil {
 				_, receiveErr := stream.Receive()
-				ackTimer.Stop()
+				stopped := ackTimer.Stop()
 				if receiveErr != nil {
 					streamErr = receiveErr
 				} else {
 					streamErr = err
 				}
+				ackTimedOut = (!stopped && timedOut.Load()) && (errors.Is(streamErr, context.Canceled) || connect.CodeOf(streamErr) == connect.CodeCanceled)
 				break
 			}
 			ack, err := stream.Receive()
-			ackTimer.Stop()
+			stopped := ackTimer.Stop()
 			if err != nil {
 				streamErr = err
+				ackTimedOut = (!stopped && timedOut.Load()) && (errors.Is(streamErr, context.Canceled) || connect.CodeOf(streamErr) == connect.CodeCanceled)
 				break
 			}
 			if ack.AcceptedSequence < pending.Sequence {
@@ -1359,6 +1362,11 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 			// from the base interval rather than from an earlier failure streak.
 			streamRetry.Reset()
 			pending = nil
+			if (!stopped && timedOut.Load()) || streamCtx.Err() != nil {
+				ackTimedOut = true
+				streamErr = errStreamIdleTimeout
+				break
+			}
 			if !time.Now().Before(nextInfoReport) || c.trafficMonitoringReportPending() {
 				if streamErr = c.SubmitReport(ctx); streamErr != nil {
 					break
@@ -1371,9 +1379,16 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 			}
 			timer := time.NewTimer(interval)
 			select {
-			case <-ctx.Done():
+			case <-streamCtx.Done():
 				timer.Stop()
-				streamErr = ctx.Err()
+				if ctx.Err() != nil {
+					streamErr = ctx.Err()
+				} else if timedOut.Load() {
+					ackTimedOut = true
+					streamErr = errStreamIdleTimeout
+				} else {
+					streamErr = streamCtx.Err()
+				}
 			case <-timer.C:
 			}
 			if streamErr != nil {
@@ -1383,7 +1398,7 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 		cancelStream()
 		_ = stream.CloseRequest()
 		_ = stream.CloseResponse()
-		if timedOut.Load() && ctx.Err() == nil {
+		if ackTimedOut && ctx.Err() == nil {
 			streamErr = errStreamIdleTimeout
 		}
 		if ctx.Err() != nil {

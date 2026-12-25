@@ -3,6 +3,7 @@
 package files
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -35,11 +36,31 @@ func openRegularNoSymlinks(path string, flags int, mode uint32) (*os.File, os.Fi
 }
 
 func deletePathSafe(path string, recursive bool) error {
-	if _, err := os.Lstat(path); err != nil {
+	return deletePathSafeContext(context.Background(), path, recursive)
+}
+
+func deletePathSafeContext(ctx context.Context, path string, recursive bool) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if recursive {
-		return os.RemoveAll(path)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !recursive || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(path)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := deletePathSafeContext(ctx, filepath.Join(path, entry.Name()), true); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return os.Remove(path)
 }

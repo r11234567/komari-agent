@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/osidentity"
@@ -18,16 +19,32 @@ import (
 
 const WorkerArgument = "--workspace-file-worker"
 
+const maxWorkerQueuedRequests = 16
+
+var workerCancelGracePeriod = 10 * time.Second
+
 type workerRequest struct {
 	ID        string
+	Seq       uint64 `json:"seq,omitempty"`
 	Scope     string
 	Operation filev1.FileOperation
 	Args      map[string]any
 	Cancel    bool `json:"cancel,omitempty"`
 }
 type workerResponse struct {
-	ID    string
-	Event *filev1.AgentFileEvent
+	ID        string
+	Seq       uint64 `json:"seq,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+	Event     *filev1.AgentFileEvent
+}
+
+type activeKey struct {
+	id  string
+	seq uint64
+}
+
+type activeEntry struct {
+	cancel context.CancelFunc
 }
 
 var executeWorkerOp = ExecuteWithScopeContext
@@ -39,7 +56,7 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 	decoder.UseNumber()
 	var outputMu sync.Mutex
 	var activeMu sync.Mutex
-	active := make(map[string]context.CancelFunc)
+	active := make(map[activeKey]*activeEntry)
 	var tasks sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for {
@@ -51,42 +68,74 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 			}
 			return err
 		}
+		key := activeKey{id: request.ID, seq: request.Seq}
 		if request.Cancel {
 			activeMu.Lock()
-			cancel := active[request.ID]
+			entry := active[key]
 			activeMu.Unlock()
-			if cancel != nil {
-				cancel()
+			if entry != nil {
+				entry.cancel()
+			} else {
+				outputMu.Lock()
+				_ = encoder.Encode(workerResponse{ID: request.ID, Seq: request.Seq, Cancelled: true})
+				outputMu.Unlock()
 			}
 			continue
 		}
-		reqCtx, reqCancel := context.WithCancel(context.Background())
 		activeMu.Lock()
-		active[request.ID] = reqCancel
+		if len(active) >= maxWorkerQueuedRequests {
+			activeMu.Unlock()
+			outputMu.Lock()
+			_ = encoder.Encode(workerResponse{
+				ID:  request.ID,
+				Seq: request.Seq,
+				Event: &filev1.AgentFileEvent{
+					RequestId: request.ID,
+					Operation: request.Operation,
+					Error:     "file worker queue is full",
+				},
+			})
+			outputMu.Unlock()
+			continue
+		}
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		entry := &activeEntry{cancel: reqCancel}
+		active[key] = entry
 		activeMu.Unlock()
 		tasks.Add(1)
-		go func(request workerRequest, reqCtx context.Context, reqCancel context.CancelFunc) {
+		go func(request workerRequest, key activeKey, entry *activeEntry, reqCtx context.Context, reqCancel context.CancelFunc) {
 			defer func() {
 				activeMu.Lock()
-				delete(active, request.ID)
+				if active[key] == entry {
+					delete(active, key)
+				}
 				activeMu.Unlock()
 				reqCancel()
 				tasks.Done()
 			}()
+			sendCancelled := func() {
+				outputMu.Lock()
+				_ = encoder.Encode(workerResponse{ID: request.ID, Seq: request.Seq, Cancelled: true})
+				outputMu.Unlock()
+			}
 			select {
 			case slots <- struct{}{}:
-				defer func() { <-slots }()
 			case <-reqCtx.Done():
+				sendCancelled()
 				return
 			}
-			event := executeWorkerOp(reqCtx, request.Scope, request.Operation, request.Args)
+			event := func() *filev1.AgentFileEvent {
+				defer func() { <-slots }()
+				return executeWorkerOp(reqCtx, request.Scope, request.Operation, request.Args)
+			}()
 			if reqCtx.Err() != nil {
+				sendCancelled()
 				return
 			}
 			outputMu.Lock()
 			defer outputMu.Unlock()
-			_ = encoder.Encode(workerResponse{ID: request.ID, Event: event})
-		}(request, reqCtx, reqCancel)
+			_ = encoder.Encode(workerResponse{ID: request.ID, Seq: request.Seq, Event: event})
+		}(request, key, entry, reqCtx, reqCancel)
 	}
 }
 
@@ -109,16 +158,19 @@ type ExecutorOptions struct {
 	RootAllowed func() bool
 }
 type fileWorker struct {
-	username string
-	cmd      *exec.Cmd
-	input    io.WriteCloser
-	encoder  *json.Encoder
-	writeMu  sync.Mutex
-	mu       sync.Mutex
-	pending  map[string]chan *filev1.AgentFileEvent
-	lastUsed time.Time
-	closed   bool
-	done     chan struct{}
+	username   string
+	cmd        *exec.Cmd
+	input      io.WriteCloser
+	encoder    *json.Encoder
+	writeMu    sync.Mutex
+	mu         sync.Mutex
+	nextSeq    atomic.Uint64
+	pending    map[uint64]chan *filev1.AgentFileEvent
+	pendingIDs map[string]struct{}
+	cancelling map[uint64]chan struct{}
+	lastUsed   time.Time
+	closed     bool
+	done       chan struct{}
 }
 
 func NewExecutor(ctx context.Context, options ...ExecutorOptions) *Executor {
@@ -237,21 +289,38 @@ func (e *Executor) Execute(ctx context.Context, scope, username, requestID strin
 		return failure(errors.New("workspace OS account cannot change"))
 	}
 	response := make(chan *filev1.AgentFileEvent, 1)
+	seq := w.nextSeq.Add(1)
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return failure(errors.New("file worker is closed"))
 	}
-	if _, exists := w.pending[requestID]; exists {
+	if w.pending == nil {
+		w.pending = make(map[uint64]chan *filev1.AgentFileEvent)
+	}
+	if w.pendingIDs == nil {
+		w.pendingIDs = make(map[string]struct{})
+	}
+	if w.cancelling == nil {
+		w.cancelling = make(map[uint64]chan struct{})
+	}
+	if _, exists := w.pendingIDs[requestID]; exists {
 		w.mu.Unlock()
 		return failure(errors.New("duplicate worker request"))
 	}
-	w.pending[requestID] = response
+	w.pending[seq] = response
+	w.pendingIDs[requestID] = struct{}{}
 	w.lastUsed = time.Now()
 	w.mu.Unlock()
-	defer func() { w.mu.Lock(); delete(w.pending, requestID); w.lastUsed = time.Now(); w.mu.Unlock() }()
+	defer func() {
+		w.mu.Lock()
+		delete(w.pending, seq)
+		delete(w.pendingIDs, requestID)
+		w.lastUsed = time.Now()
+		w.mu.Unlock()
+	}()
 	w.writeMu.Lock()
-	err := w.encoder.Encode(workerRequest{ID: requestID, Scope: scope, Operation: operation, Args: workerArgs})
+	err := w.encoder.Encode(workerRequest{ID: requestID, Seq: seq, Scope: scope, Operation: operation, Args: workerArgs})
 	w.writeMu.Unlock()
 	if err != nil {
 		w.stop()
@@ -264,9 +333,37 @@ func (e *Executor) Execute(ctx context.Context, scope, username, requestID strin
 		if e.ctx.Err() != nil {
 			w.stop()
 		} else {
+			ackCh := make(chan struct{})
+			w.mu.Lock()
+			if w.cancelling == nil {
+				w.cancelling = make(map[uint64]chan struct{})
+			}
+			w.cancelling[seq] = ackCh
+			w.mu.Unlock()
 			w.writeMu.Lock()
-			_ = w.encoder.Encode(workerRequest{ID: requestID, Cancel: true})
+			cancelErr := w.encoder.Encode(workerRequest{ID: requestID, Seq: seq, Cancel: true})
 			w.writeMu.Unlock()
+			if cancelErr != nil {
+				w.mu.Lock()
+				delete(w.cancelling, seq)
+				w.mu.Unlock()
+				w.stop()
+			} else {
+				grace := workerCancelGracePeriod
+				go func(seq uint64, ackCh chan struct{}, grace time.Duration) {
+					timer := time.NewTimer(grace)
+					defer timer.Stop()
+					select {
+					case <-ackCh:
+					case <-w.done:
+					case <-timer.C:
+						w.mu.Lock()
+						delete(w.cancelling, seq)
+						w.mu.Unlock()
+						w.stop()
+					}
+				}(seq, ackCh, grace)
+			}
 		}
 		return failure(ctx.Err())
 	case <-w.done:
@@ -308,7 +405,17 @@ func startFileWorker(ctx context.Context, username string, rootAllowed bool) (*f
 		output.Close()
 		return nil, err
 	}
-	w := &fileWorker{username: username, cmd: cmd, input: input, encoder: json.NewEncoder(input), pending: make(map[string]chan *filev1.AgentFileEvent), lastUsed: time.Now(), done: make(chan struct{})}
+	w := &fileWorker{
+		username:   username,
+		cmd:        cmd,
+		input:      input,
+		encoder:    json.NewEncoder(input),
+		pending:    make(map[uint64]chan *filev1.AgentFileEvent),
+		pendingIDs: make(map[string]struct{}),
+		cancelling: make(map[uint64]chan struct{}),
+		lastUsed:   time.Now(),
+		done:       make(chan struct{}),
+	}
 	go func() {
 		decoder := json.NewDecoder(output)
 		for {
@@ -316,12 +423,27 @@ func startFileWorker(ctx context.Context, username string, rootAllowed bool) (*f
 			if err := decoder.Decode(&response); err != nil {
 				break
 			}
+			if response.Cancelled {
+				w.mu.Lock()
+				ackCh := w.cancelling[response.Seq]
+				delete(w.cancelling, response.Seq)
+				w.mu.Unlock()
+				if ackCh != nil {
+					close(ackCh)
+				}
+				continue
+			}
 			if response.Event == nil {
 				break
 			}
 			w.mu.Lock()
-			ch := w.pending[response.ID]
+			ch := w.pending[response.Seq]
+			ackCh := w.cancelling[response.Seq]
+			delete(w.cancelling, response.Seq)
 			w.mu.Unlock()
+			if ackCh != nil {
+				close(ackCh)
+			}
 			if ch != nil {
 				select {
 				case ch <- response.Event:

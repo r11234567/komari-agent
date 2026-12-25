@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -208,7 +209,26 @@ func mkdir(path, modeValue string) (json.RawMessage, error) {
 	return json.Marshal(map[string]any{"created": true})
 }
 
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 func deletePath(path string, recursive bool) (json.RawMessage, error) {
+	return deletePathContext(context.Background(), path, recursive)
+}
+
+func deletePathContext(ctx context.Context, path string, recursive bool) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cleaned := resolveFilePath(path)
 	volume := filepath.VolumeName(cleaned)
 	volumeRoot := ""
@@ -218,13 +238,20 @@ func deletePath(path string, recursive bool) (json.RawMessage, error) {
 	if cleaned == string(filepath.Separator) || cleaned == volumeRoot {
 		return nil, errors.New("refusing to delete a filesystem root")
 	}
-	if err := deletePathSafe(cleaned, recursive); err != nil {
+	if err := deletePathSafeContext(ctx, cleaned, recursive); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]any{"deleted": true})
 }
 
 func movePath(source, destination string, overwrite bool) (json.RawMessage, error) {
+	return movePathContext(context.Background(), source, destination, overwrite)
+}
+
+func movePathContext(ctx context.Context, source, destination string, overwrite bool) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	source = resolveFilePath(source)
 	destination = resolveFilePath(destination)
 	if samePath(source, destination) {
@@ -237,7 +264,7 @@ func movePath(source, destination string, overwrite bool) (json.RawMessage, erro
 		if !isCrossDeviceRename(err) {
 			return nil, err
 		}
-		if err := copyPathSafe(source, destination, true, overwrite, true); err != nil {
+		if err := copyPathSafeContext(ctx, source, destination, true, overwrite, true); err != nil {
 			return nil, err
 		}
 	}
@@ -252,12 +279,19 @@ func isCrossDeviceRename(err error) bool {
 }
 
 func copyPath(source, destination string, recursive, overwrite bool) (json.RawMessage, error) {
+	return copyPathContext(context.Background(), source, destination, recursive, overwrite)
+}
+
+func copyPathContext(ctx context.Context, source, destination string, recursive, overwrite bool) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	source = resolveFilePath(source)
 	destination = resolveFilePath(destination)
 	if samePath(source, destination) {
 		return nil, errors.New("source and destination are the same")
 	}
-	if err := copyPathSafe(source, destination, recursive, overwrite, false); err != nil {
+	if err := copyPathSafeContext(ctx, source, destination, recursive, overwrite, false); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]any{"copied": true})
@@ -367,7 +401,11 @@ func searchFilesContext(ctx context.Context, args map[string]interface{}) (json.
 					IsDir: entry.IsDir(),
 				})
 			} else if includeContent && !entry.IsDir() && !isSymlink {
-				if match, ok := matchFileContent(path, query, lowerQuery); ok && match.Line > 0 {
+				match, ok, err := matchFileContentContext(ctx, path, query, lowerQuery)
+				if err != nil {
+					return err
+				}
+				if ok && match.Line > 0 {
 					matches = append(matches, match)
 					return nil
 				}
@@ -738,18 +776,29 @@ func describeFile(path string, symlink bool) (fileInfo, error) {
 }
 
 func matchFileContent(path, query, lowerQuery string) (searchMatch, bool) {
+	match, ok, _ := matchFileContentContext(context.Background(), path, query, lowerQuery)
+	return match, ok
+}
+
+func matchFileContentContext(ctx context.Context, path, query, lowerQuery string) (searchMatch, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return searchMatch{}, false, err
+	}
 	file, info, err := openRegularNoSymlinks(path, os.O_RDONLY, 0)
 	if err != nil {
-		return searchMatch{}, false
+		return searchMatch{}, false, nil
 	}
 	defer file.Close()
 	if info.IsDir() || info.Size() > 10*1024*1024 {
-		return searchMatch{}, false
+		return searchMatch{}, false, nil
 	}
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(ctxReader{ctx: ctx, r: file})
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	lineNumber := 0
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return searchMatch{}, false, err
+		}
 		lineNumber++
 		line := scanner.Text()
 		if strings.Contains(strings.ToLower(line), lowerQuery) {
@@ -761,10 +810,13 @@ func matchFileContent(path, query, lowerQuery string) (searchMatch, bool) {
 				Path: virtualizeFilePath(path),
 				Line: lineNumber,
 				Text: text,
-			}, true
+			}, true, nil
 		}
 	}
-	return searchMatch{}, false
+	if err := ctx.Err(); err != nil {
+		return searchMatch{}, false, err
+	}
+	return searchMatch{}, false, nil
 }
 
 func resolveFilePath(path string) string {

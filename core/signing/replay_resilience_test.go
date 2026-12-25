@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,14 @@ func TestReplayGuardBackupFallbackAndCrossInstanceReload(t *testing.T) {
 	}
 	if !g2.Seen("nonce-1") || !g2.Seen("nonce-2") || !g2.Seen("nonce-3") {
 		t.Fatal("sibling ReplayGuard lost previously consumed nonces")
+	}
+	// N-02: .bak must be mirrored immediately after primary commit so no 1-nonce lag remains.
+	bakBytes, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bakBytes), "nonce-3") {
+		t.Fatalf(".bak lagged behind primary commit; missing nonce-3: %s", string(bakBytes))
 	}
 
 	// Corrupt primary nonces.json; must recover from .bak (which has nonce-1 and nonce-2).
@@ -103,7 +112,7 @@ func TestReplayGuardSameTickReplaceAndMissingPrimaryRecovery(t *testing.T) {
 	}
 }
 
-func TestReplayGuardRecoversFromUnreadablePrimary(t *testing.T) {
+func TestReplayGuardFailsClosedOnPermissionError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("chmod 0000 permission test requires non-root POSIX user")
 	}
@@ -116,15 +125,64 @@ func TestReplayGuardRecoversFromUnreadablePrimary(t *testing.T) {
 	if err := g1.Consume("nonce-2", exp); err != nil {
 		t.Fatal(err)
 	}
-	// Make primary unreadable (EACCES); valid .bak contains nonce-1.
+	origInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make primary unreadable (EACCES): must fail closed and NOT overwrite primary from .bak.
 	if err := os.Chmod(path, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 
 	g2 := NewReplayGuard(path)
+	if err := g2.Consume("nonce-3", exp); err == nil {
+		t.Fatal("ReplayGuard must fail closed when primary returns permission error")
+	}
 	if !g2.Seen("nonce-1") {
-		t.Fatal("ReplayGuard did not recover from .bak when primary returned permission error")
+		t.Fatal("Seen must fail closed (return true) when primary returns permission error")
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(origInfo, afterInfo) {
+		t.Fatal("ReplayGuard replaced primary file on permission error instead of failing closed")
+	}
+}
+
+func TestReplayGuardLoadDoesNotMarkLoadedWhenHealFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only dir test requires non-root POSIX user")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nonces.json")
+	g1 := NewReplayGuard(path)
+	exp := time.Now().Add(10 * time.Minute)
+	if err := g1.Consume("nonce-heal-1", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// Make directory read-only so healing primary from .bak fails.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	g2 := NewReplayGuard(path)
+	if err := g2.Consume("nonce-heal-2", exp); err == nil {
+		t.Fatal("expected Consume to fail when healing primary fails")
+	}
+	if g2.loaded {
+		t.Fatal("g2.loaded must stay false when healing primary from .bak failed")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !g2.Seen("nonce-heal-1") {
+		t.Fatal("expected g2 to retry healing from .bak once directory is writable")
 	}
 }
 
