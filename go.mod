@@ -11,7 +11,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/prometheus-community/pro-bing v0.9.1
-	github.com/r11234567/komari-proto v0.1.41-0.20261225060140-3445cc8c5bbf
+	github.com/r11234567/komari-proto v0.0.0
 	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
