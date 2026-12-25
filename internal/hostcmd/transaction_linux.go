@@ -541,10 +541,18 @@ func apply(args []string, out io.Writer) error {
 		return err
 	}
 	operator := account
-	var helper []byte
+	var helperPath string
 	var helperVersion string
 	if installRescue {
-		helper, helperVersion, err = prepareHelper(ctx, m, t, *artifact, *release, ReleaseVersion, newReleaseClient(), out)
+		helperStageDir, err := os.MkdirTemp("", "komari-helper-stage-")
+		if err != nil {
+			return fmt.Errorf("rescue preparation failed; original service was not stopped: %w", err)
+		}
+		defer os.RemoveAll(helperStageDir)
+		if err := os.Chmod(helperStageDir, 0o700); err != nil {
+			return fmt.Errorf("rescue preparation failed; original service was not stopped: %w", err)
+		}
+		helperPath, helperVersion, err = prepareHelper(ctx, m, t, *artifact, *release, ReleaseVersion, newReleaseClient(), helperStageDir, out)
 		if err != nil {
 			return fmt.Errorf("rescue preparation failed; original service was not stopped: %w", err)
 		}
@@ -600,7 +608,7 @@ func apply(args []string, out io.Writer) error {
 	if err = j.save(); err != nil {
 		return err
 	}
-	if err = executeTransaction(ctx, m, p, t, r, j, dirs, bootstrap, helper, helperVersion, workingDir); err != nil {
+	if err = executeTransaction(ctx, m, p, t, r, j, dirs, bootstrap, helperPath, helperVersion, workingDir); err != nil {
 		j.Error = err.Error()
 		_ = j.save()
 		if restoreErr := restoreTransaction(m, j); restoreErr != nil {
@@ -637,7 +645,7 @@ func apply(args []string, out io.Writer) error {
 	return nil
 }
 
-func executeTransaction(ctx context.Context, m *hostops.Manifest, p *hostops.Policy, t *hostops.Trust, r *configv1.PrivilegedRevision, j *hostJournal, dirs []string, bootstrap *flags.Config, helper []byte, helperVersion, workingDir string) error {
+func executeTransaction(ctx context.Context, m *hostops.Manifest, p *hostops.Policy, t *hostops.Trust, r *configv1.PrivilegedRevision, j *hostJournal, dirs []string, bootstrap *flags.Config, helperPath, helperVersion, workingDir string) error {
 	if _, err := systemctl("stop", m.ServiceName); err != nil {
 		return err
 	}
@@ -751,8 +759,8 @@ func executeTransaction(ctx context.Context, m *hostops.Manifest, p *hostops.Pol
 	if err = hostops.AtomicWrite(profilePath(m), []byte(unit), 0o644); err != nil {
 		return err
 	}
-	if settings.RescueHelperEnabled && len(helper) > 0 {
-		if err = installHelper(m, t, bootstrap, helper, helperVersion); err != nil {
+	if settings.RescueHelperEnabled && helperPath != "" {
+		if err = installHelper(m, t, bootstrap, helperPath, helperVersion); err != nil {
 			return err
 		}
 	}
@@ -1294,8 +1302,8 @@ func resume(args []string, out io.Writer, restore bool) error {
 
 // installHelper uses only a verified release and root-generated fixed config.
 // The helper speaks signed RPC to the pinned panel; no daemon-to-root shell IPC.
-func installHelper(m *hostops.Manifest, t *hostops.Trust, bootstrap *flags.Config, binary []byte, version string) error {
-	if err := hostops.AtomicWrite(helperBinary(m), binary, 0o755); err != nil {
+func installHelper(m *hostops.Manifest, t *hostops.Trust, bootstrap *flags.Config, helperPath, version string) error {
+	if err := hostops.AtomicCopyFile(helperBinary(m), helperPath, 0o755); err != nil {
 		return err
 	}
 	state := filepath.Join("/var/lib/komari-rescue", m.ServiceName)
