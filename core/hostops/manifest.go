@@ -3,6 +3,7 @@
 package hostops
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,16 +136,40 @@ func ValidService(name string) bool {
 }
 
 func AtomicWrite(path string, data []byte, mode os.FileMode) error {
-	return atomicWrite(path, data, mode, -1, -1)
+	return atomicWriteFromReader(path, bytes.NewReader(data), mode, -1, -1)
 }
 
 // AtomicWriteOwned publishes contents, mode and ownership together. Restoring a
 // readable service bootstrap must not briefly publish it with the wrong group.
 func AtomicWriteOwned(path string, data []byte, mode os.FileMode, uid, gid int) error {
-	return atomicWrite(path, data, mode, uid, gid)
+	return atomicWriteFromReader(path, bytes.NewReader(data), mode, uid, gid)
 }
 
-func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error {
+// AtomicWriteFromReader streams r into a temporary sibling file and atomically
+// renames it into path without buffering the full payload in memory.
+func AtomicWriteFromReader(path string, r io.Reader, mode os.FileMode) error {
+	return atomicWriteFromReader(path, r, mode, -1, -1)
+}
+
+// AtomicCopyFile streams srcPath into dstPath atomically without buffering the
+// entire file in memory.
+func AtomicCopyFile(dstPath, srcPath string, mode os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular source %s", srcPath)
+	}
+	return atomicWriteFromReader(dstPath, src, mode, -1, -1)
+}
+
+func atomicWriteFromReader(path string, r io.Reader, mode os.FileMode, uid, gid int) error {
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
 		return fmt.Errorf("refusing non-regular destination %s", path)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -162,7 +187,7 @@ func atomicWrite(path string, data []byte, mode os.FileMode, uid, gid int) error
 		err = f.Chmod(mode)
 	}
 	if err == nil {
-		_, err = f.Write(data)
+		_, err = io.Copy(f, r)
 	}
 	if err == nil {
 		err = f.Sync()

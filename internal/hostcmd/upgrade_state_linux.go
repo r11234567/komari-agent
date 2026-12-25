@@ -3,7 +3,8 @@
 package hostcmd
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -113,7 +114,85 @@ func validateUpgradeJournal(m *hostops.Manifest, s *softwareUpgrade) error {
 	return nil
 }
 
-func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([][]byte, error) {
+func copyAndVerifyELF(r io.Reader, dstPath string, maxBytes int64) (sha256Hex string, err error) {
+	if err := os.Remove(dstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	f, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(dstPath)
+		}
+	}()
+	h := sha256.New()
+	var header [4]byte
+	headerLen := 0
+	buf := make([]byte, 32<<10)
+	var total int64
+	lr := io.LimitReader(r, maxBytes+1)
+	for {
+		n, readErr := lr.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > maxBytes {
+				err = errors.New("artifact exceeds size limit")
+				return "", err
+			}
+			if headerLen < len(header) {
+				headerLen += copy(header[headerLen:], buf[:n])
+			}
+			chunk := buf[:n]
+			if _, wErr := f.Write(chunk); wErr != nil {
+				err = wErr
+				return "", err
+			}
+			_, _ = h.Write(chunk)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			err = readErr
+			return "", err
+		}
+	}
+	if headerLen < 4 || string(header[:]) != "\x7fELF" {
+		err = errors.New("Linux ELF executable required")
+		return "", err
+	}
+	if err = f.Sync(); err != nil {
+		return "", err
+	}
+	if err = f.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func stageVerifiedELFFile(srcPath, dstPath string, maxBytes int64) (string, error) {
+	if err := hostops.TrustedPath(srcPath); err != nil {
+		return "", err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return "", errors.New("invalid binary size or type")
+	}
+	return copyAndVerifyELF(src, dstPath, maxBytes)
+}
+
+func verifyUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]string, error) {
 	if err := validateUpgradeJournal(m, s); err != nil {
 		return nil, err
 	}
@@ -121,8 +200,8 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 	if execCount == 4 {
 		execCount = 3
 	}
-	originals := make([][]byte, len(s.Paths))
-	for i := range originals {
+	backupPaths := make([]string, len(s.Paths))
+	for i := range backupPaths {
 		path := filepath.Join(dir, strconv.Itoa(i))
 		if err := hostops.TrustedPath(path); err != nil {
 			return nil, err
@@ -134,15 +213,21 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 		if !info.Mode().IsRegular() || info.Size() > 256<<20 {
 			return nil, fmt.Errorf("invalid protected upgrade backup: %s", path)
 		}
-		originals[i], err = os.ReadFile(path)
-		if err != nil {
-			return nil, err
+		if i < execCount {
+			f, err := os.Open(path)
+			if err != nil {
+				return nil, err
+			}
+			var header [4]byte
+			_, err = io.ReadFull(f, header[:])
+			_ = f.Close()
+			if err != nil || string(header[:]) != "\x7fELF" {
+				return nil, fmt.Errorf("protected executable backup is not an ELF: %s", path)
+			}
 		}
-		if i < execCount && !bytes.HasPrefix(originals[i], []byte("\x7fELF")) {
-			return nil, fmt.Errorf("protected executable backup is not an ELF: %s", path)
-		}
+		backupPaths[i] = path
 	}
-	return originals, nil
+	return backupPaths, nil
 }
 
 func validateUpgradeConfig(m *hostops.Manifest, t *hostops.Trust, cfg rescue.Config) error {
@@ -197,7 +282,7 @@ func checkUpgrade(args []string, out io.Writer) error {
 		if err := pendingUpgradeMatchesPolicy(pending, p.HelperInstalled); err != nil {
 			return err
 		}
-		if _, err = readUpgradeBackups(m, pending, backup); err != nil {
+		if _, err = verifyUpgradeBackups(m, pending, backup); err != nil {
 			return fmt.Errorf("pending upgrade backups incomplete; no installed files changed: %w", err)
 		}
 		fmt.Fprintf(out, "Pending software upgrade phase=%s; the verified coordinated target will recover from protected backups=%s\n", pending.Phase, backup)

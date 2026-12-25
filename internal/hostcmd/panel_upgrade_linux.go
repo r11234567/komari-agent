@@ -110,15 +110,15 @@ func readAppliedUpgradeRecord(m *hostops.Manifest) *appliedUpgradeRecord {
 	return nil
 }
 
-func downloadSignedComponent(ctx context.Context, t *hostops.Trust, component, version string, client *http.Client) ([]byte, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
+func downloadSignedComponentToFile(ctx context.Context, t *hostops.Trust, component, version string, client *http.Client, destDir string) (string, hostops.ReleaseManifest, hostops.ReleasePayload, error) {
 	var signed hostops.ReleaseManifest
 	var payload hostops.ReleasePayload
 	if len(t.ReleaseKeys) == 0 {
-		return nil, signed, payload, errors.New("pin an independently verified release signing key first")
+		return "", signed, payload, errors.New("pin an independently verified release signing key first")
 	}
 	asset := component + "-" + runtime.GOOS + "-" + runtime.GOARCH
 	base := releaseDownloadURL(version, asset)
-	download := func(rawURL string, limit int64) ([]byte, error) {
+	downloadMeta := func(rawURL string, limit int64) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, err
@@ -144,28 +144,40 @@ func downloadSignedComponent(ctx context.Context, t *hostops.Trust, component, v
 	if t.ReleaseAlgorithm() == signatures.MLDSA65 {
 		manifestSuffix = ".release.pq.json"
 	}
-	metadata, err := download(base+manifestSuffix, 16<<10)
+	metadata, err := downloadMeta(base+manifestSuffix, 16<<10)
 	if err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
 	if err := json.Unmarshal(metadata, &signed); err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
-	binary, err := download(base, 256<<20)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 	if err != nil {
-		return nil, signed, payload, err
+		return "", signed, payload, err
 	}
-	payload, err = hostops.VerifyComponentReleaseWithPublisher(t.ReleaseAlgorithm(), t.ReleaseKeys, signed, binary, component)
+	res, err := client.Do(req)
 	if err != nil {
-		return nil, signed, payload, fmt.Errorf("verify %s release: %w", component, err)
+		return "", signed, payload, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.ContentLength > 256<<20 {
+		return "", signed, payload, fmt.Errorf("release asset %s unavailable (HTTP %d)", base, res.StatusCode)
+	}
+	stagedPath := filepath.Join(destDir, component)
+	digest, err := copyAndVerifyELF(res.Body, stagedPath, 256<<20)
+	if err != nil {
+		return "", signed, payload, err
+	}
+	payload, err = hostops.VerifyComponentReleaseDigestWithPublisher(t.ReleaseAlgorithm(), t.ReleaseKeys, signed, digest, component)
+	if err != nil {
+		_ = os.Remove(stagedPath)
+		return "", signed, payload, fmt.Errorf("verify %s release: %w", component, err)
 	}
 	if payload.Version != version {
-		return nil, signed, payload, fmt.Errorf("%s signed release version %s does not match %s", component, payload.Version, version)
+		_ = os.Remove(stagedPath)
+		return "", signed, payload, fmt.Errorf("%s signed release version %s does not match %s", component, payload.Version, version)
 	}
-	if len(binary) < 4 || string(binary[:4]) != "\x7fELF" {
-		return nil, signed, payload, fmt.Errorf("%s release must be a Linux ELF binary", component)
-	}
-	return binary, signed, payload, nil
+	return stagedPath, signed, payload, nil
 }
 
 // syncPanelUpgradeLocked runs while the caller holds acquireHostLock().
@@ -277,7 +289,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		if err := pendingUpgradeMatchesPolicy(pending, policy.HelperInstalled); err != nil {
 			return err
 		}
-		if _, err := readUpgradeBackups(m, pending, pendingBackup); err != nil {
+		if _, err := verifyUpgradeBackups(m, pending, pendingBackup); err != nil {
 			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
 		}
 	}
@@ -322,27 +334,41 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
 	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries", out)
+	if err := ensureTrustedDir(journalDir(m)); err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
+		return err
+	}
+	stageDir, err := os.MkdirTemp(journalDir(m), "stage-")
+	if err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
+		return err
+	}
 	client := newReleaseClient()
-	agentBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-agent", intent.TargetVersion, client)
+	agentPath, _, _, err := downloadSignedComponentToFile(ctx, t, "komari-agent", intent.TargetVersion, client, stageDir)
 	if err != nil {
 		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
 	}
-	hostBytes, _, _, err := downloadSignedComponent(ctx, t, "komari-host", intent.TargetVersion, client)
+	hostPath, _, _, err := downloadSignedComponentToFile(ctx, t, "komari-host", intent.TargetVersion, client, stageDir)
 	if err != nil {
 		reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 		return err
 	}
-	var helperBytes []byte
+	var helperPath string
 	if policy.HelperInstalled {
-		helperBytes, _, _, err = downloadSignedComponent(ctx, t, "komari-agent-rescue", intent.TargetVersion, client)
+		helperPath, _, _, err = downloadSignedComponentToFile(ctx, t, "komari-agent-rescue", intent.TargetVersion, client, stageDir)
 		if err != nil {
 			reportPanelUpgradeStatus(m, t, *intent, "failed", err.Error(), out)
 			return err
 		}
 	}
 	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
-	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentBytes, hostBytes, helperBytes, pending, pendingBackup, out); err != nil {
+	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentPath, hostPath, helperPath, pending, pendingBackup, out); err != nil {
 		phase := "failed"
 		if strings.Contains(err.Error(), "previous binaries restored") {
 			phase = "rolled_back"
@@ -366,18 +392,19 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	return nil
 }
 
-func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, version string, agentBytes, hostBytes, helperBytes []byte, pending *softwareUpgrade, pendingBackup string, out io.Writer) (result error) {
+func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, version, agentPath, hostPath, helperPath string, pending *softwareUpgrade, pendingBackup string, out io.Writer) (result error) {
 	if err := ensureExecutionAccount(); err != nil {
 		return err
 	}
 	units := []string{m.ServiceName}
 	paths := []string{m.Executable, m.HostTool}
 	modes := []os.FileMode{0o755, 0o755}
-	replacements := [][]byte{agentBytes, hostBytes}
-	var originals [][]byte
+	replacementPaths := []string{agentPath, hostPath}
+	var cfgBytes []byte
+	var backupPaths []string
 	if pending != nil {
 		var err error
-		originals, err = readUpgradeBackups(m, pending, pendingBackup)
+		backupPaths, err = verifyUpgradeBackups(m, pending, pendingBackup)
 		if err != nil {
 			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
 		}
@@ -386,7 +413,7 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 		units = append(units, helperUnit(m))
 		paths = upgradePaths(m)
 		modes = []os.FileMode{0o755, 0o755, 0o755, 0o600}
-		replacements = [][]byte{agentBytes, hostBytes, helperBytes}
+		replacementPaths = []string{agentPath, hostPath, helperPath}
 		configPath := helperConfig(m)
 		if pending != nil {
 			configPath = filepath.Join(pendingBackup, "3")
@@ -416,15 +443,21 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 			cfg.Endpoint, cfg.Action.ControlPlaneURL = t.Endpoint, t.Endpoint
 			cfg.IgnoreUnsafeCert = false
 		}
-		cfgBytes, err := json.Marshal(cfg)
+		cfgBytes, err = json.Marshal(cfg)
 		if err != nil {
 			return err
 		}
-		replacements = append(replacements, cfgBytes)
 	}
 	active := make([]bool, len(units))
 	backup := pendingBackup
 	previousAttempt := ""
+	backupCreated := false
+	prepared := false
+	defer func() {
+		if backupCreated && !prepared {
+			_ = os.RemoveAll(backup)
+		}
+	}()
 	if pending != nil {
 		active, modes = pending.Active, pending.Modes
 		previousAttempt = fmt.Sprintf("attempt-%d.json", time.Now().UnixNano())
@@ -448,7 +481,6 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 		if err := ensureTrustedDir(parent); err != nil {
 			return err
 		}
-		originals = make([][]byte, len(paths))
 		for i, path := range paths {
 			if err := hostops.TrustedPath(path); err != nil {
 				return err
@@ -457,10 +489,6 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 			if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<20 {
 				return fmt.Errorf("invalid installed upgrade file: %s", path)
 			}
-			originals[i], err = os.ReadFile(path)
-			if err != nil {
-				return err
-			}
 			modes[i] = info.Mode().Perm()
 		}
 		var err error
@@ -468,13 +496,17 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 		if err != nil {
 			return err
 		}
+		backupCreated = true
 		if err := os.Chmod(backup, 0o700); err != nil {
 			return err
 		}
-		for i, data := range originals {
-			if err := hostops.AtomicWrite(filepath.Join(backup, strconv.Itoa(i)), data, 0o600); err != nil {
+		backupPaths = make([]string, len(paths))
+		for i, path := range paths {
+			dst := filepath.Join(backup, strconv.Itoa(i))
+			if err := hostops.AtomicCopyFile(dst, path, 0o600); err != nil {
 				return err
 			}
+			backupPaths[i] = dst
 		}
 	}
 	writePhase := func(phase string) error {
@@ -492,6 +524,7 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 	if err := writePhase("prepared"); err != nil {
 		return err
 	}
+	prepared = true
 	defer func() {
 		if result == nil {
 			return
@@ -503,7 +536,7 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 			}
 		}
 		for i, path := range paths {
-			if err := hostops.AtomicWrite(path, originals[i], modes[i]); err != nil {
+			if err := hostops.AtomicCopyFile(path, backupPaths[i], modes[i]); err != nil {
 				failures = append(failures, err)
 			}
 		}
@@ -540,8 +573,13 @@ func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *host
 	if err := writePhase("replacing"); err != nil {
 		return err
 	}
-	for i, data := range replacements {
-		if err := hostops.AtomicWrite(paths[i], data, modes[i]); err != nil {
+	for i, src := range replacementPaths {
+		if err := hostops.AtomicCopyFile(paths[i], src, modes[i]); err != nil {
+			return err
+		}
+	}
+	if policy.HelperInstalled {
+		if err := hostops.AtomicWrite(paths[3], cfgBytes, modes[3]); err != nil {
 			return err
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -75,13 +76,38 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err != nil {
 		return err
 	}
-	agentBytes, err := verifiedArtifact(*agent, *agentHash)
+	if err := ensureTrustedDir(journalDir(m)); err != nil {
+		return err
+	}
+	stageDir, err := os.MkdirTemp(journalDir(m), "stage-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return err
+	}
+	if len(*agentHash) != 64 {
+		return errors.New("Agent preflight: a trusted SHA-256 digest is required")
+	}
+	agentPath := filepath.Join(stageDir, "agent")
+	agentDigest, err := stageVerifiedELFFile(*agent, agentPath, 256<<20)
 	if err != nil {
 		return fmt.Errorf("Agent preflight: %w", err)
 	}
-	hostBytes, err := verifiedArtifact(*host, *hostHash)
+	if !strings.EqualFold(*agentHash, agentDigest) {
+		return errors.New("Agent preflight: artifact checksum mismatch")
+	}
+	if len(*hostHash) != 64 {
+		return errors.New("Host preflight: a trusted SHA-256 digest is required")
+	}
+	hostPath := filepath.Join(stageDir, "host")
+	hostDigest, err := stageVerifiedELFFile(*host, hostPath, 256<<20)
 	if err != nil {
 		return fmt.Errorf("Host preflight: %w", err)
+	}
+	if !strings.EqualFold(*hostHash, hostDigest) {
+		return errors.New("Host preflight: artifact checksum mismatch")
 	}
 	releaseAlgorithm, releaseKeys := t.ReleaseAlgorithm(), t.ReleaseKeys
 	if releaseAlgorithm == signatures.Ed25519 && *pqPublisher != "" {
@@ -93,14 +119,13 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	}
 	if releaseAlgorithm == signatures.MLDSA65 {
 		for _, staged := range []struct {
-			component, manifest string
-			binary              []byte
-		}{{"komari-agent", *agentRelease, agentBytes}, {"komari-host", *hostRelease, hostBytes}} {
+			component, manifest, digest string
+		}{{"komari-agent", *agentRelease, agentDigest}, {"komari-host", *hostRelease, hostDigest}} {
 			var signed hostops.ReleaseManifest
 			if err := hostops.ReadJSON(staged.manifest, &signed, true); err != nil {
 				return fmt.Errorf("read %s signed release metadata: %w", staged.component, err)
 			}
-			payload, err := hostops.VerifyComponentReleaseWithPublisher(releaseAlgorithm, releaseKeys, signed, staged.binary, staged.component)
+			payload, err := hostops.VerifyComponentReleaseDigestWithPublisher(releaseAlgorithm, releaseKeys, signed, staged.digest, staged.component)
 			if err != nil {
 				return fmt.Errorf("verify %s signed release metadata: %w", staged.component, err)
 			}
@@ -109,11 +134,16 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 			}
 		}
 	}
-	helperBytes, signedHelper, err := readStagedHelper(*helper, *signature)
+	var signedHelper hostops.ReleaseManifest
+	if err := hostops.ReadJSON(*signature, &signedHelper, true); err != nil {
+		return fmt.Errorf("rescue preflight; installed programs unchanged: %w", err)
+	}
+	helperPath := filepath.Join(stageDir, "helper")
+	helperDigest, err := stageVerifiedELFFile(*helper, helperPath, 256<<20)
 	if err != nil {
 		return fmt.Errorf("rescue preflight; installed programs unchanged: %w", err)
 	}
-	payload, err := hostops.VerifyComponentReleaseWithPublisher(releaseAlgorithm, releaseKeys, signedHelper, helperBytes, "komari-agent-rescue")
+	payload, err := hostops.VerifyComponentReleaseDigestWithPublisher(releaseAlgorithm, releaseKeys, signedHelper, helperDigest, "komari-agent-rescue")
 	if err != nil {
 		return fmt.Errorf("rescue preflight; installed programs unchanged: %w", err)
 	}
@@ -126,14 +156,14 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err := ensureExecutionAccount(); err != nil {
 		return err
 	}
-	var originals [][]byte
+	var backupPaths []string
 	var cfg rescue.Config
 	configPath := helperConfig(m)
 	if pending != nil {
 		if err := pendingUpgradeMatchesPolicy(pending, true); err != nil {
 			return err
 		}
-		originals, err = readUpgradeBackups(m, pending, pendingBackup)
+		backupPaths, err = verifyUpgradeBackups(m, pending, pendingBackup)
 		if err != nil {
 			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
 		}
@@ -162,6 +192,13 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	modes := []os.FileMode{0o755, 0o755, 0o755, 0o600}
 	backup := pendingBackup
 	previousAttempt := ""
+	backupCreated := false
+	prepared := false
+	defer func() {
+		if backupCreated && !prepared {
+			_ = os.RemoveAll(backup)
+		}
+	}()
 	if pending != nil {
 		active, modes = pending.Active, pending.Modes
 		// Preserve the exact failed attempt before starting a verified new one.
@@ -186,8 +223,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 		if err = ensureTrustedDir(parent); err != nil {
 			return err
 		}
-		// Read all originals before creating any journal/backup directory.
-		originals = make([][]byte, len(paths))
+		// Validate all originals before creating any journal/backup directory.
 		for i, path := range paths {
 			if err = hostops.TrustedPath(path); err != nil {
 				return err
@@ -196,23 +232,23 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 			if statErr != nil || !info.Mode().IsRegular() || info.Size() > 256<<20 {
 				return fmt.Errorf("invalid installed upgrade file: %s", path)
 			}
-			originals[i], err = os.ReadFile(path)
-			if err != nil {
-				return err
-			}
 			modes[i] = info.Mode().Perm()
 		}
 		backup, err = os.MkdirTemp(parent, "upgrade-")
 		if err != nil {
 			return err
 		}
+		backupCreated = true
 		if err = os.Chmod(backup, 0o700); err != nil {
 			return err
 		}
-		for i, data := range originals {
-			if err = hostops.AtomicWrite(filepath.Join(backup, strconv.Itoa(i)), data, 0o600); err != nil {
+		backupPaths = make([]string, len(paths))
+		for i, path := range paths {
+			dst := filepath.Join(backup, strconv.Itoa(i))
+			if err = hostops.AtomicCopyFile(dst, path, 0o600); err != nil {
 				return err
 			}
+			backupPaths[i] = dst
 		}
 	}
 	if err = validateUpgradeJournal(m, &softwareUpgrade{Phase: "prepared", Manifest: m.ManifestPath, Paths: paths, Modes: modes, Active: active}); err != nil {
@@ -224,6 +260,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err = writePhase("prepared"); err != nil {
 		return err
 	}
+	prepared = true
 	fmt.Fprintf(out, "Verified signed rescue release %s. Upgrading Agent, Host and installed rescue together; backups=%s\n", *version, backup)
 	defer func() {
 		if result == nil {
@@ -236,7 +273,7 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 			}
 		}
 		for i, path := range paths {
-			if err := hostops.AtomicWrite(path, originals[i], modes[i]); err != nil {
+			if err := hostops.AtomicCopyFile(path, backupPaths[i], modes[i]); err != nil {
 				failures = append(failures, err)
 			}
 		}
@@ -273,8 +310,8 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err = writePhase("replacing"); err != nil {
 		return err
 	}
-	for i, data := range [][]byte{agentBytes, hostBytes, helperBytes} {
-		if err = hostops.AtomicWrite(paths[i], data, modes[i]); err != nil {
+	for i, src := range []string{agentPath, hostPath, helperPath} {
+		if err = hostops.AtomicCopyFile(paths[i], src, modes[i]); err != nil {
 			return err
 		}
 	}

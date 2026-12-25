@@ -63,6 +63,14 @@ func VerifyComponentRelease(t *Trust, m ReleaseManifest, binary []byte, componen
 // VerifyComponentReleaseWithPublisher allows the privileged installer to check
 // a new publisher independently of the node's current transport profile.
 func VerifyComponentReleaseWithPublisher(algorithm securityv1.SignatureAlgorithm, keys []credentials.PinnedKey, m ReleaseManifest, binary []byte, component string) (ReleasePayload, error) {
+	hash := sha256.Sum256(binary)
+	return VerifyComponentReleaseDigestWithPublisher(algorithm, keys, m, hex.EncodeToString(hash[:]), component)
+}
+
+// VerifyComponentReleaseDigestWithPublisher verifies a signed release manifest
+// against a pre-computed lowercase hex SHA-256 digest without requiring the full
+// binary to reside in memory.
+func VerifyComponentReleaseDigestWithPublisher(algorithm securityv1.SignatureAlgorithm, keys []credentials.PinnedKey, m ReleaseManifest, sha256Hex, component string) (ReleasePayload, error) {
 	var p ReleasePayload
 	ok := false
 	now := time.Now()
@@ -82,8 +90,7 @@ func VerifyComponentReleaseWithPublisher(algorithm securityv1.SignatureAlgorithm
 	if err != nil || string(canonical) != string(m.Payload) || p.Schema != "komari.release.v1" || p.Component != component || p.Version == "" || p.OS != runtime.GOOS || p.Arch != runtime.GOARCH {
 		return p, errors.New("helper release platform, component or canonical schema mismatch")
 	}
-	hash := sha256.Sum256(binary)
-	if p.SHA256 != hex.EncodeToString(hash[:]) {
+	if p.SHA256 != sha256Hex {
 		return p, errors.New("helper release SHA-256 mismatch")
 	}
 	return p, nil
