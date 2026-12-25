@@ -320,3 +320,27 @@ func TestSignPanelUpgradeStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldSkipTerminalUpgrade(t *testing.T) {
+	intent := PanelUpgradeIntent{Nonce: "nonce-fail-1", TargetVersion: "v2.6.0"}
+	if shouldSkipTerminalUpgrade(intent, nil, false) {
+		t.Fatal("expected nil terminal record not to skip")
+	}
+	for _, phase := range []string{"failed", "rolled_back"} {
+		rec := &terminalUpgradeRecord{Nonce: "nonce-fail-1", TargetVersion: "v2.6.0", Phase: phase}
+		if !shouldSkipTerminalUpgrade(intent, rec, false) {
+			t.Fatalf("expected same nonce with terminal phase %q to skip", phase)
+		}
+		if shouldSkipTerminalUpgrade(intent, rec, true) {
+			t.Fatalf("expected allowDowngrade=true to override terminal phase %q", phase)
+		}
+		newIntent := PanelUpgradeIntent{Nonce: "nonce-retry-2", TargetVersion: "v2.6.0"}
+		if shouldSkipTerminalUpgrade(newIntent, rec, false) {
+			t.Fatalf("expected new nonce to retry even after terminal phase %q", phase)
+		}
+	}
+	nonTerminal := &terminalUpgradeRecord{Nonce: "nonce-fail-1", TargetVersion: "v2.6.0", Phase: "downloading"}
+	if shouldSkipTerminalUpgrade(intent, nonTerminal, false) {
+		t.Fatal("expected non-terminal phase not to skip")
+	}
+}
