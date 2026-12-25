@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -195,16 +196,45 @@ func (s *Store) Rollback() (Snapshot, error) {
 }
 
 func (s *Store) load() error {
+	loadBytes := func(data []byte) (persistedState, error) {
+		var state persistedState
+		if err := json.Unmarshal(data, &state); err != nil {
+			return persistedState{}, err
+		}
+		if err := validate(state.Current); err != nil {
+			return persistedState{}, err
+		}
+		return state, nil
+	}
 	data, err := os.ReadFile(s.path)
-	if err != nil {
+	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	var state persistedState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return err
+	var primaryErr error
+	if err != nil {
+		primaryErr = err
+	} else {
+		state, primaryErr = loadBytes(data)
 	}
-	if err := validate(state.Current); err != nil {
-		return err
+	if primaryErr != nil {
+		bakPath := s.path + ".bak"
+		bakData, bakErr := os.ReadFile(bakPath)
+		if bakErr != nil {
+			return primaryErr
+		}
+		bakState, bakErr := loadBytes(bakData)
+		if bakErr != nil {
+			return primaryErr
+		}
+		log.Printf("runtime config %s was unreadable (%v); recovered from backup %s", s.path, primaryErr, bakPath)
+		s.current.Store(clone(&bakState.Current))
+		s.previous = clone(bakState.Previous)
+		s.receipts = clonePayloads(bakState.Receipts)
+		if healErr := s.persist(bakState); healErr != nil {
+			log.Printf("failed to rewrite recovered runtime config %s: %v", s.path, healErr)
+		}
+		return nil
 	}
 	s.current.Store(clone(&state.Current))
 	s.previous = clone(state.Previous)
@@ -245,8 +275,13 @@ func (s *Store) persist(state persistedState) error {
 		return err
 	}
 	if existing, err := os.ReadFile(s.path); err == nil {
-		if err := writeBackup(s.path+".bak", existing); err != nil {
-			return fmt.Errorf("backup runtime config: %w", err)
+		var prev persistedState
+		if json.Unmarshal(existing, &prev) == nil && validate(prev.Current) == nil {
+			if err := writeBackup(s.path+".bak", existing); err != nil {
+				return fmt.Errorf("backup runtime config: %w", err)
+			}
+		} else {
+			log.Printf("skipping backup update because existing runtime config %s is invalid", s.path)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read runtime config for backup: %w", err)

@@ -43,12 +43,18 @@ func (c *Client) runFileOperations(ctx context.Context) {
 		if !waitForCapability(ctx, capability.WebSSHAllowed) {
 			continue
 		}
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&filev1.LeaseFileOperationsRequest{AgentId: c.agentIDValue()})
 		c.authorize(req.Header())
 		req.Header().Set("X-Komari-Workspace-Identity", "v1")
 		req.Header().Set(typedFilePayloadHeader, "1")
-		stream, err := c.files.LeaseFileOperations(ctx, req)
+		stream, err := c.files.LeaseFileOperations(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			if isUnsupported(err) || !retry.Wait(ctx, err) {
 				return
 			}
@@ -56,6 +62,7 @@ func (c *Client) runFileOperations(ctx context.Context) {
 		}
 		received := false
 		for stream.Receive() {
+			touch()
 			received = true
 			if stream.Msg().GetHeartbeat() {
 				continue
@@ -76,16 +83,25 @@ func (c *Client) runFileOperations(ctx context.Context) {
 					}
 				}()
 			case <-ctx.Done():
+				_ = stream.Close()
+				stopWatchdog()
 				return
 			}
 		}
-		if received {
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut {
+			streamErr = errStreamIdleTimeout
+		}
+		if received && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if streamErr != nil && isUnsupported(streamErr) {
 			return
 		}
-		if !retry.Wait(ctx, stream.Err()) {
+		if !retry.Wait(ctx, streamErr) {
 			return
 		}
 	}

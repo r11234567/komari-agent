@@ -174,11 +174,19 @@ func restoreNetwork(ctx context.Context, config ActionConfig) (ActionResult, err
 	if !isPrivileged() {
 		return ActionResult{}, errors.New("restoring network access requires an Administrator rescue helper")
 	}
-	state, _ := loadIsolationState(config)
+	state, err := loadIsolationState(config)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		bakState, bakErr := loadIsolationStateFile(isolationPath(config) + ".bak")
+		if bakErr != nil {
+			return ActionResult{}, fmt.Errorf("isolation state is unreadable and no valid backup exists: %w", err)
+		}
+		state = bakState
+	}
 	if err := restoreWindowsIsolation(ctx, state); err != nil {
 		return ActionResult{}, err
 	}
 	_ = os.Remove(isolationPath(config))
+	_ = os.Remove(isolationPath(config) + ".bak")
 	return ActionResult{Stdout: []byte("network_isolation=removed\n")}, nil
 }
 
@@ -255,26 +263,71 @@ func isolationPath(config ActionConfig) string {
 	return filepath.Join(os.Getenv("ProgramData"), "Komari", "Rescue", "network-isolation.json")
 }
 
+func writeIsolationFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".komari-isolation-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
 func saveIsolationState(config ActionConfig, state isolationState) error {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
 	path := isolationPath(config)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if existing, err := os.ReadFile(path); err == nil {
+		var prev isolationState
+		if json.Unmarshal(existing, &prev) == nil && validateFirewallSnapshot(prev) == nil {
+			if err := writeIsolationFileAtomic(path+".bak", existing); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	return writeIsolationFileAtomic(path, data)
 }
 
-func loadIsolationState(config ActionConfig) (isolationState, error) {
-	data, err := os.ReadFile(isolationPath(config))
+func loadIsolationStateFile(path string) (isolationState, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return isolationState{}, err
 	}
 	var state isolationState
-	err = json.Unmarshal(data, &state)
-	return state, err
+	if err := json.Unmarshal(data, &state); err != nil {
+		return isolationState{}, err
+	}
+	if err := validateFirewallSnapshot(state); err != nil {
+		return isolationState{}, err
+	}
+	return state, nil
+}
+
+func loadIsolationState(config ActionConfig) (isolationState, error) {
+	return loadIsolationStateFile(isolationPath(config))
 }
 
 func restoreWindowsIsolation(ctx context.Context, state isolationState) error {
@@ -295,6 +348,9 @@ func restoreWindowsIsolation(ctx context.Context, state isolationState) error {
 }
 
 func validateFirewallSnapshot(state isolationState) error {
+	if state.Mode == rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_CONTROL_PLANE_ONLY && len(state.Profiles) == 0 {
+		return errors.New("stored Windows Firewall profile state is empty for control-plane isolation")
+	}
 	validProfile := map[string]bool{"Domain": true, "Private": true, "Public": true}
 	validAction := map[string]bool{"Allow": true, "Block": true, "NotConfigured": true}
 	for _, profile := range state.Profiles {

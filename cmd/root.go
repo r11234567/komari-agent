@@ -121,9 +121,10 @@ var RootCmd = &cobra.Command{
 		runtimeconfig.SetActive(runtimeStore)
 		privStore, err := privileged.Open(flags.PrivilegedStateFile)
 		if err != nil {
-			return fmt.Errorf("load privileged state: %w", err)
+			log.Printf("privileged state unavailable; privileged delivery disabled: %v", err)
+		} else {
+			privileged.SetActive(privStore)
 		}
-		privileged.SetActive(privStore)
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

@@ -235,13 +235,17 @@ func (c *Client) refreshCredentials(ctx context.Context, oldToken string) (resul
 }
 
 func wrapWithDPoP(httpClient *http.Client, client *Client) *http.Client {
-	return requestheaders.WithNonceBootstrap(requestheaders.WrapWithDPoPAndNonces(httpClient, func() (credentials.Identity, bool) {
+	wrapped := requestheaders.WithNonceBootstrap(requestheaders.WrapWithDPoPAndNonces(httpClient, func() (credentials.Identity, bool) {
 		return client.identity()
 	}, func() string {
 		return client.tokenValue()
 	}, func(ctx context.Context, oldToken string) error {
 		return client.refreshCredentials(ctx, oldToken)
 	}, client.dpopNonces))
+	if transport, ok := wrapped.Transport.(*requestheaders.DPoPTransport); ok {
+		transport.IsFatalRefreshErr = permanentCredentialRejection
+	}
+	return wrapped
 }
 
 func (c *Client) agentIDValue() string {
@@ -548,14 +552,37 @@ func (c *Client) Run(ctx context.Context) error {
 	return c.runUnaryMetricLoop(ctx)
 }
 
+const streamIdleTimeout = 75 * time.Second
+
+var errStreamIdleTimeout = errors.New("control stream idle timeout")
+
+// streamWatchdog cancels the returned stream context if touch is not called
+// within idle, catching half-open TCP connections that stop delivering frames.
+func streamWatchdog(parent context.Context, idle time.Duration) (context.Context, func(), func()) {
+	streamCtx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(idle, cancel)
+	touch := func() { timer.Reset(idle) }
+	stop := func() {
+		timer.Stop()
+		cancel()
+	}
+	return streamCtx, touch, stop
+}
+
 func (c *Client) runAgentEvents(ctx context.Context) {
 	after := ""
 	var retry retryPolicy
 	for ctx.Err() == nil {
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&agentv1.SubscribeEventsRequest{AgentId: c.agentIDValue(), AfterEventId: after})
 		c.authorize(req.Header())
-		stream, err := c.events.SubscribeEvents(ctx, req)
+		stream, err := c.events.SubscribeEvents(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			if isUnsupported(err) || !retry.Wait(ctx, err) {
 				return
 			}
@@ -563,6 +590,7 @@ func (c *Client) runAgentEvents(ctx context.Context) {
 		}
 		received := false
 		for stream.Receive() {
+			touch()
 			received = true
 			if stream.Msg().GetHeartbeat() {
 				continue
@@ -582,16 +610,23 @@ func (c *Client) runAgentEvents(ctx context.Context) {
 			}
 			after = event.EventId
 		}
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut {
+			streamErr = errStreamIdleTimeout
+		}
 		// A subscription that delivered events was healthy; start the next
 		// backoff from the base interval rather than from where the previous
 		// failure streak left off.
-		if received {
+		if received && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if streamErr != nil && isUnsupported(streamErr) {
 			return
 		}
-		if !retry.Wait(ctx, stream.Err()) {
+		if !retry.Wait(ctx, streamErr) {
 			return
 		}
 	}
@@ -600,13 +635,19 @@ func (c *Client) runAgentEvents(ctx context.Context) {
 func (c *Client) runConfigUpdates(ctx context.Context) {
 	var retry retryPolicy
 	for ctx.Err() == nil {
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&configv1.WatchDesiredConfigRequest{
 			AgentId: c.agentIDValue(), AfterRevision: c.store.Current().Revision,
 		})
 		req.Header().Set(agentTrafficAccountingHeader, "v1")
 		c.authorize(req.Header())
-		stream, err := c.config.WatchDesiredConfig(ctx, req)
+		stream, err := c.config.WatchDesiredConfig(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			if isUnsupported(err) {
 				c.runConfigPolling(ctx)
 				return
@@ -618,6 +659,7 @@ func (c *Client) runConfigUpdates(ctx context.Context) {
 		}
 		received := false
 		for stream.Receive() {
+			touch()
 			received = true
 			if stream.Msg().GetHeartbeat() {
 				continue
@@ -630,14 +672,21 @@ func (c *Client) runConfigUpdates(ctx context.Context) {
 				log.Printf("Failed to apply streamed Connect config: %v", err)
 			}
 		}
-		if received {
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut {
+			streamErr = errStreamIdleTimeout
+		}
+		if received && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if streamErr != nil && isUnsupported(streamErr) {
 			c.runConfigPolling(ctx)
 			return
 		}
-		if ctx.Err() != nil || !retry.Wait(ctx, stream.Err()) {
+		if ctx.Err() != nil || !retry.Wait(ctx, streamErr) {
 			return
 		}
 	}
@@ -648,12 +697,18 @@ func (c *Client) runPrivilegedUpdates(ctx context.Context) {
 	var retry retryPolicy
 	var sequence uint64
 	for ctx.Err() == nil {
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&configv1.WatchPrivilegedDeliveryRequest{
 			AgentId: c.agentIDValue(), ProtocolVersion: 2, AfterSequence: sequence,
 		})
 		c.authorize(req.Header())
-		stream, err := c.privileged.WatchPrivilegedDelivery(ctx, req)
+		stream, err := c.privileged.WatchPrivilegedDelivery(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			// A panel without the privileged track is not an error: it simply
 			// never delivers these, and retrying forever would log noise on
 			// every older deployment.
@@ -662,10 +717,12 @@ func (c *Client) runPrivilegedUpdates(ctx context.Context) {
 			}
 			continue
 		}
-		received := false
+		progressed := false
+		var applyErr error
 		for stream.Receive() {
-			received = true
+			touch()
 			if stream.Msg().GetHeartbeat() {
+				progressed = true
 				continue
 			}
 			revision := stream.Msg().GetRevision()
@@ -675,19 +732,31 @@ func (c *Client) runPrivilegedUpdates(ctx context.Context) {
 			c.rememberAgentID(revision.GetAgentId())
 			if err := c.recordPrivilegedRevision(ctx, revision); err != nil {
 				log.Printf("Failed to apply privileged revision %d: %v", revision.GetRevision(), err)
-				sequence = 0
-				stream.Close()
+				applyErr = err
+				_ = stream.Close()
 				break
 			}
 			sequence = stream.Msg().UpdateSequence
+			progressed = true
 		}
-		if received {
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut && applyErr == nil {
+			streamErr = errStreamIdleTimeout
+		}
+		if progressed && applyErr == nil && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if applyErr == nil && streamErr != nil && isUnsupported(streamErr) {
 			return
 		}
-		if ctx.Err() != nil || !retry.Wait(ctx, stream.Err()) {
+		waitErr := streamErr
+		if applyErr != nil {
+			waitErr = applyErr
+		}
+		if ctx.Err() != nil || !retry.Wait(ctx, waitErr) {
 			return
 		}
 	}
@@ -727,10 +796,16 @@ func (c *Client) runExecutions(ctx context.Context) {
 		if !waitForCapability(ctx, capability.ExecutionAllowed) {
 			continue
 		}
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&execv1.LeaseExecutionRequest{AgentId: c.agentIDValue()})
 		c.authorize(req.Header())
-		stream, err := c.execution.LeaseExecution(ctx, req)
+		stream, err := c.execution.LeaseExecution(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			if isUnsupported(err) || !retry.Wait(ctx, err) {
 				return
 			}
@@ -738,6 +813,7 @@ func (c *Client) runExecutions(ctx context.Context) {
 		}
 		received := false
 		for stream.Receive() {
+			touch()
 			received = true
 			message := stream.Msg()
 			if message.GetHeartbeat() {
@@ -804,13 +880,20 @@ func (c *Client) runExecutions(ctx context.Context) {
 				}
 			}()
 		}
-		if received {
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut {
+			streamErr = errStreamIdleTimeout
+		}
+		if received && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if streamErr != nil && isUnsupported(streamErr) {
 			return
 		}
-		if !retry.Wait(ctx, stream.Err()) {
+		if !retry.Wait(ctx, streamErr) {
 			return
 		}
 	}
@@ -939,11 +1022,17 @@ func (c *Client) runRemoteSessions(ctx context.Context) {
 		if !waitForCapability(ctx, capability.WebSSHAllowed) {
 			continue
 		}
+		streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
 		req := connect.NewRequest(&websshv1.LeaseSessionsRequest{AgentId: c.agentIDValue()})
 		c.authorize(req.Header())
 		req.Header().Set("X-Komari-Workspace-Identity", "v1")
-		stream, err := c.webssh.LeaseSessions(ctx, req)
+		stream, err := c.webssh.LeaseSessions(streamCtx, req)
 		if err != nil {
+			timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+			stopWatchdog()
+			if timedOut {
+				err = errStreamIdleTimeout
+			}
 			if isUnsupported(err) || !retry.Wait(ctx, err) {
 				return
 			}
@@ -951,6 +1040,7 @@ func (c *Client) runRemoteSessions(ctx context.Context) {
 		}
 		received := false
 		for stream.Receive() {
+			touch()
 			received = true
 			assignment := stream.Msg().Assignment
 			if assignment == nil {
@@ -968,16 +1058,25 @@ func (c *Client) runRemoteSessions(ctx context.Context) {
 					}
 				}()
 			case <-ctx.Done():
+				_ = stream.Close()
+				stopWatchdog()
 				return
 			}
 		}
-		if received {
+		streamErr := stream.Err()
+		timedOut := streamCtx.Err() != nil && ctx.Err() == nil
+		_ = stream.Close()
+		stopWatchdog()
+		if timedOut {
+			streamErr = errStreamIdleTimeout
+		}
+		if received && !timedOut {
 			retry.Reset()
 		}
-		if err := stream.Err(); err != nil && isUnsupported(err) {
+		if streamErr != nil && isUnsupported(streamErr) {
 			return
 		}
-		if !retry.Wait(ctx, stream.Err()) {
+		if !retry.Wait(ctx, streamErr) {
 			return
 		}
 	}
@@ -1039,7 +1138,7 @@ func (c *Client) attachRemoteSession(ctx context.Context, assignment *websshv1.S
 
 func isUnsupported(err error) bool {
 	var connectErr *connect.Error
-	return errors.As(err, &connectErr) && (connectErr.Code() == connect.CodeUnimplemented || connectErr.Code() == connect.CodeNotFound)
+	return errors.As(err, &connectErr) && connectErr.Code() == connect.CodeUnimplemented
 }
 
 func (c *Client) runPingProbes(ctx context.Context) {

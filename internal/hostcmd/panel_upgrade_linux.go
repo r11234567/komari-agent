@@ -291,6 +291,21 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		return err
 	}
 	if alreadyApplied {
+		if applied == nil || applied.Nonce != intent.Nonce {
+			recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
+			if err := ensureTrustedDir(filepath.Dir(recordPath)); err != nil {
+				return err
+			}
+			if err := hostops.WriteJSON(recordPath, appliedUpgradeRecord{
+				Version:  intent.TargetVersion,
+				Nonce:    intent.Nonce,
+				IssuedAt: intent.IssuedAt,
+				At:       time.Now().UTC(),
+			}, 0o600); err != nil {
+				return err
+			}
+			reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
+		}
 		return nil
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)

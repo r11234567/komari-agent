@@ -22,6 +22,7 @@ import (
 	"github.com/komari-monitor/komari-agent/core/credentials"
 	"github.com/komari-monitor/komari-agent/core/hostops"
 	"github.com/komari-monitor/komari-agent/core/signing"
+	"github.com/komari-monitor/komari-agent/core/statelock"
 	"github.com/komari-monitor/komari-agent/requestheaders"
 	commonv1 "github.com/r11234567/komari-proto/gen/go/komari/common/v1"
 	rescuev1 "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1"
@@ -35,6 +36,7 @@ import (
 const (
 	requestTimeout     = 30 * time.Second
 	leaseTimeout       = 29 * time.Minute
+	leaseIdleTimeout   = 75 * time.Second
 	reconnectDelay     = 5 * time.Second
 	maximumEventOutput = 64 << 10
 	instanceFileMode   = 0o600
@@ -312,7 +314,7 @@ func (h *Helper) lease(parent context.Context, afterAssignmentID string) (*rescu
 	if h.hostTrust != nil && !h.authorized.Load() {
 		return nil, errors.New("rescue authorization is withdrawn or unverifiable")
 	}
-	ctx, cancel := context.WithTimeout(parent, leaseTimeout)
+	ctx, cancel := context.WithTimeout(parent, min(leaseTimeout, leaseIdleTimeout))
 	defer cancel()
 	if h.hostTrust != nil {
 		go h.cancelOnRevocation(ctx, cancel)
@@ -650,7 +652,10 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporaryPath, path)
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return err
+	}
+	return statelock.SyncDirectory(directory)
 }
 
 func truncateError(value string) string {

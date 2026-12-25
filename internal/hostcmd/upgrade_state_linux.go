@@ -89,13 +89,26 @@ func validateUpgradeJournal(m *hostops.Manifest, s *softwareUpgrade) error {
 	default:
 		return fmt.Errorf("unknown upgrade phase %q", s.Phase)
 	}
-	if s.Manifest != m.ManifestPath || !slices.Equal(s.Paths, upgradePaths(m)) || len(s.Modes) != 4 || len(s.Active) != 2 {
+	rescuePaths := upgradePaths(m)
+	nonRescuePaths := []string{m.Executable, m.HostTool}
+	switch {
+	case slices.Equal(s.Paths, rescuePaths) && len(s.Modes) == 4 && len(s.Active) == 2:
+		for i, mode := range s.Modes {
+			if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || (i < 3 && mode&0o111 == 0) || (i == 3 && mode&0o077 != 0) {
+				return errors.New("journal contains unsafe backup permissions")
+			}
+		}
+	case slices.Equal(s.Paths, nonRescuePaths) && len(s.Modes) == 2 && len(s.Active) == 1:
+		for _, mode := range s.Modes {
+			if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || mode&0o111 == 0 {
+				return errors.New("journal contains unsafe backup permissions")
+			}
+		}
+	default:
 		return errors.New("journal does not bind this installation's manifest, paths, modes and service states")
 	}
-	for i, mode := range s.Modes {
-		if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || (i < 3 && mode&0o111 == 0) || (i == 3 && mode&0o077 != 0) {
-			return errors.New("journal contains unsafe backup permissions")
-		}
+	if s.Manifest != m.ManifestPath {
+		return errors.New("journal does not bind this installation's manifest, paths, modes and service states")
 	}
 	return nil
 }
@@ -104,7 +117,11 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 	if err := validateUpgradeJournal(m, s); err != nil {
 		return nil, err
 	}
-	originals := make([][]byte, 4)
+	execCount := len(s.Paths)
+	if execCount == 4 {
+		execCount = 3
+	}
+	originals := make([][]byte, len(s.Paths))
 	for i := range originals {
 		path := filepath.Join(dir, strconv.Itoa(i))
 		if err := hostops.TrustedPath(path); err != nil {
@@ -121,7 +138,7 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 		if err != nil {
 			return nil, err
 		}
-		if i < 3 && !bytes.HasPrefix(originals[i], []byte("\x7fELF")) {
+		if i < execCount && !bytes.HasPrefix(originals[i], []byte("\x7fELF")) {
 			return nil, fmt.Errorf("protected executable backup is not an ELF: %s", path)
 		}
 	}

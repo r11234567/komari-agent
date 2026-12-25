@@ -62,7 +62,7 @@ func (c *Client) validateSavedHostObservation(r *configv1.ReportPrivilegedDelive
 }
 
 func (c *Client) validatePersistedPrivileged() error {
-	if c.privilegedStore == nil {
+	if c.privilegedStore == nil || c.hostManifest == nil {
 		return nil
 	}
 	state := c.privilegedStore.State()
@@ -96,7 +96,7 @@ func (c *Client) validatePersistedPrivileged() error {
 	return nil
 }
 func (c *Client) checkedHostOperation(ctx context.Context, r *configv1.PrivilegedRevision) (*hostv1.HostOperation, error) {
-	if c.hostTrust == nil {
+	if c.hostTrust == nil || c.hostManifest == nil {
 		return nil, errors.New("protected host trust required")
 	}
 	var record hostops.AppliedRecord
@@ -130,6 +130,9 @@ func (c *Client) checkedHostOperation(ctx context.Context, r *configv1.Privilege
 	return op, nil
 }
 func (c *Client) reconcileHostRecord(ctx context.Context) error {
+	if c.hostManifest == nil || c.privilegedStore == nil {
+		return nil
+	}
 	var record hostops.AppliedRecord
 	if err := hostops.ReadJSON(hostops.AppliedPath(c.hostManifest), &record, true); err != nil {
 		if os.IsNotExist(err) {
