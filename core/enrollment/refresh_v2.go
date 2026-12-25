@@ -90,7 +90,9 @@ func verifyRefreshV2Response(envelope *securityv1.SignedEnvelope, identity crede
 	if proof.CredentialsSHA256 != hex.EncodeToString(digest[:]) || issued.AccessToken == "" || issued.RefreshToken == "" || issued.AccessToken == identity.AccessToken || issued.RefreshToken == identity.RefreshToken {
 		return 0, rejected
 	}
-	if issued.AccessTokenExpiresAt == nil || issued.RefreshTokenExpiresAt == nil || issued.AccessTokenExpiresAt.CheckValid() != nil || issued.RefreshTokenExpiresAt.CheckValid() != nil || !time.Now().Before(issued.AccessTokenExpiresAt.AsTime()) || !time.Now().Before(issued.RefreshTokenExpiresAt.AsTime()) {
+	now := time.Now()
+	const refreshClockSkew = 2 * time.Minute
+	if issued.AccessTokenExpiresAt == nil || issued.RefreshTokenExpiresAt == nil || issued.AccessTokenExpiresAt.CheckValid() != nil || issued.RefreshTokenExpiresAt.CheckValid() != nil || !now.Add(-refreshClockSkew).Before(issued.AccessTokenExpiresAt.AsTime()) || !now.Add(-refreshClockSkew).Before(issued.RefreshTokenExpiresAt.AsTime()) {
 		return 0, rejected
 	}
 	return proof.Generation, nil

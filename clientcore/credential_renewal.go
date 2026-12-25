@@ -35,14 +35,22 @@ func credentialRenewalDelay(identity credentials.Identity, now time.Time) time.D
 	return max(0, identity.AccessTokenExpiresAt.Add(-5*time.Minute-jitter).Sub(now))
 }
 
+const minSuccessfulRenewalInterval = 30 * time.Second
+
 func (c *Client) runCredentialRenewal(ctx context.Context) {
 	backoff := 5 * time.Second
+	var lastSuccess time.Time
 	for ctx.Err() == nil {
 		identity, ok := c.identity()
 		if !ok {
 			return
 		}
 		delay := credentialRenewalDelay(identity, time.Now())
+		if !lastSuccess.IsZero() {
+			if cooldown := minSuccessfulRenewalInterval - time.Since(lastSuccess); cooldown > delay {
+				delay = cooldown
+			}
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -62,6 +70,7 @@ func (c *Client) runCredentialRenewal(ctx context.Context) {
 		err := c.refreshCredentials(attemptCtx, current.AccessToken)
 		cancel()
 		if err == nil {
+			lastSuccess = time.Now()
 			backoff = 5 * time.Second
 			continue
 		}

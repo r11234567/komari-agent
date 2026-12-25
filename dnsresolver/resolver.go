@@ -172,8 +172,21 @@ func GetStreamingHTTPClientWithPreference(preferIPVersion string) *http.Client {
 		// This is controlled by the explicit --ignore-unsafe-cert compatibility option.
 		InsecureSkipVerify: flags.IgnoreUnsafeCert, // #nosec G402 // lgtm[go/disabled-certificate-check]
 	}, preferIPVersion, customResolver)
+	var h2Cfg http.HTTP2Config
+	if baseTr.HTTP2 != nil {
+		h2Cfg = *baseTr.HTTP2
+	}
+	if h2Cfg.SendPingTimeout <= 0 {
+		h2Cfg.SendPingTimeout = 30 * time.Second
+	}
+	if h2Cfg.PingTimeout <= 0 {
+		h2Cfg.PingTimeout = 15 * time.Second
+	}
+	baseTr.HTTP2 = &h2Cfg
 	h2cTr := &http2.Transport{
-		AllowHTTP: true,
+		AllowHTTP:       true,
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			return dialWithPreference(ctx, network, addr, preferIPVersion, 15*time.Second, customResolver)
 		},

@@ -84,12 +84,13 @@ func validDPoPNonce(nonce string) bool {
 // DPoPTransport signs DPoP proof JWTs with the enrolled key algorithm and
 // handles DPoP-Nonce challenges and 401 token refreshes.
 type DPoPTransport struct {
-	Base           http.RoundTripper
-	Identity       func() (credentials.Identity, bool)
-	Token          func() string
-	On401          func(ctx context.Context, oldToken string) error
-	Nonces         *NonceStore
-	BootstrapNonce bool
+	Base              http.RoundTripper
+	Identity          func() (credentials.Identity, bool)
+	Token             func() string
+	On401             func(ctx context.Context, oldToken string) error
+	IsFatalRefreshErr func(error) bool
+	Nonces            *NonceStore
+	BootstrapNonce    bool
 
 	nonceOnce     sync.Once
 	fallbackNonce *NonceStore
@@ -448,7 +449,13 @@ func (d *DPoPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && d.On401 != nil && !isDPoPNonceChallenge(resp, sentNonce) {
-		if refreshErr := d.On401(req.Context(), token); refreshErr == nil {
+		refreshErr := d.On401(req.Context(), token)
+		if refreshErr != nil && d.IsFatalRefreshErr != nil && d.IsFatalRefreshErr(refreshErr) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return nil, refreshErr
+		}
+		if refreshErr == nil {
 			// Streaming request bodies (GetBody == nil) cannot be replayed safely
 			// once handed to the transport. Refresh the credential cache and let
 			// the caller's stream loop establish a fresh connection.

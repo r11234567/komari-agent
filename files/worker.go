@@ -230,7 +230,9 @@ func (e *Executor) Execute(ctx context.Context, scope, username, requestID strin
 	case event := <-response:
 		return event
 	case <-ctx.Done():
-		w.stop()
+		if e.ctx.Err() != nil {
+			w.stop()
+		}
 		return failure(ctx.Err())
 	case <-w.done:
 		return failure(errors.New("OS account file worker exited or was cancelled"))

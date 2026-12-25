@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/komari-monitor/komari-agent/core/statelock"
 	gnet "github.com/shirou/gopsutil/v4/net"
 )
 
@@ -134,7 +135,8 @@ func loadFromFileLocked() error {
 
 func saveToFileLocked() error {
 	// 确保目录存在
-	if err := os.MkdirAll(filepath.Dir(SaveFilePath), 0o755); err != nil {
+	dir := filepath.Dir(SaveFilePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	// 写入时带上当前 config
@@ -143,11 +145,31 @@ func saveToFileLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := SaveFilePath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".netstatic-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, SaveFilePath)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, SaveFilePath); err != nil {
+		return err
+	}
+	return statelock.SyncDirectory(dir)
 }
 
 // positiveDurationSeconds 回退不能表示正 Duration 的间隔（包括 NaN 和亚纳秒值）。

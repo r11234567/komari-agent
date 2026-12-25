@@ -129,7 +129,11 @@ func (s *trafficSpool) add(sample *metricsv1.TrafficSample) error {
 	defer s.mu.Unlock()
 	observed := sample.ObservedAt.AsTime()
 	if !observed.After(s.state.LastObserved) {
-		return errors.New("traffic sampling time did not advance")
+		if s.state.LastObserved.Sub(observed) > time.Minute && s.state.Gap.IsZero() {
+			s.state.Gap = s.state.LastObserved
+		}
+		observed = s.state.LastObserved.Add(time.Millisecond)
+		sample.ObservedAt = timestamppb.New(observed)
 	}
 	if s.state.Sequence >= 1<<63-1 {
 		return errors.New("traffic sample sequence exhausted")

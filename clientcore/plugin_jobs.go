@@ -314,12 +314,21 @@ func (c *Client) pluginJobStreamWithProbes(parent context.Context, advertiseProb
 	}
 	c.authorize(request.Header())
 	request.Header().Set("Komari-Plugin-Lease-Mode", "sequential-v1")
-	stream, err := c.pluginJobs.LeasePluginJobs(ctx, request)
+	streamCtx, touch, stopWatchdog := streamWatchdog(ctx, streamIdleTimeout)
+	defer stopWatchdog()
+	stream, err := c.pluginJobs.LeasePluginJobs(streamCtx, request)
 	if err != nil {
+		if streamCtx.Err() != nil && ctx.Err() == nil {
+			return errStreamIdleTimeout
+		}
 		return err
 	}
 	defer stream.Close()
-	return c.receivePluginJobs(ctx, func() { cancel(nil) }, stream, request.Msg, snap.Trust, refresh)
+	err = c.receivePluginJobsWithTouch(streamCtx, func() { cancel(nil) }, stream, request.Msg, snap.Trust, refresh, touch)
+	if streamCtx.Err() != nil && ctx.Err() == nil {
+		return errStreamIdleTimeout
+	}
+	return err
 }
 
 type pluginJobReceiver interface {
@@ -328,7 +337,11 @@ type pluginJobReceiver interface {
 	Err() error
 }
 
-func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust, refresh *pluginStreamRefresh) (result error) {
+func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust, refresh *pluginStreamRefresh) error {
+	return c.receivePluginJobsWithTouch(ctx, cancelStream, stream, request, trust, refresh, nil)
+}
+
+func (c *Client) receivePluginJobsWithTouch(ctx context.Context, cancelStream context.CancelFunc, stream pluginJobReceiver, request *pluginjobv1.LeasePluginJobsRequest, trust *hostops.Trust, refresh *pluginStreamRefresh, touch func()) (result error) {
 	var active *pluginjobv1.PluginLease
 	var stop context.CancelFunc
 	var reporting <-chan struct{}
@@ -346,6 +359,9 @@ func (c *Client) receivePluginJobs(ctx context.Context, cancelStream context.Can
 		}
 	}()
 	for stream.Receive() {
+		if touch != nil {
+			touch()
+		}
 		select {
 		case <-done:
 			active, stop, reporting, done = nil, nil, nil, nil

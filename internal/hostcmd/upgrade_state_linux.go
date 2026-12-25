@@ -89,13 +89,26 @@ func validateUpgradeJournal(m *hostops.Manifest, s *softwareUpgrade) error {
 	default:
 		return fmt.Errorf("unknown upgrade phase %q", s.Phase)
 	}
-	if s.Manifest != m.ManifestPath || !slices.Equal(s.Paths, upgradePaths(m)) || len(s.Modes) != 4 || len(s.Active) != 2 {
+	rescuePaths := upgradePaths(m)
+	nonRescuePaths := []string{m.Executable, m.HostTool}
+	switch {
+	case slices.Equal(s.Paths, rescuePaths) && len(s.Modes) == 4 && len(s.Active) == 2:
+		for i, mode := range s.Modes {
+			if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || (i < 3 && mode&0o111 == 0) || (i == 3 && mode&0o077 != 0) {
+				return errors.New("journal contains unsafe backup permissions")
+			}
+		}
+	case slices.Equal(s.Paths, nonRescuePaths) && len(s.Modes) == 2 && len(s.Active) == 1:
+		for _, mode := range s.Modes {
+			if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || mode&0o111 == 0 {
+				return errors.New("journal contains unsafe backup permissions")
+			}
+		}
+	default:
 		return errors.New("journal does not bind this installation's manifest, paths, modes and service states")
 	}
-	for i, mode := range s.Modes {
-		if mode & ^os.FileMode(0o777) != 0 || mode&0o022 != 0 || mode&0o400 == 0 || (i < 3 && mode&0o111 == 0) || (i == 3 && mode&0o077 != 0) {
-			return errors.New("journal contains unsafe backup permissions")
-		}
+	if s.Manifest != m.ManifestPath {
+		return errors.New("journal does not bind this installation's manifest, paths, modes and service states")
 	}
 	return nil
 }
@@ -104,7 +117,11 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 	if err := validateUpgradeJournal(m, s); err != nil {
 		return nil, err
 	}
-	originals := make([][]byte, 4)
+	execCount := len(s.Paths)
+	if execCount == 4 {
+		execCount = 3
+	}
+	originals := make([][]byte, len(s.Paths))
 	for i := range originals {
 		path := filepath.Join(dir, strconv.Itoa(i))
 		if err := hostops.TrustedPath(path); err != nil {
@@ -121,7 +138,7 @@ func readUpgradeBackups(m *hostops.Manifest, s *softwareUpgrade, dir string) ([]
 		if err != nil {
 			return nil, err
 		}
-		if i < 3 && !bytes.HasPrefix(originals[i], []byte("\x7fELF")) {
+		if i < execCount && !bytes.HasPrefix(originals[i], []byte("\x7fELF")) {
 			return nil, fmt.Errorf("protected executable backup is not an ELF: %s", path)
 		}
 	}
@@ -177,8 +194,8 @@ func checkUpgrade(args []string, out io.Writer) error {
 		return err
 	}
 	if pending != nil {
-		if !p.HelperInstalled {
-			return errors.New("pending rescue upgrade conflicts with current installation policy; restore the host transaction first")
+		if err := pendingUpgradeMatchesPolicy(pending, p.HelperInstalled); err != nil {
+			return err
 		}
 		if _, err = readUpgradeBackups(m, pending, backup); err != nil {
 			return fmt.Errorf("pending upgrade backups incomplete; no installed files changed: %w", err)
@@ -189,13 +206,33 @@ func checkUpgrade(args []string, out io.Writer) error {
 	return err
 }
 
+func pendingUpgradeMatchesPolicy(pending *softwareUpgrade, helperInstalled bool) error {
+	if pending == nil {
+		return nil
+	}
+	if len(pending.Paths) == 4 && !helperInstalled {
+		return errors.New("pending rescue upgrade conflicts with current installation policy; restore the host transaction first")
+	}
+	if len(pending.Paths) == 2 && helperInstalled {
+		return errors.New("pending non-rescue upgrade conflicts with current installation policy; restore the host transaction first")
+	}
+	return nil
+}
+
+func pendingUpgradeRejectionMessage(state *softwareUpgrade, backup string) string {
+	if len(state.Paths) == 2 {
+		return fmt.Sprintf("software upgrade interrupted (phase=%s); rerun komari-host sync-panel-upgrade or reinstall to recover %s before applying host changes", state.Phase, backup)
+	}
+	return fmt.Sprintf("software upgrade interrupted (phase=%s); rerun the current Linux installer with a signed rescue-capable release to recover %s before applying host changes", state.Phase, backup)
+}
+
 func rejectPendingSoftwareUpgrade(m *hostops.Manifest) error {
 	state, backup, err := pendingSoftwareUpgrade(m)
 	if err != nil {
 		return err
 	}
 	if state != nil {
-		return fmt.Errorf("software upgrade interrupted (phase=%s); rerun the current Linux installer with a signed rescue-capable release to recover %s before applying host changes", state.Phase, backup)
+		return errors.New(pendingUpgradeRejectionMessage(state, backup))
 	}
 	return nil
 }

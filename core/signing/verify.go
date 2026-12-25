@@ -97,7 +97,7 @@ func New(identity credentials.Identity, replay *ReplayGuard) *Verifier {
 
 // Verify checks an envelope and returns the instruction it carries.
 func (v *Verifier) Verify(envelope *securityv1.SignedEnvelope) (Instruction, error) {
-	verifiedBy, err := v.verifyEnvelopeSignatures(envelope, maximumClockSkew)
+	verifiedBy, err := v.verifyEnvelopeSignatures(envelope, maximumClockSkew, maximumClockSkew)
 	if err != nil {
 		return Instruction{}, err
 	}
@@ -137,10 +137,10 @@ func (v *Verifier) Verify(envelope *securityv1.SignedEnvelope) (Instruction, err
 // VerifyEnvelopeSignatures applies the pinned key policy to the exact payload.
 // Callers must validate the payload's binding to the operation before using it.
 func (v *Verifier) VerifyEnvelopeSignatures(envelope *securityv1.SignedEnvelope) (string, error) {
-	return v.verifyEnvelopeSignatures(envelope, 0)
+	return v.verifyEnvelopeSignatures(envelope, maximumClockSkew, 0)
 }
 
-func (v *Verifier) verifyEnvelopeSignatures(envelope *securityv1.SignedEnvelope, keySkew time.Duration) (string, error) {
+func (v *Verifier) verifyEnvelopeSignatures(envelope *securityv1.SignedEnvelope, notBeforeSkew, notAfterSkew time.Duration) (string, error) {
 	if envelope == nil {
 		return "", errors.New("no signed instruction was provided")
 	}
@@ -152,11 +152,11 @@ func (v *Verifier) verifyEnvelopeSignatures(envelope *securityv1.SignedEnvelope,
 	if len(payload) == 0 {
 		return "", errors.New("the signed instruction has no payload")
 	}
-	return v.verifySignatures(payload, envelope.GetSignatures(), keySkew)
+	return v.verifySignatures(payload, envelope.GetSignatures(), notBeforeSkew, notAfterSkew)
 }
 
 // verifySignatures applies the policy and reports which key vouched.
-func (v *Verifier) verifySignatures(payload []byte, signatures []*securityv1.Signature, keySkew time.Duration) (string, error) {
+func (v *Verifier) verifySignatures(payload []byte, signatures []*securityv1.Signature, notBeforeSkew, notAfterSkew time.Duration) (string, error) {
 	if len(signatures) == 0 {
 		return "", errors.New("the instruction carries no signature")
 	}
@@ -178,7 +178,7 @@ func (v *Verifier) verifySignatures(payload []byte, signatures []*securityv1.Sig
 		if !accepted[algorithm] {
 			continue
 		}
-		key, keyID, ok := v.verifyPinnedSignature(signature, payload, now, keySkew)
+		key, keyID, ok := v.verifyPinnedSignature(signature, payload, now, notBeforeSkew, notAfterSkew)
 		if !ok {
 			continue
 		}
@@ -211,7 +211,7 @@ func (v *Verifier) verifySignatures(payload []byte, signatures []*securityv1.Sig
 }
 
 // verifyPinnedSignature tries valid pinned keys for the signature's algorithm.
-func (v *Verifier) verifyPinnedSignature(signature *securityv1.Signature, payload []byte, now time.Time, keySkew time.Duration) ([]byte, string, bool) {
+func (v *Verifier) verifyPinnedSignature(signature *securityv1.Signature, payload []byte, now time.Time, notBeforeSkew, notAfterSkew time.Duration) ([]byte, string, bool) {
 	keyID, algorithm := signature.GetKeyId(), int32(signature.GetAlgorithm())
 	for _, pinned := range v.keys {
 		if pinned.Algorithm != algorithm {
@@ -222,10 +222,10 @@ func (v *Verifier) verifyPinnedSignature(signature *securityv1.Signature, payloa
 		if keyID != "" && pinned.KeyID != keyID {
 			continue
 		}
-		if !pinned.NotBefore.IsZero() && now.Add(keySkew).Before(pinned.NotBefore) {
+		if !pinned.NotBefore.IsZero() && now.Add(notBeforeSkew).Before(pinned.NotBefore) {
 			continue
 		}
-		if pinned.NotAfter != nil && !now.Add(-keySkew).Before(*pinned.NotAfter) {
+		if pinned.NotAfter != nil && !now.Add(-notAfterSkew).Before(*pinned.NotAfter) {
 			continue
 		}
 		raw, err := base64.StdEncoding.DecodeString(pinned.Value)

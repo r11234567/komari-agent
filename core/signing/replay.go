@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/komari-monitor/komari-agent/core/statelock"
 )
 
 const (
@@ -33,10 +35,11 @@ const (
 
 // ReplayGuard remembers which instruction nonces have been accepted.
 type ReplayGuard struct {
-	mu      sync.Mutex
-	path    string
-	entries map[string]time.Time
-	loaded  bool
+	mu       sync.Mutex
+	path     string
+	entries  map[string]time.Time
+	loaded   bool
+	lastInfo os.FileInfo
 }
 
 // NewReplayGuard opens the persisted nonce record.
@@ -66,6 +69,21 @@ func (g *ReplayGuard) Consume(nonce string, expiresAt time.Time) error {
 	return g.consume(nonce, expiresAt, time.Now())
 }
 
+func (g *ReplayGuard) acquireFileLock() (func(), error) {
+	lockPath := g.path + ".lock"
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		release, err := statelock.Acquire(lockPath)
+		if err == nil {
+			return release, nil
+		}
+		if !time.Now().Before(deadline) {
+			return nil, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func (g *ReplayGuard) consume(nonce string, expiresAt, now time.Time) error {
 	trimmed := strings.TrimSpace(nonce)
 	if trimmed == "" {
@@ -73,6 +91,12 @@ func (g *ReplayGuard) consume(nonce string, expiresAt, now time.Time) error {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	release, err := g.acquireFileLock()
+	if err != nil {
+		return fmt.Errorf("replay protection is unavailable: %w", err)
+	}
+	defer release()
 
 	if err := g.load(); err != nil {
 		// A record that cannot be read is treated as fatal rather than empty.
@@ -110,6 +134,11 @@ func (g *ReplayGuard) consume(nonce string, expiresAt, now time.Time) error {
 func (g *ReplayGuard) Seen(nonce string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	release, err := g.acquireFileLock()
+	if err != nil {
+		return true
+	}
+	defer release()
 	if err := g.load(); err != nil {
 		// Unable to tell, so report the safer answer.
 		return true
@@ -120,26 +149,80 @@ func (g *ReplayGuard) Seen(nonce string) bool {
 }
 
 func (g *ReplayGuard) load() error {
-	if g.loaded {
+	info, statErr := os.Stat(g.path)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			if !g.loaded {
+				bakData, bakErr := os.ReadFile(g.path + ".bak")
+				if bakErr == nil {
+					var bakStored map[string]time.Time
+					if err := json.Unmarshal(bakData, &bakStored); err != nil {
+						return err
+					}
+					if bakStored == nil {
+						bakStored = make(map[string]time.Time)
+					}
+					g.entries = bakStored
+					g.loaded = true
+					if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
+						return healErr
+					}
+					if healedInfo, err := os.Stat(g.path); err == nil {
+						g.lastInfo = healedInfo
+					}
+					return nil
+				}
+				if !errors.Is(bakErr, os.ErrNotExist) {
+					return bakErr
+				}
+				g.entries = make(map[string]time.Time)
+				g.loaded = true
+				g.lastInfo = nil
+			}
+			return nil
+		}
+		return statErr
+	}
+	if g.loaded && g.lastInfo != nil && os.SameFile(g.lastInfo, info) && info.ModTime().Equal(g.lastInfo.ModTime()) && info.Size() == g.lastInfo.Size() {
 		return nil
 	}
 	data, err := os.ReadFile(g.path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			g.loaded = true
-			return nil
-		}
 		return err
 	}
 	var stored map[string]time.Time
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return err
-	}
-	if stored != nil {
+	if err := json.Unmarshal(data, &stored); err == nil {
+		if stored == nil {
+			stored = make(map[string]time.Time)
+		}
 		g.entries = stored
+		g.loaded = true
+		g.lastInfo = info
+		return nil
+	} else {
+		// Fall back to validated backup only; if both primary and backup are
+		// unreadable/missing, stay fail-closed.
+		bakData, bakErr := os.ReadFile(g.path + ".bak")
+		if bakErr != nil {
+			return err
+		}
+		var bakStored map[string]time.Time
+		if json.Unmarshal(bakData, &bakStored) != nil {
+			return err
+		}
+		if bakStored == nil {
+			bakStored = make(map[string]time.Time)
+		}
+		g.entries = bakStored
+		g.loaded = true
+		if healErr := g.writeAtomicLocked(g.path, bakData); healErr != nil {
+			return healErr
+		}
+		if healedInfo, err := os.Stat(g.path); err == nil {
+			g.lastInfo = healedInfo
+		}
+		return nil
 	}
-	g.loaded = true
-	return nil
 }
 
 func (g *ReplayGuard) pruneLocked(now time.Time) {
@@ -150,12 +233,8 @@ func (g *ReplayGuard) pruneLocked(now time.Time) {
 	}
 }
 
-func (g *ReplayGuard) persistLocked() error {
-	data, err := json.Marshal(g.entries)
-	if err != nil {
-		return err
-	}
-	directory := filepath.Dir(g.path)
+func (g *ReplayGuard) writeAtomicLocked(path string, data []byte) error {
+	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, directoryMode); err != nil {
 		return err
 	}
@@ -180,5 +259,32 @@ func (g *ReplayGuard) persistLocked() error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, g.path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return statelock.SyncDirectory(directory)
+}
+
+func (g *ReplayGuard) persistLocked() error {
+	data, err := json.Marshal(g.entries)
+	if err != nil {
+		return err
+	}
+	if existing, err := os.ReadFile(g.path); err == nil {
+		var prev map[string]time.Time
+		if json.Unmarshal(existing, &prev) == nil {
+			if err := g.writeAtomicLocked(g.path+".bak", existing); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := g.writeAtomicLocked(g.path, data); err != nil {
+		return err
+	}
+	if info, err := os.Stat(g.path); err == nil {
+		g.lastInfo = info
+	}
+	return nil
 }

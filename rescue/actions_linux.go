@@ -261,6 +261,8 @@ func controlPlaneIsolationRules(addresses []net.IP, port uint16) string {
 		outputAllow.WriteString(fmt.Sprintf(" ip6 daddr { %s } tcp dport %d accept;", strings.Join(ipv6, ", "), port))
 		outputAllow.WriteString(fmt.Sprintf(" ip6 daddr { %s } udp dport %d accept;", strings.Join(ipv6, ", "), port))
 	}
+	inputAllow.WriteString(" udp sport 53 ct state established accept; tcp sport 53 ct state established accept;")
+	outputAllow.WriteString(" udp dport 53 accept; tcp dport 53 accept;")
 	return fmt.Sprintf("table inet %s {\n chain input { type filter hook input priority -50; policy accept; iifname lo accept;%s drop; }\n chain output { type filter hook output priority -50; policy accept; oifname lo accept;%s drop; }\n}\n", linuxIsolationTable, inputAllow.String(), outputAllow.String())
 }
 

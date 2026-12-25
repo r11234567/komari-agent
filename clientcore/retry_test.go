@@ -260,15 +260,17 @@ func TestRestartDelayEscalatesAndCaps(t *testing.T) {
 }
 
 func TestUnsupportedIsNotTransient(t *testing.T) {
-	// Unsupported drives capability fallback, never a retry. Conflating the two
-	// would make an old panel look like a rate-limited one and stall fallback.
-	for _, code := range []connect.Code{connect.CodeUnimplemented, connect.CodeNotFound} {
-		err := connect.NewError(code, errors.New("x"))
-		if !isUnsupported(err) {
-			t.Fatalf("%v was not recognised as unsupported", code)
-		}
-		if isTransientRejection(err) {
-			t.Fatalf("%v was treated as a transient rejection", code)
-		}
+	// Only CodeUnimplemented drives permanent capability fallback; transient
+	// proxy/reload 404 (CodeNotFound) must retry instead of killing control streams.
+	unimpl := connect.NewError(connect.CodeUnimplemented, errors.New("x"))
+	if !isUnsupported(unimpl) {
+		t.Fatal("CodeUnimplemented was not recognised as unsupported")
+	}
+	if isTransientRejection(unimpl) {
+		t.Fatal("CodeUnimplemented was treated as a transient rejection")
+	}
+	notFound := connect.NewError(connect.CodeNotFound, errors.New("x"))
+	if isUnsupported(notFound) {
+		t.Fatal("CodeNotFound must not be treated as permanently unsupported")
 	}
 }
