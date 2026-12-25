@@ -75,6 +75,10 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 			activeMu.Unlock()
 			if entry != nil {
 				entry.cancel()
+			} else {
+				outputMu.Lock()
+				_ = encoder.Encode(workerResponse{ID: request.ID, Seq: request.Seq, Cancelled: true})
+				outputMu.Unlock()
 			}
 			continue
 		}
@@ -116,12 +120,14 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 			}
 			select {
 			case slots <- struct{}{}:
-				defer func() { <-slots }()
 			case <-reqCtx.Done():
 				sendCancelled()
 				return
 			}
-			event := executeWorkerOp(reqCtx, request.Scope, request.Operation, request.Args)
+			event := func() *filev1.AgentFileEvent {
+				defer func() { <-slots }()
+				return executeWorkerOp(reqCtx, request.Scope, request.Operation, request.Args)
+			}()
 			if reqCtx.Err() != nil {
 				sendCancelled()
 				return
@@ -432,7 +438,12 @@ func startFileWorker(ctx context.Context, username string, rootAllowed bool) (*f
 			}
 			w.mu.Lock()
 			ch := w.pending[response.Seq]
+			ackCh := w.cancelling[response.Seq]
+			delete(w.cancelling, response.Seq)
 			w.mu.Unlock()
+			if ackCh != nil {
+				close(ackCh)
+			}
 			if ch != nil {
 				select {
 				case ch <- response.Event:

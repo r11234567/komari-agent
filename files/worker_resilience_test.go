@@ -160,6 +160,28 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 		}
 	}
 
+	respCh := make(chan workerResponse, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		delivered := false
+		for {
+			var resp workerResponse
+			if err := dec.Decode(&resp); err != nil {
+				if !delivered {
+					errCh <- err
+				}
+				return
+			}
+			if resp.Cancelled {
+				continue
+			}
+			if !delivered {
+				delivered = true
+				respCh <- resp
+			}
+		}
+	}()
+
 	// Cancel all 4 requests; cancel frames must bypass slots and free all 4 slots.
 	for i := 1; i <= 4; i++ {
 		if err := enc.Encode(workerRequest{ID: fmt.Sprintf("req-%d", i), Seq: uint64(i), Cancel: true}); err != nil {
@@ -178,23 +200,6 @@ func TestServeWorkerCancelFreesAllFourSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = inW.Close()
-
-	respCh := make(chan workerResponse, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		for {
-			var resp workerResponse
-			if err := dec.Decode(&resp); err != nil {
-				errCh <- err
-				return
-			}
-			if resp.Cancelled {
-				continue
-			}
-			respCh <- resp
-			return
-		}
-	}()
 
 	select {
 	case err := <-errCh:
