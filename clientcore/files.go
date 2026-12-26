@@ -38,6 +38,7 @@ func (c *Client) runFileOperations(ctx context.Context) {
 	})
 	defer executor.Close()
 	semaphore := make(chan struct{}, 4)
+	pendingLimit := make(chan struct{}, 32)
 	var retry retryPolicy
 	for ctx.Err() == nil {
 		if !waitForCapability(ctx, capability.WebSSHAllowed) {
@@ -75,17 +76,21 @@ func (c *Client) runFileOperations(ctx context.Context) {
 				continue
 			}
 			select {
-			case semaphore <- struct{}{}:
-				go func() {
-					defer func() { <-semaphore }()
+			case pendingLimit <- struct{}{}:
+				go func(assignment *filev1.FileAssignment) {
+					defer func() { <-pendingLimit }()
+					select {
+					case semaphore <- struct{}{}:
+						defer func() { <-semaphore }()
+					case <-ctx.Done():
+						return
+					}
 					if err := c.attachFileOperation(ctx, assignment, executor); err != nil && ctx.Err() == nil {
 						log.Printf("File operation failed: %v", err)
 					}
-				}()
-			case <-ctx.Done():
-				_ = stream.Close()
-				stopWatchdog()
-				return
+				}(assignment)
+			default:
+				log.Printf("File operation queue full; dropping assignment %s without blocking stream", assignment.GetAssignmentId())
 			}
 		}
 		streamErr := stream.Err()

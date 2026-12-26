@@ -142,6 +142,7 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 type Executor struct {
 	ctx     context.Context
 	mu      sync.Mutex
+	closed  bool
 	workers map[string]*fileWorker
 	options ExecutorOptions
 }
@@ -208,6 +209,7 @@ func NewExecutor(ctx context.Context, options ...ExecutorOptions) *Executor {
 func (e *Executor) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.closed = true
 	for key, w := range e.workers {
 		w.stop()
 		delete(e.workers, key)
@@ -271,20 +273,41 @@ func (e *Executor) Execute(ctx context.Context, scope, username, requestID strin
 			w = nil
 		}
 	}
-	if w == nil {
-		rootAllowed := false
-		if e.options.RootAllowed != nil {
-			rootAllowed = e.options.RootAllowed()
-		}
-		var err error
-		w, err = startFileWorker(e.ctx, username, rootAllowed)
-		if err != nil {
-			e.mu.Unlock()
-			return failure(err)
-		}
-		e.workers[scope] = w
+	rootAllowed := false
+	if w == nil && e.options.RootAllowed != nil {
+		rootAllowed = e.options.RootAllowed()
 	}
 	e.mu.Unlock()
+	if w == nil {
+		candidate, err := startFileWorker(e.ctx, username, rootAllowed)
+		if err != nil {
+			return failure(err)
+		}
+		e.mu.Lock()
+		if e.closed || e.ctx.Err() != nil {
+			e.mu.Unlock()
+			candidate.stop()
+			return failure(errors.New("file worker executor is closed"))
+		}
+		if existing := e.workers[scope]; existing != nil {
+			existing.mu.Lock()
+			closed := existing.closed
+			existing.mu.Unlock()
+			if !closed {
+				e.mu.Unlock()
+				candidate.stop()
+				w = existing
+			} else {
+				e.workers[scope] = candidate
+				e.mu.Unlock()
+				w = candidate
+			}
+		} else {
+			e.workers[scope] = candidate
+			e.mu.Unlock()
+			w = candidate
+		}
+	}
 	if w.username != username {
 		return failure(errors.New("workspace OS account cannot change"))
 	}
