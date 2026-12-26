@@ -23,6 +23,9 @@ import (
 var errSavedHostObservationInvalid = errors.New("saved host observation no longer describes the local host")
 
 func (c *Client) validateSavedHostObservation(r *configv1.ReportPrivilegedDeliveryRequest) error {
+	if c == nil || r == nil {
+		return errSavedHostObservationInvalid
+	}
 	o := r.GetObservation()
 	if c.cfg != nil && c.cfg.DisableRemoteControl && (o.GetEffectiveCapabilities().GetRemoteControl().GetAvailable() || o.GetEffectiveCapabilities().GetWebssh().GetAvailable() || o.GetEffectiveCapabilities().GetExecution().GetAvailable()) {
 		return errSavedHostObservationInvalid
@@ -62,7 +65,7 @@ func (c *Client) validateSavedHostObservation(r *configv1.ReportPrivilegedDelive
 }
 
 func (c *Client) validatePersistedPrivileged() error {
-	if c.privilegedStore == nil || c.hostManifest == nil {
+	if c == nil || c.privilegedStore == nil || c.hostManifest == nil {
 		return nil
 	}
 	state := c.privilegedStore.State()
@@ -96,7 +99,7 @@ func (c *Client) validatePersistedPrivileged() error {
 	return nil
 }
 func (c *Client) checkedHostOperation(ctx context.Context, r *configv1.PrivilegedRevision) (*hostv1.HostOperation, error) {
-	if c.hostTrust == nil || c.hostManifest == nil {
+	if c == nil || r == nil || c.hostTrust == nil || c.hostManifest == nil || c.host == nil {
 		return nil, errors.New("protected host trust required")
 	}
 	var record hostops.AppliedRecord
@@ -130,7 +133,7 @@ func (c *Client) checkedHostOperation(ctx context.Context, r *configv1.Privilege
 	return op, nil
 }
 func (c *Client) reconcileHostRecord(ctx context.Context) error {
-	if c.hostManifest == nil || c.privilegedStore == nil {
+	if c == nil || c.hostManifest == nil || c.privilegedStore == nil || c.privileged == nil {
 		return nil
 	}
 	var record hostops.AppliedRecord

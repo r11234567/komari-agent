@@ -26,3 +26,9 @@ func TestWriteRecoverOutputLimit(t *testing.T) {
 		t.Fatal("expected output limit failure")
 	}
 }
+
+func TestFileSHA256RejectsNonRegularFile(t *testing.T) {
+	if _, err := fileSHA256(t.TempDir()); err == nil {
+		t.Fatal("expected directory to be rejected as non-regular file")
+	}
+}

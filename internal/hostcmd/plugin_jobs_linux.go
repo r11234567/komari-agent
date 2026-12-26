@@ -519,8 +519,7 @@ func preparePlugin(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if !policy.AllowSandboxEgress {
-			policy.AllowSandboxEgress = true
+		if enableSandboxEgressPolicy(&policy) {
 			if err := hostops.WriteJSON(pluginprobe.PolicyPath(m), policy, 0600); err != nil {
 				return err
 			}
@@ -533,4 +532,13 @@ func preparePlugin(args []string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, "Plugin prepared and locally authorized.")
 	return err
+}
+
+func enableSandboxEgressPolicy(policy *pluginprobe.LocalPolicy) bool {
+	if policy == nil || (policy.AllowSandboxEgress && !policy.DenySandboxEgress) {
+		return false
+	}
+	policy.AllowSandboxEgress = true
+	policy.DenySandboxEgress = false
+	return true
 }

@@ -502,3 +502,77 @@ func TestExecutorStuckWorkerRestartedAfterCancelGracePeriod(t *testing.T) {
 		t.Fatal("stuck worker was not stopped after cancel grace period elapsed")
 	}
 }
+
+func TestServeWorkerCancelsAndWaitsOnCorruptJSON(t *testing.T) {
+	orig := executeWorkerOp
+	t.Cleanup(func() { executeWorkerOp = orig })
+
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	allowExit := make(chan struct{})
+	var exited atomic.Bool
+
+	executeWorkerOp = func(ctx context.Context, scope string, op filev1.FileOperation, args map[string]any) *filev1.AgentFileEvent {
+		started <- struct{}{}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		<-allowExit
+		exited.Store(true)
+		return &filev1.AgentFileEvent{Operation: op, Error: ctx.Err().Error()}
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, outR) }()
+
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- ServeWorker(inR, outW)
+		_ = outW.Close()
+	}()
+
+	enc := json.NewEncoder(inW)
+	if err := enc.Encode(workerRequest{
+		ID:        "req-block",
+		Seq:       1,
+		Scope:     "ws",
+		Operation: filev1.FileOperation_FILE_OPERATION_LIST,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking worker operation did not start")
+	}
+
+	if _, err := inW.Write([]byte("{corrupt-json")); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeWorker did not cancel active request on corrupt JSON")
+	}
+
+	select {
+	case err := <-workerDone:
+		t.Fatalf("ServeWorker returned early before active task finished: err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(allowExit)
+	select {
+	case err := <-workerDone:
+		if err == nil {
+			t.Fatal("expected decode error from ServeWorker")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeWorker did not exit after cancelled task completed")
+	}
+	if !exited.Load() {
+		t.Fatal("expected active task to finish before ServeWorker returned")
+	}
+}

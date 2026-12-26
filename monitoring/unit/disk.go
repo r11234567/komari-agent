@@ -134,7 +134,8 @@ var (
 		"/sys",
 		"/sys/fs/cgroup",
 		"/etc/resolv.conf",
-		"/etc/host", // /etc/hosts,/etc/hostname
+		"/etc/hosts",
+		"/etc/hostname",
 		"/nix/store",
 	}
 
@@ -169,7 +170,8 @@ func isPhysicalDisk(part disk.PartitionStat) bool {
 	}
 	mountpoint := strings.ToLower(part.Mountpoint)
 	for _, mp := range mountpointsToExcludePrefix {
-		if mountpoint == mp || strings.HasPrefix(mountpoint, mp) {
+		prefix := strings.TrimRight(mp, "/")
+		if mountpoint == prefix || strings.HasPrefix(mountpoint, prefix+"/") {
 			return false
 		}
 	}

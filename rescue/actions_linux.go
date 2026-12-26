@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/komari-monitor/komari-agent/core/statelock"
 	rescuev1 "github.com/r11234567/komari-proto/gen/go/komari/rescue/v1"
 )
 
@@ -295,10 +296,10 @@ func applyNftScript(ctx context.Context, config ActionConfig, script string) err
 	if _, stderr, err := platformCommand(ctx, "nft", "-c", "-f", path); err != nil {
 		return fmt.Errorf("validate Komari network isolation: %s: %w", strings.TrimSpace(string(stderr)), err)
 	}
-	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+	atomicScript := fmt.Sprintf("table inet %s {}\nflush table inet %s\n%s", linuxIsolationTable, linuxIsolationTable, script)
+	if err := os.WriteFile(path, []byte(atomicScript), 0o600); err != nil {
 		return err
 	}
-	_ = deleteNftIsolation(context.Background())
 	_, stderr, err := platformCommand(ctx, "nft", "-f", path)
 	if err != nil {
 		return fmt.Errorf("apply Komari network isolation: %s: %w", strings.TrimSpace(string(stderr)), err)
@@ -360,10 +361,39 @@ func saveIsolationState(config ActionConfig, state isolationState) error {
 		return err
 	}
 	path := isolationPath(config)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	tmp, err := os.CreateTemp(dir, ".rescue-isolation-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	committed = true
+	return statelock.SyncDirectory(dir)
 }
 
 func uniqueStrings(values []string) []string {
