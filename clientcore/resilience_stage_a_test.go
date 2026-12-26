@@ -3,11 +3,16 @@ package clientcore
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	flags_pkg "github.com/komari-monitor/komari-agent/cmd/flags"
+	"github.com/komari-monitor/komari-agent/core/runtimeconfig"
 	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
@@ -85,5 +90,94 @@ func TestUnaryMetricLoopRidesOutTransient500WithoutTeardown(t *testing.T) {
 	}
 	if got := calls.Load(); got != 4 {
 		t.Fatalf("SubmitMetrics called %d times, want 4 (3 transient 500s + 1 recovery)", got)
+	}
+}
+
+type fakeStreamMetricsHandler struct {
+	metricsv1connect.UnimplementedMetricsServiceHandler
+	streams atomic.Int32
+}
+
+func (f *fakeStreamMetricsHandler) StreamMetrics(_ context.Context, stream *connect.BidiStream[metricsv1.StreamMetricsRequest, metricsv1.StreamMetricsResponse]) error {
+	f.streams.Add(1)
+	for {
+		msg, err := stream.Receive()
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&metricsv1.StreamMetricsResponse{AcceptedSequence: msg.GetBatch().GetSequence()}); err != nil {
+			return err
+		}
+	}
+}
+
+type stubReportFuncClient struct {
+	reportv1connect.AgentReportServiceClient
+	submit func(context.Context, *connect.Request[reportv1.SubmitReportRequest]) (*connect.Response[reportv1.SubmitReportResponse], error)
+}
+
+func (s stubReportFuncClient) SubmitReport(ctx context.Context, req *connect.Request[reportv1.SubmitReportRequest]) (*connect.Response[reportv1.SubmitReportResponse], error) {
+	return s.submit(ctx, req)
+}
+
+func TestMetricStreamRidesOutTransientSubmitReport503WithoutBreakingStream(t *testing.T) {
+	withReconnectInterval(t, 1)
+	prevStore := runtimeconfig.ActiveStoreForInspection()
+	snap := runtimeconfig.Snapshot{ReportInterval: time.Second}
+	testStore, err := runtimeconfig.New(snap, filepath.Join(t.TempDir(), "runtime.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeconfig.SetActive(testStore)
+	t.Cleanup(func() { runtimeconfig.SetActive(prevStore) })
+
+	origObserve := observeUpgradeReadinessFn
+	observeUpgradeReadinessFn = func(*flags_pkg.Config) *reportv1.PanelUpgradeReadiness {
+		return &reportv1.PanelUpgradeReadiness{Ready: true}
+	}
+	t.Cleanup(func() { observeUpgradeReadinessFn = origObserve })
+
+	handler := &fakeStreamMetricsHandler{}
+	path, h := metricsv1connect.NewMetricsServiceHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var reportCalls atomic.Int32
+	var c *Client
+	c = &Client{
+		metrics: metricsv1connect.NewMetricsServiceClient(srv.Client(), srv.URL),
+		report: stubReportFuncClient{
+			submit: func(context.Context, *connect.Request[reportv1.SubmitReportRequest]) (*connect.Response[reportv1.SubmitReportResponse], error) {
+				n := reportCalls.Add(1)
+				if n <= 3 {
+					// Keep readiness pending across retries so the test verifies reportRetryAfter pacing.
+					c.lastReadinessCheckAt.Store(0)
+					err := connect.NewError(connect.CodeUnavailable, errors.New("temporary 503"))
+					err.Meta().Set("Retry-After", "1")
+					return nil, err
+				}
+				cancel()
+				return connect.NewResponse(&reportv1.SubmitReportResponse{Accepted: true}), nil
+			},
+		},
+	}
+	c.lastReadinessCheckAt.Store(0)
+	c.reportedUpgradeReadiness.Store(&reportv1.PanelUpgradeReadiness{Ready: false})
+
+	if err := c.runMetricStream(ctx); err != nil {
+		t.Fatalf("runMetricStream returned unexpected error: %v", err)
+	}
+	if got := reportCalls.Load(); got != 4 {
+		t.Fatalf("SubmitReport called %d times, want 4 (3 transient 503s + 1 recovery)", got)
+	}
+	if got := handler.streams.Load(); got != 1 {
+		t.Fatalf("StreamMetrics opened %d times, want 1 (must not break healthy stream on transient 503)", got)
 	}
 }
