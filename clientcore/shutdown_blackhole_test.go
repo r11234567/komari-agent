@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	flags_pkg "github.com/komari-monitor/komari-agent/cmd/flags"
 	agentv1connect "github.com/r11234567/komari-proto/gen/go/komari/agent/v1/agentv1connect"
 	configv1connect "github.com/r11234567/komari-proto/gen/go/komari/config/v1/configv1connect"
+	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
 	"github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
 	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
 	reportv1connect "github.com/r11234567/komari-proto/gen/go/komari/report/v1/reportv1connect"
@@ -166,5 +168,97 @@ func TestPanelUpgradeReadinessReportPendingDetectsFixWithin15s(t *testing.T) {
 	current = &reportv1.PanelUpgradeReadiness{Ready: false, Reason: "timer_inactive"}
 	if !c.panelUpgradeReadinessReportPending() || checks != 3 {
 		t.Fatalf("expected regression after 60s to trigger immediate report, checks=%d", checks)
+	}
+}
+
+type readinessReportPanel struct {
+	metricsv1connect.UnimplementedMetricsServiceHandler
+	reports chan struct{}
+}
+
+func (*readinessReportPanel) SubmitMetrics(_ context.Context, req *connect.Request[metricsv1.SubmitMetricsRequest]) (*connect.Response[metricsv1.SubmitMetricsResponse], error) {
+	return connect.NewResponse(&metricsv1.SubmitMetricsResponse{AcceptedSequence: req.Msg.Sequence}), nil
+}
+
+func (*readinessReportPanel) StreamMetrics(_ context.Context, stream *connect.BidiStream[metricsv1.StreamMetricsRequest, metricsv1.StreamMetricsResponse]) error {
+	for {
+		req, err := stream.Receive()
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&metricsv1.StreamMetricsResponse{AcceptedSequence: req.GetBatch().GetSequence()}); err != nil {
+			return err
+		}
+	}
+}
+
+func (p *readinessReportPanel) SubmitReport(ctx context.Context, _ *connect.Request[reportv1.SubmitReportRequest]) (*connect.Response[reportv1.SubmitReportResponse], error) {
+	select {
+	case p.reports <- struct{}{}:
+		return connect.NewResponse(&reportv1.SubmitReportResponse{Accepted: true}), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestStreamAndUnaryLoopsFastReportReadinessFlip(t *testing.T) {
+	origObs := observeUpgradeReadinessFn
+	origInterval := readinessCheckIntervalNotReady
+	oldIPv4, oldIPv6 := flags_pkg.GlobalConfig.CustomIpv4, flags_pkg.GlobalConfig.CustomIpv6
+	oldInfo := flags_pkg.GlobalConfig.InfoReportInterval
+	flags_pkg.GlobalConfig.CustomIpv4 = "192.0.2.10"
+	flags_pkg.GlobalConfig.CustomIpv6 = "2001:db8::10"
+	flags_pkg.GlobalConfig.InfoReportInterval = 5
+	readinessCheckIntervalNotReady = 20 * time.Millisecond
+	t.Cleanup(func() {
+		observeUpgradeReadinessFn = origObs
+		readinessCheckIntervalNotReady = origInterval
+		flags_pkg.GlobalConfig.CustomIpv4 = oldIPv4
+		flags_pkg.GlobalConfig.CustomIpv6 = oldIPv6
+		flags_pkg.GlobalConfig.InfoReportInterval = oldInfo
+	})
+
+	for _, mode := range []string{"stream", "unary"} {
+		t.Run(mode, func(t *testing.T) {
+			observeUpgradeReadinessFn = func(*flags_pkg.Config) *reportv1.PanelUpgradeReadiness {
+				return &reportv1.PanelUpgradeReadiness{Ready: true, Reason: "ok"}
+			}
+			panel := &readinessReportPanel{reports: make(chan struct{}, 4)}
+			mux := http.NewServeMux()
+			mux.Handle(metricsv1connect.NewMetricsServiceHandler(panel))
+			mux.Handle(reportv1connect.NewAgentReportServiceHandler(panel))
+			server := httptest.NewUnstartedServer(mux)
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+
+			c := &Client{
+				agentID: "readiness-fast-report-test",
+				cfg:     &flags_pkg.Config{},
+				metrics: metricsv1connect.NewMetricsServiceClient(server.Client(), server.URL),
+				report:  reportv1connect.NewAgentReportServiceClient(server.Client(), server.URL),
+			}
+			// Simulate previous report having reported missing_timer with interval elapsed.
+			c.reportedUpgradeReadiness.Store(&reportv1.PanelUpgradeReadiness{Ready: false, Reason: "missing_timer"})
+			c.lastReadinessCheckAt.Store(time.Now().Add(-time.Second).UnixNano())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				if mode == "stream" {
+					_ = c.runMetricStream(ctx)
+				} else {
+					_ = c.runUnaryMetricLoop(ctx)
+				}
+			}()
+
+			select {
+			case <-panel.reports:
+			case <-ctx.Done():
+				t.Fatalf("mode %s did not fast-report readiness flip before InfoReportInterval", mode)
+			}
+		})
 	}
 }
