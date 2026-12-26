@@ -1374,7 +1374,7 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 				streamErr = errStreamIdleTimeout
 				break
 			}
-			if !time.Now().Before(nextInfoReport) || c.trafficMonitoringReportPending() {
+			if c.infoReportDue(time.Now(), nextInfoReport) {
 				if streamErr = c.SubmitReport(ctx); streamErr != nil {
 					break
 				}
@@ -1470,7 +1470,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 			continue
 		}
 	metricsDone:
-		if !time.Now().Before(nextInfoReport) || c.trafficMonitoringReportPending() || c.panelUpgradeReadinessReportPending() {
+		if c.infoReportDue(time.Now(), nextInfoReport) {
 			if err := c.SubmitReport(ctx); err != nil {
 				if permanentCredentialRejection(err) {
 					log.Printf("[FATAL] The enrollment service rejected refresh credentials. Stopping all probes and polling. Please re-enroll via 'komari-agent login'")
@@ -1562,12 +1562,15 @@ func (c *Client) SubmitReport(parent context.Context) error {
 	return err
 }
 
-const (
+var (
 	readinessCheckIntervalNotReady = 15 * time.Second
 	readinessCheckIntervalReady    = 60 * time.Second
+	observeUpgradeReadinessFn      = installation.ObservePanelUpgradeReadiness
 )
 
-var observeUpgradeReadinessFn = installation.ObservePanelUpgradeReadiness
+func (c *Client) infoReportDue(now, nextInfoReport time.Time) bool {
+	return !now.Before(nextInfoReport) || c.trafficMonitoringReportPending() || c.panelUpgradeReadinessReportPending()
+}
 
 // panelUpgradeReadinessReportPending triggers an out-of-band SubmitReport
 // shortly after an operator fixes timer/trust issues so the panel unblocks
