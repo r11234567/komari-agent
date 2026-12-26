@@ -1334,6 +1334,8 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 		c.authorize(stream.RequestHeader())
 		var streamErr error
 		var ackTimedOut bool
+		consecutiveReportServerErrors := 0
+		var reportRetryAfter time.Time
 		for ctx.Err() == nil {
 			if pending == nil {
 				report := monitoring.CollectReport()
@@ -1380,11 +1382,26 @@ func (c *Client) runMetricStream(ctx context.Context) error {
 				streamErr = errStreamIdleTimeout
 				break
 			}
-			if c.infoReportDue(time.Now(), nextInfoReport) {
-				if streamErr = c.SubmitReport(ctx); streamErr != nil {
-					break
+			now := time.Now()
+			if !now.Before(reportRetryAfter) && c.infoReportDue(now, nextInfoReport) {
+				if reportErr := c.SubmitReport(ctx); reportErr != nil {
+					if (isServerTransient(reportErr) || isRateLimited(reportErr)) && consecutiveReportServerErrors < 5 {
+						consecutiveReportServerErrors++
+						logTransientRejection("basic info report", reportErr)
+						delay := jitter(backoffDelay(2*time.Second, 30*time.Second, consecutiveReportServerErrors))
+						if hint, ok := retryAfterHint(reportErr); ok {
+							delay = jitter(hint)
+						}
+						reportRetryAfter = time.Now().Add(delay)
+					} else {
+						streamErr = reportErr
+						break
+					}
+				} else {
+					consecutiveReportServerErrors = 0
+					reportRetryAfter = time.Time{}
+					nextInfoReport = time.Now().Add(infoInterval)
 				}
-				nextInfoReport = time.Now().Add(infoInterval)
 			}
 			interval := runtimeconfig.Current().ReportInterval
 			if interval <= 0 {
