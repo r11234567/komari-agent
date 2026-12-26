@@ -956,9 +956,11 @@ func (c *Client) executeAssignment(parent context.Context, assignment *execv1.Ex
 		event.Sequence = candidate
 		event.OccurredAt = timestamppb.Now()
 		var err error
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < 2; attempt++ {
+			chunkCtx, chunkCancel := context.WithTimeout(ctx, 5*time.Second)
 			var accepted uint64
-			accepted, err = c.reportExecutionEvent(ctx, event)
+			accepted, err = c.reportExecutionEvent(chunkCtx, event)
+			chunkCancel()
 			if err == nil {
 				sequence = max(candidate, accepted)
 				return nil
@@ -966,7 +968,7 @@ func (c *Client) executeAssignment(parent context.Context, assignment *execv1.Ex
 			if ctx.Err() != nil {
 				break
 			}
-			timer := time.NewTimer(200 * time.Millisecond)
+			timer := time.NewTimer(150 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()

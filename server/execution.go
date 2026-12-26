@@ -60,8 +60,8 @@ func RunTypedExecution(ctx context.Context, spec *execv1.ExecutionSpec, emit fun
 		}
 	}
 	output := make(chan ExecutionOutput, 32)
-	command.Stdout = executionWriter{stream: execv1.OutputStream_OUTPUT_STREAM_STDOUT, output: output}
-	command.Stderr = executionWriter{stream: execv1.OutputStream_OUTPUT_STREAM_STDERR, output: output}
+	command.Stdout = executionWriter{stream: execv1.OutputStream_OUTPUT_STREAM_STDOUT, output: output, done: processCtx.Done()}
+	command.Stderr = executionWriter{stream: execv1.OutputStream_OUTPUT_STREAM_STDERR, output: output, done: processCtx.Done()}
 	command.WaitDelay = 2 * time.Second
 	if err := command.Start(); err != nil {
 		return -1, err
@@ -105,11 +105,17 @@ func RunTypedExecution(ctx context.Context, spec *execv1.ExecutionSpec, emit fun
 type executionWriter struct {
 	stream execv1.OutputStream
 	output chan<- ExecutionOutput
+	done   <-chan struct{}
 }
 
 func (w executionWriter) Write(data []byte) (int, error) {
-	w.output <- ExecutionOutput{Stream: w.stream, Data: append([]byte(nil), data...)}
-	return len(data), nil
+	chunk := ExecutionOutput{Stream: w.stream, Data: append([]byte(nil), data...)}
+	select {
+	case w.output <- chunk:
+		return len(data), nil
+	case <-w.done:
+		return len(data), nil
+	}
 }
 
 func buildTypedCommand(ctx context.Context, spec *execv1.ExecutionSpec) (*exec.Cmd, func(), error) {
