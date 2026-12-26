@@ -37,6 +37,20 @@ func PanelHTTPClient(base *http.Client, endpoint string, id credentials.Identity
 	return agenttransport.NewClient(base, endpoint, AgentCAFile(id))
 }
 
+// SharePanelHTTPClient wraps base (preserving its timeout and transport
+// settings) so it reuses existing's live PQ session and singleflight state.
+func SharePanelHTTPClient(existing, base *http.Client, endpoint string, id credentials.Identity) (*http.Client, error) {
+	if id.Algorithm() != signatures.MLDSA65 {
+		return base, nil
+	}
+	if existing != nil {
+		if shared, err := agenttransport.CloneSameOriginClient(existing, standardPanelClient(base)); err == nil {
+			return shared, nil
+		}
+	}
+	return PanelHTTPClient(base, endpoint, id)
+}
+
 func FetchPanelKey(ctx context.Context, base *http.Client, endpoint, fingerprint string) ([]byte, error) {
 	return agenttransport.FetchPanelKey(ctx, standardPanelClient(base), endpoint, fingerprint, panelAccess())
 }

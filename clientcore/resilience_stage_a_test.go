@@ -1,0 +1,89 @@
+package clientcore
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	metricsv1 "github.com/r11234567/komari-proto/gen/go/komari/metrics/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/metrics/v1/metricsv1connect"
+	reportv1 "github.com/r11234567/komari-proto/gen/go/komari/report/v1"
+	"github.com/r11234567/komari-proto/gen/go/komari/report/v1/reportv1connect"
+)
+
+type stubMetricsClient struct {
+	metricsv1connect.MetricsServiceClient
+	submit func(context.Context, *connect.Request[metricsv1.SubmitMetricsRequest]) (*connect.Response[metricsv1.SubmitMetricsResponse], error)
+}
+
+func (s stubMetricsClient) SubmitMetrics(ctx context.Context, req *connect.Request[metricsv1.SubmitMetricsRequest]) (*connect.Response[metricsv1.SubmitMetricsResponse], error) {
+	return s.submit(ctx, req)
+}
+
+type stubReportClient struct {
+	reportv1connect.AgentReportServiceClient
+}
+
+func (stubReportClient) SubmitReport(context.Context, *connect.Request[reportv1.SubmitReportRequest]) (*connect.Response[reportv1.SubmitReportResponse], error) {
+	return connect.NewResponse(&reportv1.SubmitReportResponse{Accepted: true}), nil
+}
+
+func TestClampHintHonorsShortServerRetryAfter(t *testing.T) {
+	withReconnectInterval(t, 10)
+	if got := clampHint(2 * time.Second); got != 2*time.Second {
+		t.Fatalf("clampHint(2s) with 10s baseInterval = %v, want 2s", got)
+	}
+	if got := clampHint(200 * time.Millisecond); got != time.Second {
+		t.Fatalf("clampHint(200ms) = %v, want 1s floor", got)
+	}
+	if got := clampHint(time.Hour); got != retryServerHintCap {
+		t.Fatalf("clampHint(1h) = %v, want %v cap", got, retryServerHintCap)
+	}
+}
+
+func TestRestartDelayGentleFirstTwoAttempts(t *testing.T) {
+	withReconnectInterval(t, 10)
+	if d := RestartDelay(1); d < 1600*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("RestartDelay(1) = %v, want within [1.6s, 2s]", d)
+	}
+	if d := RestartDelay(2); d < 3200*time.Millisecond || d > 4*time.Second {
+		t.Fatalf("RestartDelay(2) = %v, want within [3.2s, 4s]", d)
+	}
+	if d := RestartDelay(3); d < 8*time.Second || d > 10*time.Second {
+		t.Fatalf("RestartDelay(3) = %v, want within [8s, 10s] (baseInterval)", d)
+	}
+}
+
+func TestUnaryMetricLoopRidesOutTransient500WithoutTeardown(t *testing.T) {
+	withReconnectInterval(t, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var calls atomic.Int32
+	c := &Client{
+		metrics: stubMetricsClient{
+			submit: func(context.Context, *connect.Request[metricsv1.SubmitMetricsRequest]) (*connect.Response[metricsv1.SubmitMetricsResponse], error) {
+				n := calls.Add(1)
+				if n <= 3 {
+					err := connect.NewError(connect.CodeInternal, errors.New("temporary 500"))
+					err.Meta().Set("Retry-After", "1")
+					return nil, err
+				}
+				cancel()
+				return connect.NewResponse(&metricsv1.SubmitMetricsResponse{AcceptedSequence: uint64(n)}), nil
+			},
+		},
+		report: stubReportClient{},
+	}
+
+	err := c.runUnaryMetricLoop(ctx)
+	if err != nil {
+		t.Fatalf("runUnaryMetricLoop tore down on transient 500s: %v", err)
+	}
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("SubmitMetrics called %d times, want 4 (3 transient 500s + 1 recovery)", got)
+	}
+}
