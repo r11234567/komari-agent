@@ -6,6 +6,7 @@ package clientcore
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +36,7 @@ import (
 	"github.com/komari-monitor/komari-agent/requestheaders"
 	"github.com/komari-monitor/komari-agent/server"
 	"github.com/komari-monitor/komari-agent/terminal"
+	"github.com/komari-monitor/komari-agent/update"
 	"github.com/r11234567/komari-proto/agenttransport"
 	agentv1 "github.com/r11234567/komari-proto/gen/go/komari/agent/v1"
 	agentv1connect "github.com/r11234567/komari-proto/gen/go/komari/agent/v1/agentv1connect"
@@ -540,7 +543,8 @@ func (c *Client) Run(ctx context.Context) error {
 		if ctx.Err() == nil {
 			return
 		}
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), requestDeadline)
+		shutdownEventDeadline := 2 * time.Second
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownEventDeadline)
 		defer shutdownCancel()
 		if err := c.publishAgentEvent(shutdownCtx, agentv1.AgentEventType_AGENT_EVENT_TYPE_STOPPING, "Connect transport stopped"); err != nil && !isUnsupported(err) {
 			log.Printf("Failed to publish Agent shutdown event: %v", err)
@@ -1548,8 +1552,72 @@ func (c *Client) SubmitReport(parent context.Context) error {
 	_, err := c.report.SubmitReport(ctx, req)
 	if err == nil {
 		c.reportedTrafficMonitoring.Store(report.Metadata.GetCapabilities().GetTrafficMonitoring())
+		c.writePanelConnectedMarker()
 	}
 	return err
+}
+
+const panelConnectedMarkerFile = "panel-connected.json"
+
+type panelConnectedMarker struct {
+	PID         int    `json:"pid"`
+	StartupID   string `json:"startup_id"`
+	Version     string `json:"version"`
+	ConnectedAt string `json:"connected_at"`
+}
+
+func (c *Client) writePanelConnectedMarker() {
+	runtimePath := ""
+	if c.cfg != nil {
+		runtimePath = strings.TrimSpace(c.cfg.RuntimeStateFile)
+	}
+	if runtimePath == "" {
+		runtimePath = runtimeconfig.DefaultStatePath()
+	}
+	if runtimePath == "" {
+		return
+	}
+	dir := filepath.Dir(runtimePath)
+	marker := panelConnectedMarker{
+		PID:         os.Getpid(),
+		StartupID:   c.startupID,
+		Version:     update.CurrentVersion,
+		ConnectedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".panel-connected-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, panelConnectedMarkerFile)); err != nil {
+		return
+	}
+	ok = true
 }
 
 // Report status changes on the next metrics cycle without shortening the

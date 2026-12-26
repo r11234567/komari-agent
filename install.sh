@@ -1513,10 +1513,14 @@ ALLOW_HELPER
     else
         log_info "Registration-only mode: enrollment, host setup and service restart were explicitly skipped."
     fi
-    if [ "$register_only" != true ] && [ -f "$trust_path" ] &&
-       "$host_path" renew-panel-trust --help 2>&1 | grep -F -- 'Usage of renew-panel-trust:' >/dev/null &&
-       ! "$host_path" renew-panel-trust --manifest "$installed_manifest" --enable-timer; then
-        log_warning "Automatic Host panel key renewal could not be enabled. Check the Host output above."
+    if [ "$register_only" != true ] && [ -f "$trust_path" ]; then
+        if ("$host_path" renew-panel-trust --help 2>&1 || true) | grep -Fq -- 'Usage of renew-panel-trust:'; then
+            if ! "$host_path" renew-panel-trust --manifest "$installed_manifest" --enable-timer; then
+                log_warning "Automatic Host panel key renewal could not be enabled. Check the Host output above."
+            fi
+        fi
+    elif [ "$register_only" != true ] && [ ! -f "$trust_path" ]; then
+        log_warning "Host trust file ($trust_path) is missing; panel-triggered upgrades are disabled until host trust and timer are configured (run installer without --install-metrics-only or run: sudo $host_path trust ... && sudo $host_path renew-panel-trust --manifest $installed_manifest --enable-timer)."
     fi
     log_success "$install_mode complete: $install_version. Node identity and existing state retained."
     [ "$install_mode" != update ] || log_info 'Check the panel for a fresh Agent report to verify that the node is online.'

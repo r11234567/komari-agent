@@ -58,6 +58,13 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	if err = rejectPendingSoftwareUpgrade(m); err != nil {
 		return err
 	}
+	if hasCompletedUpgradeBackups(m) {
+		if err := verifyAgentHealthyAndConnected(context.Background(), m, time.Time{}, 0); err == nil {
+			if _, pruneErr := pruneAllCompletedUpgradeBackups(m, out); pruneErr != nil {
+				fmt.Fprintf(out, "Warning: failed to clean old upgrade backups: %v\n", pruneErr)
+			}
+		}
+	}
 	policy, err := hostops.ReadPolicy(m)
 	if err != nil {
 		return err
@@ -158,9 +165,6 @@ func ensurePanelTrustTimerCurrent(m *hostops.Manifest) error {
 	curService, sErr := os.ReadFile(filepath.Join(unitDir, name+".service"))
 	curTimer, tErr := os.ReadFile(filepath.Join(unitDir, name+".timer"))
 	if sErr == nil && tErr == nil && string(curService) == service && string(curTimer) == timer {
-		return nil
-	}
-	if errors.Is(sErr, os.ErrNotExist) && errors.Is(tErr, os.ErrNotExist) {
 		return nil
 	}
 	return enablePanelTrustTimer(m)

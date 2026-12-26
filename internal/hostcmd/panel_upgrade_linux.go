@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -59,7 +61,9 @@ func syncPanelUpgrade(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return syncPanelUpgradeWithOptionsLocked(m, t, policy, *allowDowngrade, out)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return syncPanelUpgradeWithContextLocked(ctx, m, t, policy, *allowDowngrade, out)
 }
 
 func fetchPanelUpgradeIntent(ctx context.Context, t *hostops.Trust) (*PanelUpgradeIntent, error) {
@@ -318,6 +322,10 @@ func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent Pane
 }
 
 func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
+	return syncPanelUpgradeWithContextLocked(context.Background(), m, t, policy, allowDowngrade, out)
+}
+
+func syncPanelUpgradeWithContextLocked(parentCtx context.Context, m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
 	if err := noPendingHostTransaction(m); err != nil {
 		return err
 	}
@@ -333,7 +341,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Minute)
 	defer cancel()
 	intent, err := fetchPanelUpgradeIntent(ctx, t)
 	if err != nil {
@@ -414,6 +422,10 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 			return recordFailure("failed", err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("panel upgrade cancelled before replacement: %w", err)
+	}
+	upgradeStartedAt := time.Now().UTC()
 	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
 	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentPath, hostPath, helperPath, pending, pendingBackup, out); err != nil {
 		phase := "failed"
@@ -421,6 +433,11 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 			phase = "rolled_back"
 		}
 		return recordFailure(phase, err)
+	}
+	// Refresh/install the timer using the newly installed komari-host binary so
+	// future runs inherit updated unit templates even on older upgraded nodes.
+	if err := refreshTimerViaInstalledHostFn(m, out); err != nil {
+		fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", err)
 	}
 	recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
 	if err := ensureTrustedDir(filepath.Dir(recordPath)); err != nil {
@@ -436,6 +453,22 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 	}
 	clearTerminalUpgradeRecord(m)
 	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
+	// Clean all completed/restored backup directories only after confirming the
+	// upgraded service is healthy and reconnected to the panel.
+	activeNow, activeErr := upgradeServiceActive(m.ServiceName, false)
+	if activeErr == nil && !activeNow {
+		_, _ = pruneAllCompletedUpgradeBackups(m, out)
+	} else {
+		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer verifyCancel()
+		if err := verifyAgentHealthyAndConnected(verifyCtx, m, upgradeStartedAt, 30*time.Second); err == nil {
+			if _, pruneErr := pruneAllCompletedUpgradeBackups(m, out); pruneErr != nil {
+				fmt.Fprintf(out, "Warning: failed to clean old upgrade backups: %v\n", pruneErr)
+			}
+		} else {
+			fmt.Fprintf(out, "Retaining upgrade backups until agent reconnects to panel (%v); deferred cleanup will run on next renewal tick.\n", err)
+		}
+	}
 	return nil
 }
 
