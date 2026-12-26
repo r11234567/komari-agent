@@ -402,11 +402,17 @@ func New(config *flags_pkg.Config, store *runtimeconfig.Store) (*Client, error) 
 	networkHTTPClient := dnsresolver.GetHTTPClientWithPreference(35*time.Second, config.PreferIPVersion)
 	streamHTTPClient := dnsresolver.GetStreamingHTTPClientWithPreference(config.PreferIPVersion)
 	if identity.Algorithm() == signatures.MLDSA65 {
-		for _, client := range []**http.Client{&httpClient, &networkHTTPClient, &streamHTTPClient} {
-			*client, err = requestheaders.PanelHTTPClient(*client, baseURL, identity)
-			if err != nil {
-				return nil, err
-			}
+		httpClient, err = requestheaders.PanelHTTPClient(httpClient, baseURL, identity)
+		if err != nil {
+			return nil, err
+		}
+		networkHTTPClient, err = requestheaders.SharePanelHTTPClient(httpClient, networkHTTPClient, baseURL, identity)
+		if err != nil {
+			return nil, err
+		}
+		streamHTTPClient, err = requestheaders.SharePanelHTTPClient(httpClient, streamHTTPClient, baseURL, identity)
+		if err != nil {
+			return nil, err
 		}
 		c.transferTransport = streamHTTPClient.Transport
 	}
@@ -1430,6 +1436,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 	infoInterval := time.Duration(max(flags_pkg.GlobalConfig.InfoReportInterval, 1)) * time.Minute
 	var nextInfoReport time.Time
 	var retry retryPolicy
+	consecutiveServerErrors := 0
 	for {
 		if err := c.SubmitMetrics(ctx); err != nil {
 			nextInfoReport = time.Time{}
@@ -1455,12 +1462,21 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 					}
 				} else {
 					if err := c.SubmitMetrics(ctx); err == nil {
+						consecutiveServerErrors = 0
 						retry.Reset()
 						goto metricsDone
 					}
 				}
 			}
 			if !isTransientRejection(err) {
+				if isServerTransient(err) && consecutiveServerErrors < 5 {
+					consecutiveServerErrors++
+					logTransientRejection("metric submission", err)
+					if !retry.Wait(ctx, err) {
+						return nil
+					}
+					continue
+				}
 				return classify(err)
 			}
 			logTransientRejection("metric submission", err)
@@ -1469,6 +1485,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 			}
 			continue
 		}
+		consecutiveServerErrors = 0
 	metricsDone:
 		if c.infoReportDue(time.Now(), nextInfoReport) {
 			if err := c.SubmitReport(ctx); err != nil {
@@ -1494,6 +1511,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 						}
 					} else {
 						if err := c.SubmitReport(ctx); err == nil {
+							consecutiveServerErrors = 0
 							nextInfoReport = time.Now().Add(infoInterval)
 							retry.Reset()
 							goto reportDone
@@ -1501,6 +1519,14 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 					}
 				}
 				if !isTransientRejection(err) {
+					if isServerTransient(err) && consecutiveServerErrors < 5 {
+						consecutiveServerErrors++
+						logTransientRejection("basic info report", err)
+						if !retry.Wait(ctx, err) {
+							return nil
+						}
+						continue
+					}
 					return classify(err)
 				}
 				logTransientRejection("basic info report", err)
@@ -1509,6 +1535,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 				}
 				continue
 			}
+			consecutiveServerErrors = 0
 			nextInfoReport = time.Now().Add(infoInterval)
 		}
 	reportDone:

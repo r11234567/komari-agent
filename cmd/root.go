@@ -201,7 +201,7 @@ var RootCmd = &cobra.Command{
 			}
 			// A session that ran for a useful stretch was healthy, whatever
 			// ended it. Only rapid consecutive failures escalate.
-			if time.Since(sessionStart) >= time.Minute {
+			if time.Since(sessionStart) >= 30*time.Second {
 				restarts = 0
 			}
 			restarts++

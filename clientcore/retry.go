@@ -111,7 +111,14 @@ func RestartDelay(attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
 	}
-	return jitter(backoffDelay(baseInterval(), retryMaxDelay, attempt))
+	switch attempt {
+	case 1:
+		return jitter(2 * time.Second)
+	case 2:
+		return jitter(4 * time.Second)
+	default:
+		return jitter(backoffDelay(baseInterval(), retryMaxDelay, attempt-2))
+	}
 }
 
 // backoffDelay doubles base per attempt up to limit. attempt is 1-based, so the
@@ -181,11 +188,11 @@ func retryAfterHint(err error) (time.Duration, bool) {
 	return 0, false
 }
 
-// clampHint keeps a server hint inside a sane window: never shorter than the
-// operator's reconnect interval, never longer than retryServerHintCap.
+// clampHint keeps a server hint inside a sane window: never shorter than one
+// second, never longer than retryServerHintCap.
 func clampHint(d time.Duration) time.Duration {
-	if floor := baseInterval(); d < floor {
-		return floor
+	if d < time.Second {
+		return time.Second
 	}
 	if d > retryServerHintCap {
 		return retryServerHintCap
@@ -227,4 +234,20 @@ func isRateLimited(err error) bool {
 // re-subscribes, which is the shape that gets an Agent's address banned.
 func isTransientRejection(err error) bool {
 	return isRateLimited(err) || isAuthRejection(err)
+}
+
+// isServerTransient reports whether err is a short-lived server or gateway
+// failure that should be retried in place a bounded number of times before
+// tearing down the entire client session.
+func isServerTransient(err error) bool {
+	var connectErr *connect.Error
+	if !errors.As(err, &connectErr) {
+		return false
+	}
+	switch connectErr.Code() {
+	case connect.CodeUnavailable, connect.CodeInternal, connect.CodeDeadlineExceeded, connect.CodeUnknown:
+		return true
+	default:
+		return false
+	}
 }
