@@ -381,6 +381,10 @@ func compareSemver(a, b string) (int, error) {
 // checkPanelUpgradePolicy enforces nonce/issued_at replay protection and
 // monotonic semver upgrades unless allowDowngrade is explicitly set.
 func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, applied *appliedUpgradeRecord, allowDowngrade bool) (bool, error) {
+	effectiveCurrent := strings.TrimSpace(currentVersion)
+	if effectiveCurrent == "" && applied != nil {
+		effectiveCurrent = strings.TrimSpace(applied.Version)
+	}
 	if applied != nil {
 		if applied.Nonce != "" && applied.Nonce == intent.Nonce {
 			return true, nil
@@ -388,14 +392,14 @@ func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, a
 		if applied.IssuedAt != "" {
 			prevIssuedAt, prevErr := time.Parse(time.RFC3339, applied.IssuedAt)
 			intentIssuedAt, intentErr := time.Parse(time.RFC3339, intent.IssuedAt)
-			if prevErr == nil && intentErr == nil && !intentIssuedAt.After(prevIssuedAt) {
-				return false, fmt.Errorf("rejected replayed or stale upgrade intent (issued_at %s <= applied watermark %s)", intent.IssuedAt, applied.IssuedAt)
+			if prevErr == nil && intentErr == nil && intentIssuedAt.Before(prevIssuedAt) {
+				skew := prevIssuedAt.Sub(intentIssuedAt)
+				cmp, cmpErr := compareSemver(intent.TargetVersion, effectiveCurrent)
+				if !(effectiveCurrent != "" && cmpErr == nil && cmp > 0 && skew <= 5*time.Minute) {
+					return false, fmt.Errorf("rejected replayed or stale upgrade intent (issued_at %s < applied watermark %s)", intent.IssuedAt, applied.IssuedAt)
+				}
 			}
 		}
-	}
-	effectiveCurrent := strings.TrimSpace(currentVersion)
-	if effectiveCurrent == "" && applied != nil {
-		effectiveCurrent = strings.TrimSpace(applied.Version)
 	}
 	if effectiveCurrent != "" {
 		cmp, err := compareSemver(intent.TargetVersion, effectiveCurrent)

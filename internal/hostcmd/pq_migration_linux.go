@@ -334,7 +334,36 @@ func finishPQMigrationEnrollment(m *hostops.Manifest, old *hostops.Trust, journa
 	return hostops.WriteJSON(journal, migration, 0o600)
 }
 
+type pqMigrationOps struct {
+	stopService     func(unit string) error
+	writeEnrollment func(m *hostops.Manifest, account *syscall.Credential, w *pqEnrollmentWrite) error
+	writeTrust      func(path string, trust *hostops.Trust) error
+	restartService  func(unit string) error
+	removeJournal   func(path string) error
+	syncJournalDir  func(dir string) error
+}
+
+func defaultPQMigrationOps() pqMigrationOps {
+	return pqMigrationOps{
+		stopService: func(unit string) error {
+			_, err := systemctl("stop", unit)
+			return err
+		},
+		writeEnrollment: runPQEnrollmentWriter,
+		writeTrust: func(path string, trust *hostops.Trust) error {
+			return hostops.WriteJSON(path, trust, 0o644)
+		},
+		restartService: restartReviewedService,
+		removeJournal:  os.Remove,
+		syncJournalDir: statelock.SyncDirectory,
+	}
+}
+
 func completePQMigration(m *hostops.Manifest, old *hostops.Trust, policy *hostops.Policy, account *syscall.Credential, journal string, migration pqMigration) error {
+	return completePQMigrationWithOps(m, old, policy, account, journal, migration, defaultPQMigrationOps())
+}
+
+func completePQMigrationWithOps(m *hostops.Manifest, old *hostops.Trust, policy *hostops.Policy, account *syscall.Credential, journal string, migration pqMigration, ops pqMigrationOps) error {
 	next, id := migration.Trust, migration.Identity
 	if err := next.Validate(); err != nil {
 		return err
@@ -350,35 +379,62 @@ func completePQMigration(m *hostops.Manifest, old *hostops.Trust, policy *hostop
 	if migration.RestartRescue && !policy.HelperInstalled {
 		return errors.New("protected Rescue installation changed during migration")
 	}
+	agentUnit := m.ServiceName + ".service"
+	rescueUnit := helperUnit(m)
+	agentStopped := false
+	rescueStopped := false
+	attemptedAgentRestart := false
+	attemptedRescueRestart := false
+	recoverServices := func(cause error) error {
+		var errs []error
+		errs = append(errs, cause)
+		if agentStopped && !attemptedAgentRestart && migration.RestartAgent {
+			attemptedAgentRestart = true
+			if rerr := ops.restartService(agentUnit); rerr != nil {
+				errs = append(errs, fmt.Errorf("recover %s: %w", agentUnit, rerr))
+			}
+		}
+		if rescueStopped && !attemptedRescueRestart && migration.RestartRescue {
+			attemptedRescueRestart = true
+			if rerr := ops.restartService(rescueUnit); rerr != nil {
+				errs = append(errs, fmt.Errorf("recover %s: %w", rescueUnit, rerr))
+			}
+		}
+		return errors.Join(errs...)
+	}
 	if policy.HelperInstalled {
-		if _, err := systemctl("stop", helperUnit(m)); err != nil {
+		if err := ops.stopService(rescueUnit); err != nil {
 			return err
 		}
+		rescueStopped = true
 	}
-	if _, err := systemctl("stop", m.ServiceName+".service"); err != nil {
-		return err
+	if err := ops.stopService(agentUnit); err != nil {
+		return recoverServices(err)
 	}
+	agentStopped = true
 	write := pqEnrollmentWrite{Identity: id, ResetApproval: migration.ResetApproval}
-	if err := runPQEnrollmentWriter(m, account, &write); err != nil {
-		return err
+	if err := ops.writeEnrollment(m, account, &write); err != nil {
+		return recoverServices(err)
 	}
-	if err := hostops.WriteJSON(hostops.TrustPath(m), next, 0o644); err != nil {
-		return err
+	if err := ops.writeTrust(hostops.TrustPath(m), &next); err != nil {
+		return recoverServices(err)
 	}
 	if migration.RestartAgent {
-		if err := restartReviewedService(m.ServiceName + ".service"); err != nil {
-			return err
+		attemptedAgentRestart = true
+		if err := ops.restartService(agentUnit); err != nil {
+			return recoverServices(err)
 		}
 	}
 	if migration.RestartRescue {
-		if err := restartReviewedService(helperUnit(m)); err != nil {
-			return err
+		attemptedRescueRestart = true
+		if err := ops.restartService(rescueUnit); err != nil {
+			return recoverServices(err)
 		}
 	}
-	if err := os.Remove(journal); err != nil {
+	if err := ops.removeJournal(journal); err != nil {
 		return err
 	}
-	return statelock.SyncDirectory(filepath.Dir(journal))
+	return ops.syncJournalDir(filepath.Dir(journal))
 }
 
 type pqEnrollmentWrite struct {

@@ -533,14 +533,7 @@ and configuration in the panel.`,
 			return err
 		}
 
-		if privilegeState != nil {
-			if err := privilegeState.ResetForReenrollment(); err != nil {
-				return fmt.Errorf("reset privileged approval for post-quantum migration: %w", err)
-			}
-			fmt.Fprintln(out, "Privileged settings require fresh approval after changing the Agent signing key.")
-		}
-
-		if err := store.Save(renewed); err != nil {
+		if err := persistReauthIdentity(store, renewed, privilegeState, out); err != nil {
 			return err
 		}
 
@@ -560,6 +553,21 @@ and configuration in the panel.`,
 		}
 		return nil
 	},
+}
+
+func persistReauthIdentity(store *credentials.Store, renewed credentials.Identity, privilegeState *privileged.Store, out io.Writer) error {
+	if err := store.Save(renewed); err != nil {
+		return err
+	}
+	if privilegeState != nil {
+		if err := privilegeState.ResetForReenrollment(); err != nil {
+			fmt.Fprintf(out, "WARNING: renewed credentials were saved, but failed to reset privileged approval state: %v\n", err)
+			fmt.Fprintln(out, "Review and re-approve privileged settings in the panel before resuming privileged operations.")
+			return fmt.Errorf("reset privileged approval for post-quantum migration: %w", err)
+		}
+		fmt.Fprintln(out, "Privileged settings require fresh approval after changing the Agent signing key.")
+	}
+	return nil
 }
 
 func managedPQReauth() (bool, error) {

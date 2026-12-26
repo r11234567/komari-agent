@@ -204,8 +204,35 @@ func TestCheckPanelUpgradePolicy(t *testing.T) {
 			Nonce:         "nonce-old",
 			IssuedAt:      t0,
 		}, "v2.4.10", applied, false)
+		if err != nil {
+			t.Fatalf("expected small backwards skew (5m) for newer semver to be allowed, got %v", err)
+		}
+		_, err = checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.11",
+			Nonce:         "nonce-too-old",
+			IssuedAt:      "2026-12-23T05:54:59Z",
+		}, "v2.4.10", applied, false)
 		if err == nil {
-			t.Fatal("expected stale issued_at watermark to be rejected")
+			t.Fatal("expected >5m stale issued_at watermark to be rejected")
+		}
+		_, err = checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.9",
+			Nonce:         "nonce-old-down",
+			IssuedAt:      t0,
+		}, "v2.4.10", applied, true)
+		if err == nil {
+			t.Fatal("expected backwards skew for downgrade target to be rejected")
+		}
+	})
+
+	t.Run("allows same-second issued_at with new nonce", func(t *testing.T) {
+		skip, err := checkPanelUpgradePolicy(PanelUpgradeIntent{
+			TargetVersion: "v2.4.11",
+			Nonce:         "nonce-same-second",
+			IssuedAt:      t1,
+		}, "v2.4.10", applied, false)
+		if err != nil || skip {
+			t.Fatalf("expected same-second new nonce to proceed, got skip=%v err=%v", skip, err)
 		}
 	})
 

@@ -369,6 +369,7 @@ func readProcStat() (*procStatSample, error) {
 
 	sample := &procStatSample{}
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) < 2 {
@@ -431,6 +432,7 @@ func readProcVMStat() (map[string]uint64, error) {
 
 	values := make(map[string]uint64, 64)
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) != 2 {

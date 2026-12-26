@@ -38,3 +38,40 @@ func TestCachedDiskPartitionsTTL(t *testing.T) {
 		t.Fatalf("expired call: err=%v calls=%d, want 2", err, calls)
 	}
 }
+
+func TestIsPhysicalDiskMountpointBoundary(t *testing.T) {
+	kept := []string{
+		"/",
+		"/development",
+		"/devops",
+		"/runtime",
+		"/system",
+		"/tmpdata",
+		"/var/lib/docker-data",
+	}
+	for _, mp := range kept {
+		if !isPhysicalDisk(disk.PartitionStat{Device: "/dev/sda1", Mountpoint: mp, Fstype: "ext4"}) {
+			t.Errorf("expected mountpoint %q to be kept as physical disk", mp)
+		}
+	}
+
+	excluded := []string{
+		"/dev",
+		"/dev/shm",
+		"/proc",
+		"/proc/sys",
+		"/sys/fs/cgroup",
+		"/var/lib/docker/overlay2",
+		"/etc/hosts",
+		"/etc/hostname",
+		"/run",
+		"/run/lock",
+		"/tmp",
+		"/tmp/work",
+	}
+	for _, mp := range excluded {
+		if isPhysicalDisk(disk.PartitionStat{Device: "/dev/sda1", Mountpoint: mp, Fstype: "ext4"}) {
+			t.Errorf("expected mountpoint %q to be excluded", mp)
+		}
+	}
+}

@@ -105,3 +105,19 @@ func TestPreparePluginValidation(t *testing.T) {
 		t.Fatal("expected authorizeSandboxEgress error without --manifest")
 	}
 }
+
+func TestEnableSandboxEgressPolicyClearsDenyFlag(t *testing.T) {
+	policy := pluginprobe.LocalPolicy{
+		AllowSandboxEgress: true,
+		DenySandboxEgress:  true,
+	}
+	if !enableSandboxEgressPolicy(&policy) {
+		t.Fatal("expected policy update when DenySandboxEgress is set")
+	}
+	if !policy.AllowSandboxEgress || policy.DenySandboxEgress {
+		t.Fatalf("unexpected policy after enable: %+v", policy)
+	}
+	if enableSandboxEgressPolicy(&policy) {
+		t.Fatal("expected no-op once AllowSandboxEgress=true and DenySandboxEgress=false")
+	}
+}

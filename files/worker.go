@@ -57,6 +57,13 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 	var outputMu sync.Mutex
 	var activeMu sync.Mutex
 	active := make(map[activeKey]*activeEntry)
+	cancelAll := func() {
+		activeMu.Lock()
+		for _, entry := range active {
+			entry.cancel()
+		}
+		activeMu.Unlock()
+	}
 	var tasks sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for {
@@ -66,6 +73,8 @@ func ServeWorker(input io.Reader, output io.Writer) error {
 				tasks.Wait()
 				return nil
 			}
+			cancelAll()
+			tasks.Wait()
 			return err
 		}
 		key := activeKey{id: request.ID, seq: request.Seq}

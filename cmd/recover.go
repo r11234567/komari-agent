@@ -83,8 +83,15 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("refusing to hash non-regular file: %s", path)
+	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, io.LimitReader(file, 1<<30)); err != nil {
+	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil

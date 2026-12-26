@@ -43,7 +43,10 @@ var (
 		},
 		Timeout: 15 * time.Second,
 	}
-	userAgent = "curl/8.0.1"
+	userAgent                = "curl/8.0.1"
+	maxIPResponseBytes int64 = 64 << 10
+	ipv4Regex                = regexp.MustCompile(`\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`)
+	ipv6Regex                = regexp.MustCompile(`(([0-9A-Fa-f]{1,4}:){7})([0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,6}:)(([0-9A-Fa-f]{1,4}:){0,4})([0-9A-Fa-f]{0,4})`)
 )
 
 func GetIPv4Address() (string, error) {
@@ -69,13 +72,12 @@ func GetIPv4Address() (string, error) {
 		if err != nil {
 			continue
 		}
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxIPResponseBytes))
 		_ = resp.Body.Close() // 获取后立即关闭防止堵塞
 		if err != nil {
 			continue
 		}
-		re := regexp.MustCompile(`\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`)
-		ipv4 := re.FindString(string(body))
+		ipv4 := ipv4Regex.FindString(string(body))
 		if ipv4 != "" {
 			log.Printf("Get IPV4 Success: %s", ipv4)
 			return ipv4, nil
@@ -104,15 +106,14 @@ func GetIPv6Address() (string, error) {
 		if err != nil {
 			continue
 		}
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxIPResponseBytes))
 		_ = resp.Body.Close() // 获取后立即关闭防止堵塞
 		if err != nil {
 			continue
 		}
 
 		// 使用正则表达式从响应体中提取IPv6地址
-		re := regexp.MustCompile(`(([0-9A-Fa-f]{1,4}:){7})([0-9A-Fa-f]{1,4})|(([0-9A-Fa-f]{1,4}:){1,6}:)(([0-9A-Fa-f]{1,4}:){0,4})([0-9A-Fa-f]{0,4})`)
-		ipv6 := re.FindString(string(body))
+		ipv6 := ipv6Regex.FindString(string(body))
 		if ipv6 != "" {
 			log.Printf("Get IPV6 Success:  %s", ipv6)
 			return ipv6, nil
