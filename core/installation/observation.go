@@ -60,3 +60,15 @@ func Observe(config *flags_pkg.Config, startupID string, mode reportv1.Privilege
 }
 
 func boolPointer(value bool) *bool { return &value }
+
+// ObservePanelUpgradeReadiness re-checks only the lightweight upgrade readiness
+// state without collecting full host inventory.
+func ObservePanelUpgradeReadiness(config *flags_pkg.Config) *reportv1.PanelUpgradeReadiness {
+	var loadedManifest *hostops.Manifest
+	if config != nil && config.ServiceManifestFile != "" {
+		if manifest, err := hostops.ReadManifest(config.ServiceManifestFile); err == nil {
+			loadedManifest = manifest
+		}
+	}
+	return observePanelUpgradeReadiness(config, loadedManifest)
+}

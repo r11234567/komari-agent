@@ -44,6 +44,19 @@ func resolveManifest(path string) (*hostops.Manifest, error) {
 	}
 	return m, nil
 }
+
+var enableTrustTimerAfterPinFn = ensurePanelTrustTimerCurrent
+
+func enableTimerAfterTrustPin(m *hostops.Manifest, out io.Writer) bool {
+	if m == nil || m.InitSystem != "systemd" {
+		return false
+	}
+	if err := enableTrustTimerAfterPinFn(m); err != nil {
+		fmt.Fprintf(out, "Warning: host trust saved, but failed to enable automatic trust/upgrade timer: %v\n", err)
+		return false
+	}
+	return true
+}
 func trust(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
 	fs.SetOutput(out)
@@ -157,7 +170,13 @@ func trust(args []string, out io.Writer) error {
 		if _, err := t.PanelHTTPClient(nil); err != nil {
 			return err
 		}
-		return hostops.WriteJSON(hostops.TrustPath(m), t, 0o644)
+		if err := hostops.WriteJSON(hostops.TrustPath(m), t, 0o644); err != nil {
+			return err
+		}
+		if enableTimerAfterTrustPin(m, out) {
+			fmt.Fprintln(out, "Automatic panel trust-renewal and upgrade timer enabled.")
+		}
+		return nil
 	}
 	if _, err = os.Lstat(hostops.TrustPath(m)); !os.IsNotExist(err) {
 		return errors.New("host trust already exists; rotate the root-owned trust file after independently verifying the new keys")
@@ -177,6 +196,11 @@ func trust(args []string, out io.Writer) error {
 	if err = hostops.WriteJSON(hostops.TrustPath(m), t, 0o644); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(out, "Pinned independent host trust and dedicated PAM profile. No service identity changed. Install pamtester if missing, then restart the agent to advertise host actions.")
+	timerEnabled := enableTimerAfterTrustPin(m, out)
+	msg := "Pinned independent host trust and dedicated PAM profile. No service identity changed. Install pamtester if missing, then restart the agent to advertise host actions."
+	if timerEnabled {
+		msg = "Pinned independent host trust, dedicated PAM profile, and enabled automatic trust-renewal/upgrade timer. No service identity changed. Install pamtester if missing, then restart the agent to advertise host actions."
+	}
+	_, err = fmt.Fprintln(out, msg)
 	return err
 }

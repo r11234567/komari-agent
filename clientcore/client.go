@@ -114,6 +114,8 @@ type Client struct {
 	privilegedStore           *privileged.Store
 	trafficMonitoring         atomic.Pointer[reportv1.TrafficMonitoringStatus]
 	reportedTrafficMonitoring atomic.Pointer[reportv1.TrafficMonitoringStatus]
+	reportedUpgradeReadiness  atomic.Pointer[reportv1.PanelUpgradeReadiness]
+	lastReadinessCheckAt      atomic.Int64
 	lastConnectedMarkerAt     atomic.Int64
 	// credentialStore holds the enrolled identity, including the panel signing
 	// keys this Agent pinned. It is what makes a delivered instruction
@@ -1468,7 +1470,7 @@ func (c *Client) runUnaryMetricLoop(ctx context.Context) error {
 			continue
 		}
 	metricsDone:
-		if !time.Now().Before(nextInfoReport) || c.trafficMonitoringReportPending() {
+		if !time.Now().Before(nextInfoReport) || c.trafficMonitoringReportPending() || c.panelUpgradeReadinessReportPending() {
 			if err := c.SubmitReport(ctx); err != nil {
 				if permanentCredentialRejection(err) {
 					log.Printf("[FATAL] The enrollment service rejected refresh credentials. Stopping all probes and polling. Please re-enroll via 'komari-agent login'")
@@ -1553,9 +1555,42 @@ func (c *Client) SubmitReport(parent context.Context) error {
 	_, err := c.report.SubmitReport(ctx, req)
 	if err == nil {
 		c.reportedTrafficMonitoring.Store(report.Metadata.GetCapabilities().GetTrafficMonitoring())
+		c.reportedUpgradeReadiness.Store(report.Metadata.GetInstallation().GetPanelUpgrade())
+		c.lastReadinessCheckAt.Store(time.Now().UnixNano())
 		c.writePanelConnectedMarker()
 	}
 	return err
+}
+
+const (
+	readinessCheckIntervalNotReady = 15 * time.Second
+	readinessCheckIntervalReady    = 60 * time.Second
+)
+
+var observeUpgradeReadinessFn = installation.ObservePanelUpgradeReadiness
+
+// panelUpgradeReadinessReportPending triggers an out-of-band SubmitReport
+// shortly after an operator fixes timer/trust issues so the panel unblocks
+// within ~15s instead of waiting for the 5-minute basic-info cycle.
+func (c *Client) panelUpgradeReadinessReportPending() bool {
+	prev := c.reportedUpgradeReadiness.Load()
+	if prev == nil {
+		return false
+	}
+	interval := readinessCheckIntervalReady
+	if !prev.GetReady() {
+		interval = readinessCheckIntervalNotReady
+	}
+	now := time.Now().UnixNano()
+	if last := c.lastReadinessCheckAt.Load(); last != 0 && now-last < int64(interval) {
+		return false
+	}
+	c.lastReadinessCheckAt.Store(now)
+	cur := observeUpgradeReadinessFn(c.cfg)
+	if cur == nil {
+		return false
+	}
+	return cur.GetReady() != prev.GetReady() || cur.GetReason() != prev.GetReason()
 }
 
 const (
