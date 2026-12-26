@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -54,7 +55,11 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(unlock)
+	}
+	defer releaseLock()
 	m, err := resolveManifest(*manifest)
 	if err != nil {
 		return err
@@ -345,8 +350,8 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 	if err = writePhase("completed"); err != nil {
 		return err
 	}
-	if err := refreshTimerViaInstalledHostFn(m, out); err != nil {
-		fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", err)
+	if err := ensurePanelTrustTimerCurrent(m); err != nil {
+		fmt.Fprintf(out, "Warning: failed to ensure panel trust timer after upgrade: %v\n", err)
 	}
 	if !active[0] {
 		_, _ = pruneAllCompletedUpgradeBackups(m, out)
@@ -360,6 +365,10 @@ func upgradeInstalledRescue(args []string, out io.Writer) (result error) {
 		} else {
 			fmt.Fprintf(out, "Retaining upgrade backups until agent reconnects to panel (%v); deferred cleanup will run on next renewal tick.\n", err)
 		}
+	}
+	releaseLock()
+	if err := refreshTimerViaInstalledHostFn(m, out); err != nil {
+		fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", err)
 	}
 	_, err = fmt.Fprintf(out, "Agent, Host and installed rescue upgraded to %s; identities, authorization, credentials and previous active/stopped states retained.\n", *version)
 	return err

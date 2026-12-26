@@ -114,6 +114,7 @@ type Client struct {
 	privilegedStore           *privileged.Store
 	trafficMonitoring         atomic.Pointer[reportv1.TrafficMonitoringStatus]
 	reportedTrafficMonitoring atomic.Pointer[reportv1.TrafficMonitoringStatus]
+	lastConnectedMarkerAt     atomic.Int64
 	// credentialStore holds the enrolled identity, including the panel signing
 	// keys this Agent pinned. It is what makes a delivered instruction
 	// attributable rather than merely well-formed.
@@ -1557,7 +1558,10 @@ func (c *Client) SubmitReport(parent context.Context) error {
 	return err
 }
 
-const panelConnectedMarkerFile = "panel-connected.json"
+const (
+	panelConnectedMarkerFile     = "panel-connected.json"
+	panelConnectedMarkerInterval = 5 * time.Minute
+)
 
 type panelConnectedMarker struct {
 	PID         int    `json:"pid"`
@@ -1567,6 +1571,10 @@ type panelConnectedMarker struct {
 }
 
 func (c *Client) writePanelConnectedMarker() {
+	now := time.Now().UnixNano()
+	if last := c.lastConnectedMarkerAt.Load(); last != 0 && now-last < int64(panelConnectedMarkerInterval) {
+		return
+	}
 	runtimePath := ""
 	if c.cfg != nil {
 		runtimePath = strings.TrimSpace(c.cfg.RuntimeStateFile)
@@ -1617,6 +1625,7 @@ func (c *Client) writePanelConnectedMarker() {
 	if err := os.Rename(tmpName, filepath.Join(dir, panelConnectedMarkerFile)); err != nil {
 		return
 	}
+	c.lastConnectedMarkerAt.Store(now)
 	ok = true
 }
 

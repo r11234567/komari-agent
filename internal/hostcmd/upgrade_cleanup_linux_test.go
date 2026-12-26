@@ -18,10 +18,8 @@ import (
 )
 
 func TestPruneAllCompletedUpgradeBackupsPreservesPendingAndCorrupt(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("requires root-owned journal files for hostops.TrustedPath")
-	}
 	root := t.TempDir()
+	jdir := filepath.Join(root, "journal")
 	service := "komari-prune-test"
 	m := &hostops.Manifest{
 		ServiceName:  service,
@@ -29,8 +27,20 @@ func TestPruneAllCompletedUpgradeBackupsPreservesPendingAndCorrupt(t *testing.T)
 		HostTool:     filepath.Join(root, "komari-host"),
 		ManifestPath: filepath.Join(root, service+".json"),
 	}
-	jdir := journalDir(m)
-	t.Cleanup(func() { _ = os.RemoveAll(jdir) })
+	origDir := journalDirFn
+	origRead := readUpgradeJournalFn
+	t.Cleanup(func() {
+		journalDirFn = origDir
+		readUpgradeJournalFn = origRead
+	})
+	journalDirFn = func(*hostops.Manifest) string { return jdir }
+	readUpgradeJournalFn = func(path string, dst any) error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, dst)
+	}
 	if err := os.MkdirAll(jdir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +101,9 @@ func TestPruneAllCompletedUpgradeBackupsPreservesPendingAndCorrupt(t *testing.T)
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("expected pending/corrupt backup %s preserved, err=%v", keep, err)
 		}
+	}
+	if hasCompletedUpgradeBackups(m) {
+		t.Fatal("expected hasCompletedUpgradeBackups to return false after pruning all completed/restored dirs")
 	}
 }
 

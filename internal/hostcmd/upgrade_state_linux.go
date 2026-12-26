@@ -366,7 +366,9 @@ func agentConnectedMarkerPath(m *hostops.Manifest) string {
 }
 
 var (
-	liveServicePIDExeFn = func(m *hostops.Manifest) (int, string, error) {
+	journalDirFn         = journalDir
+	readUpgradeJournalFn = func(path string, dst any) error { return hostops.ReadJSON(path, dst, true) }
+	liveServicePIDExeFn  = func(m *hostops.Manifest) (int, string, error) {
 		o, err := observe(m.ServiceName)
 		if err != nil {
 			return 0, "", err
@@ -462,7 +464,7 @@ func verifyAgentHealthyAndConnected(ctx context.Context, m *hostops.Manifest, mi
 // upgrade-* backup directory while strictly preserving pending (prepared,
 // replacing, restore_failed) or unreadable transaction journals.
 func pruneAllCompletedUpgradeBackups(m *hostops.Manifest, out io.Writer) (int, error) {
-	paths, err := filepath.Glob(filepath.Join(journalDir(m), "upgrade-*", "upgrade.json"))
+	paths, err := filepath.Glob(filepath.Join(journalDirFn(m), "upgrade-*", "upgrade.json"))
 	if err != nil {
 		return 0, err
 	}
@@ -470,7 +472,7 @@ func pruneAllCompletedUpgradeBackups(m *hostops.Manifest, out io.Writer) (int, e
 	var errs []error
 	for _, path := range paths {
 		var state softwareUpgrade
-		if err := hostops.ReadJSON(path, &state, true); err != nil {
+		if err := readUpgradeJournalFn(path, &state); err != nil {
 			// Never delete an unreadable or untrusted journal automatically.
 			continue
 		}
@@ -491,13 +493,13 @@ func pruneAllCompletedUpgradeBackups(m *hostops.Manifest, out io.Writer) (int, e
 }
 
 func hasCompletedUpgradeBackups(m *hostops.Manifest) bool {
-	paths, err := filepath.Glob(filepath.Join(journalDir(m), "upgrade-*", "upgrade.json"))
+	paths, err := filepath.Glob(filepath.Join(journalDirFn(m), "upgrade-*", "upgrade.json"))
 	if err != nil {
 		return false
 	}
 	for _, path := range paths {
 		var state softwareUpgrade
-		if err := hostops.ReadJSON(path, &state, true); err != nil {
+		if err := readUpgradeJournalFn(path, &state); err != nil {
 			continue
 		}
 		if state.Phase == "completed" || state.Phase == "restored" {
