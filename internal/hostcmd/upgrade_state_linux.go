@@ -3,13 +3,16 @@
 package hostcmd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -344,4 +347,164 @@ func upgradeServiceActive(unit string, helper bool) (bool, error) {
 		}
 	}
 	return false, fmt.Errorf("service %s is transitioning; retry after it settles", unit)
+}
+
+const agentConnectedMarkerName = "panel-connected.json"
+
+type agentConnectedMarker struct {
+	PID         int    `json:"pid"`
+	StartupID   string `json:"startup_id"`
+	Version     string `json:"version"`
+	ConnectedAt string `json:"connected_at"`
+}
+
+func agentConnectedMarkerPath(m *hostops.Manifest) string {
+	if m == nil || strings.TrimSpace(m.RuntimeStateFile) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(m.RuntimeStateFile), agentConnectedMarkerName)
+}
+
+var (
+	journalDirFn         = journalDir
+	readUpgradeJournalFn = func(path string, dst any) error { return hostops.ReadJSON(path, dst, true) }
+	liveServicePIDExeFn  = func(m *hostops.Manifest) (int, string, error) {
+		o, err := observe(m.ServiceName)
+		if err != nil {
+			return 0, "", err
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(o.MainPID))
+		if err != nil || pid <= 0 {
+			return 0, "", fmt.Errorf("service %s is not running (MainPID=%q)", m.ServiceName, o.MainPID)
+		}
+		exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+		if err != nil {
+			return 0, "", err
+		}
+		return pid, exe, nil
+	}
+	refreshTimerViaInstalledHostFn = func(m *hostops.Manifest, out io.Writer) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, m.HostTool, "renew-panel-trust", "--manifest", m.ManifestPath, "--enable-timer")
+		if out != nil {
+			cmd.Stdout = out
+			cmd.Stderr = out
+		}
+		return cmd.Run()
+	}
+)
+
+func readAgentConnectedMarker(path string) (agentConnectedMarker, time.Time, error) {
+	var marker agentConnectedMarker
+	if path == "" {
+		return marker, time.Time{}, errors.New("missing agent connected marker path")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return marker, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 4<<10 {
+		return marker, time.Time{}, errors.New("invalid agent connected marker file type or size")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return marker, time.Time{}, err
+	}
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return marker, time.Time{}, err
+	}
+	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(marker.ConnectedAt))
+	if err != nil {
+		return marker, time.Time{}, fmt.Errorf("invalid connected_at timestamp: %w", err)
+	}
+	return marker, ts, nil
+}
+
+// verifyAgentHealthyAndConnected confirms that the live systemd service PID is
+// executing the expected binary and has successfully submitted a report to the
+// panel (at or after minConnectedAt when non-zero).
+func verifyAgentHealthyAndConnected(ctx context.Context, m *hostops.Manifest, minConnectedAt time.Time, waitBudget time.Duration) error {
+	deadline := time.Now().Add(waitBudget)
+	markerPath := agentConnectedMarkerPath(m)
+	var lastErr error
+	for {
+		pid, exe, err := liveServicePIDExeFn(m)
+		if err != nil {
+			lastErr = err
+		} else if exe != m.Executable {
+			lastErr = fmt.Errorf("service %s executable %q does not match %q", m.ServiceName, exe, m.Executable)
+		} else {
+			marker, connectedAt, mErr := readAgentConnectedMarker(markerPath)
+			if mErr != nil {
+				lastErr = mErr
+			} else if marker.PID != pid {
+				lastErr = fmt.Errorf("agent connected marker pid=%d does not match live MainPID=%d", marker.PID, pid)
+			} else if !minConnectedAt.IsZero() && connectedAt.Before(minConnectedAt) {
+				lastErr = fmt.Errorf("agent connected marker (%s) predates upgrade start (%s)", connectedAt.Format(time.RFC3339), minConnectedAt.Format(time.RFC3339))
+			} else {
+				return nil
+			}
+		}
+		if waitBudget <= 0 || !time.Now().Before(deadline) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// pruneAllCompletedUpgradeBackups removes every completed or restored
+// upgrade-* backup directory while strictly preserving pending (prepared,
+// replacing, restore_failed) or unreadable transaction journals.
+func pruneAllCompletedUpgradeBackups(m *hostops.Manifest, out io.Writer) (int, error) {
+	paths, err := filepath.Glob(filepath.Join(journalDirFn(m), "upgrade-*", "upgrade.json"))
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var errs []error
+	for _, path := range paths {
+		var state softwareUpgrade
+		if err := readUpgradeJournalFn(path, &state); err != nil {
+			// Never delete an unreadable or untrusted journal automatically.
+			continue
+		}
+		if state.Phase != "completed" && state.Phase != "restored" {
+			continue
+		}
+		dir := filepath.Dir(path)
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove %s: %w", dir, rmErr))
+			continue
+		}
+		removed++
+	}
+	if removed > 0 && out != nil {
+		fmt.Fprintf(out, "Cleaned %d completed/restored upgrade backup directorie(s).\n", removed)
+	}
+	return removed, errors.Join(errs...)
+}
+
+func hasCompletedUpgradeBackups(m *hostops.Manifest) bool {
+	paths, err := filepath.Glob(filepath.Join(journalDirFn(m), "upgrade-*", "upgrade.json"))
+	if err != nil {
+		return false
+	}
+	for _, path := range paths {
+		var state softwareUpgrade
+		if err := readUpgradeJournalFn(path, &state); err != nil {
+			continue
+		}
+		if state.Phase == "completed" || state.Phase == "restored" {
+			return true
+		}
+	}
+	return false
 }

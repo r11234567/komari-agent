@@ -128,11 +128,7 @@ var RootCmd = &cobra.Command{
 		// 捕获中止信号，优雅退出
 		stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		go func() {
-			<-stopCtx.Done()
-			log.Printf("shutting down gracefully...")
-			netstatic.Stop()
-		}()
+		defer netstatic.Stop()
 
 		if allowed, _ := capability.RemoteControlAllowed(runtimeconfig.RemoteControlEnabled()); allowed {
 			go WarnKomariRunning()
@@ -195,6 +191,10 @@ var RootCmd = &cobra.Command{
 			connectClient, err := clientcore.New(flags, runtimeStore)
 			if err == nil {
 				err = connectClient.Run(stopCtx)
+			}
+			if stopCtx.Err() != nil {
+				log.Printf("shutting down gracefully...")
+				return nil
 			}
 			if shouldExit, exitErr := handleSessionOutcome(err); shouldExit {
 				return exitErr

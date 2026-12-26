@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/enrollment"
@@ -37,7 +38,11 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(unlock)
+	}
+	defer releaseLock()
 	m, err := resolveManifest(*manifest)
 	if err != nil {
 		return err
@@ -57,6 +62,13 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	}
 	if err = rejectPendingSoftwareUpgrade(m); err != nil {
 		return err
+	}
+	if hasCompletedUpgradeBackups(m) {
+		if err := verifyAgentHealthyAndConnected(context.Background(), m, time.Time{}, 0); err == nil {
+			if _, pruneErr := pruneAllCompletedUpgradeBackups(m, out); pruneErr != nil {
+				fmt.Fprintf(out, "Warning: failed to clean old upgrade backups: %v\n", pruneErr)
+			}
+		}
 	}
 	policy, err := hostops.ReadPolicy(m)
 	if err != nil {
@@ -94,8 +106,14 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	}
 	if reflect.DeepEqual(before, after) {
 		if !*skipUpgrade {
-			if upgradeErr := syncPanelUpgradeLocked(m, t, policy, out); upgradeErr != nil {
+			upgraded, upgradeErr := syncPanelUpgradeWithContextLocked(context.Background(), m, t, policy, false, out)
+			if upgradeErr != nil {
 				fmt.Fprintf(out, "Warning: panel upgrade check failed: %v\n", upgradeErr)
+			} else if upgraded {
+				releaseLock()
+				if refreshErr := refreshTimerViaInstalledHostFn(m, out); refreshErr != nil {
+					fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", refreshErr)
+				}
 			}
 		}
 		return nil
@@ -123,8 +141,14 @@ func renewPanelTrust(args []string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintf(out, "Verified panel trust revision %d\n", t.TrustRevision)
 	if err == nil && !*skipUpgrade {
-		if upgradeErr := syncPanelUpgradeLocked(m, t, policy, out); upgradeErr != nil {
+		upgraded, upgradeErr := syncPanelUpgradeWithContextLocked(context.Background(), m, t, policy, false, out)
+		if upgradeErr != nil {
 			fmt.Fprintf(out, "Warning: panel upgrade check failed: %v\n", upgradeErr)
+		} else if upgraded {
+			releaseLock()
+			if refreshErr := refreshTimerViaInstalledHostFn(m, out); refreshErr != nil {
+				fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", refreshErr)
+			}
 		}
 	}
 	return err
@@ -158,9 +182,6 @@ func ensurePanelTrustTimerCurrent(m *hostops.Manifest) error {
 	curService, sErr := os.ReadFile(filepath.Join(unitDir, name+".service"))
 	curTimer, tErr := os.ReadFile(filepath.Join(unitDir, name+".timer"))
 	if sErr == nil && tErr == nil && string(curService) == service && string(curTimer) == timer {
-		return nil
-	}
-	if errors.Is(sErr, os.ErrNotExist) && errors.Is(tErr, os.ErrNotExist) {
 		return nil
 	}
 	return enablePanelTrustTimer(m)

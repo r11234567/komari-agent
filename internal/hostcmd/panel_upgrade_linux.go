@@ -14,10 +14,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/core/credentials"
@@ -46,7 +49,11 @@ func syncPanelUpgrade(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(unlock)
+	}
+	defer releaseLock()
 	m, err := resolveManifest(*manifest)
 	if err != nil {
 		return err
@@ -59,7 +66,16 @@ func syncPanelUpgrade(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return syncPanelUpgradeWithOptionsLocked(m, t, policy, *allowDowngrade, out)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	upgraded, err := syncPanelUpgradeWithContextLocked(ctx, m, t, policy, *allowDowngrade, out)
+	if upgraded && err == nil {
+		releaseLock()
+		if refreshErr := refreshTimerViaInstalledHostFn(m, out); refreshErr != nil {
+			fmt.Fprintf(out, "Warning: failed to refresh panel trust timer with upgraded host tool: %v\n", refreshErr)
+		}
+	}
+	return err
 }
 
 func fetchPanelUpgradeIntent(ctx context.Context, t *hostops.Trust) (*PanelUpgradeIntent, error) {
@@ -318,45 +334,50 @@ func reportPanelUpgradeStatus(m *hostops.Manifest, t *hostops.Trust, intent Pane
 }
 
 func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) error {
+	_, err := syncPanelUpgradeWithContextLocked(context.Background(), m, t, policy, allowDowngrade, out)
+	return err
+}
+
+func syncPanelUpgradeWithContextLocked(parentCtx context.Context, m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, allowDowngrade bool, out io.Writer) (bool, error) {
 	if err := noPendingHostTransaction(m); err != nil {
-		return err
+		return false, err
 	}
 	pending, pendingBackup, err := pendingSoftwareUpgrade(m)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if pending != nil {
 		if err := pendingUpgradeMatchesPolicy(pending, policy.HelperInstalled); err != nil {
-			return err
+			return false, err
 		}
 		if _, err := verifyUpgradeBackups(m, pending, pendingBackup); err != nil {
-			return fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
+			return false, fmt.Errorf("pending upgrade backups invalid; installed programs unchanged: %w", err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Minute)
 	defer cancel()
 	intent, err := fetchPanelUpgradeIntent(ctx, t)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if intent == nil {
-		return nil
+		return false, nil
 	}
 	if err := verifyPanelUpgradeIntent(*intent, t.AgentID, t.PanelKeys, time.Now().UTC()); err != nil {
-		return fmt.Errorf("rejected panel upgrade intent: %w", err)
+		return false, fmt.Errorf("rejected panel upgrade intent: %w", err)
 	}
 	if pending == nil {
 		terminal := readTerminalUpgradeRecord(m)
 		if skipTerminalUpgradeIfRecorded(*intent, terminal, allowDowngrade, out, func(phase, message string) {
 			reportPanelUpgradeStatus(m, t, *intent, phase, message, out)
 		}) {
-			return nil
+			return false, nil
 		}
 	}
-	recordFailure := func(phase string, err error) error {
+	recordFailure := func(phase string, err error) (bool, error) {
 		writeTerminalUpgradeRecord(m, *intent, phase, err.Error())
 		reportPanelUpgradeStatus(m, t, *intent, phase, err.Error(), out)
-		return err
+		return false, err
 	}
 	applied := readAppliedUpgradeRecord(m)
 	alreadyApplied, err := checkPanelUpgradePolicy(*intent, ReleaseVersion, applied, allowDowngrade)
@@ -370,7 +391,7 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		if applied == nil || applied.Nonce != intent.Nonce {
 			recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
 			if err := ensureTrustedDir(filepath.Dir(recordPath)); err != nil {
-				return err
+				return false, err
 			}
 			if err := hostops.WriteJSON(recordPath, appliedUpgradeRecord{
 				Version:  intent.TargetVersion,
@@ -378,12 +399,12 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 				IssuedAt: intent.IssuedAt,
 				At:       time.Now().UTC(),
 			}, 0o600); err != nil {
-				return err
+				return false, err
 			}
 			clearTerminalUpgradeRecord(m)
 			reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
 		}
-		return nil
+		return false, nil
 	}
 	fmt.Fprintf(out, "Verified panel upgrade intent for %s; downloading signed release artifacts.\n", intent.TargetVersion)
 	reportPanelUpgradeStatus(m, t, *intent, "downloading", "Downloading signed release binaries", out)
@@ -414,6 +435,10 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 			return recordFailure("failed", err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("panel upgrade cancelled before replacement: %w", err)
+	}
+	upgradeStartedAt := time.Now().UTC()
 	reportPanelUpgradeStatus(m, t, *intent, "applying", "Applying atomic binary replacement", out)
 	if err := applyPanelUpgradeLocked(m, t, policy, intent.TargetVersion, agentPath, hostPath, helperPath, pending, pendingBackup, out); err != nil {
 		phase := "failed"
@@ -422,9 +447,15 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		}
 		return recordFailure(phase, err)
 	}
+	// Ensure the timer exists/matches in-process while still holding the host
+	// lock; the caller refreshes via the newly installed komari-host binary
+	// only after releasing acquireHostLock().
+	if err := ensurePanelTrustTimerCurrent(m); err != nil {
+		fmt.Fprintf(out, "Warning: failed to ensure panel trust timer after upgrade: %v\n", err)
+	}
 	recordPath := filepath.Join(journalDir(m), panelUpgradeAppliedFile)
 	if err := ensureTrustedDir(filepath.Dir(recordPath)); err != nil {
-		return err
+		return true, err
 	}
 	if err := hostops.WriteJSON(recordPath, appliedUpgradeRecord{
 		Version:  intent.TargetVersion,
@@ -432,11 +463,27 @@ func syncPanelUpgradeWithOptionsLocked(m *hostops.Manifest, t *hostops.Trust, po
 		IssuedAt: intent.IssuedAt,
 		At:       time.Now().UTC(),
 	}, 0o600); err != nil {
-		return err
+		return true, err
 	}
 	clearTerminalUpgradeRecord(m)
 	reportPanelUpgradeStatus(m, t, *intent, "completed", "Upgraded to "+intent.TargetVersion, out)
-	return nil
+	// Clean all completed/restored backup directories only after confirming the
+	// upgraded service is healthy and reconnected to the panel.
+	activeNow, activeErr := upgradeServiceActive(m.ServiceName, false)
+	if activeErr == nil && !activeNow {
+		_, _ = pruneAllCompletedUpgradeBackups(m, out)
+	} else {
+		verifyCtx, verifyCancel := context.WithTimeout(parentCtx, 30*time.Second)
+		defer verifyCancel()
+		if err := verifyAgentHealthyAndConnected(verifyCtx, m, upgradeStartedAt, 30*time.Second); err == nil {
+			if _, pruneErr := pruneAllCompletedUpgradeBackups(m, out); pruneErr != nil {
+				fmt.Fprintf(out, "Warning: failed to clean old upgrade backups: %v\n", pruneErr)
+			}
+		} else {
+			fmt.Fprintf(out, "Retaining upgrade backups until agent reconnects to panel (%v); deferred cleanup will run on next renewal tick.\n", err)
+		}
+	}
+	return true, nil
 }
 
 func applyPanelUpgradeLocked(m *hostops.Manifest, t *hostops.Trust, policy *hostops.Policy, version, agentPath, hostPath, helperPath string, pending *softwareUpgrade, pendingBackup string, out io.Writer) (result error) {

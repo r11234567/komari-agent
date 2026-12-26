@@ -50,9 +50,12 @@ func Observe(config *flags_pkg.Config, startupID string, mode reportv1.Privilege
 	if observation.PrivilegedStateFile == "" {
 		observation.PrivilegedStateFile = privileged.DefaultPath()
 	}
+	var loadedManifest *hostops.Manifest
 	if manifest, err := hostops.ReadManifest(config.ServiceManifestFile); err == nil {
+		loadedManifest = manifest
 		observation.ServiceName, observation.InitSystem = manifest.ServiceName, manifest.InitSystem
 	}
+	observation.PanelUpgrade = observePanelUpgradeReadiness(config, loadedManifest)
 	return observation
 }
 
