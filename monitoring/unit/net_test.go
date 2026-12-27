@@ -278,6 +278,34 @@ func TestShouldInclude(t *testing.T) {
 			excludeNics: nil,
 			expected:    true,
 		},
+		{
+			name:        "broadcom0 not falsely matched by br prefix",
+			nicName:     "broadcom0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:        "local0 not falsely matched by lo prefix",
+			nicName:     "local0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:        "br0 excluded by default",
+			nicName:     "br0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:        "explicit includeNics allows vmbr0",
+			nicName:     "vmbr0",
+			includeNics: map[string]struct{}{"vmbr0": {}},
+			excludeNics: nil,
+			expected:    true,
+		},
 	}
 
 	for _, tt := range tests {

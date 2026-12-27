@@ -556,3 +556,23 @@ func TestStreamNonceBootstrapDoesNotNegotiateProofFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestNonceStoreIsStale(t *testing.T) {
+	store := NewNonceStore()
+	origin := "https://panel.example"
+	if !store.IsStale(origin, time.Minute) {
+		t.Fatal("missing nonce should be stale")
+	}
+	store.Set(origin, "nonce-1")
+	if store.IsStale(origin, time.Minute) {
+		t.Fatal("freshly set nonce should not be stale")
+	}
+	store.mu.Lock()
+	entry := store.nonces[origin]
+	entry.updatedAt = time.Now().Add(-2 * time.Minute)
+	store.nonces[origin] = entry
+	store.mu.Unlock()
+	if !store.IsStale(origin, 90*time.Second) {
+		t.Fatal("aged nonce should be stale")
+	}
+}

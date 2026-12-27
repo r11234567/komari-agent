@@ -413,18 +413,34 @@ func nicPatterns(values []string) map[string]struct{} {
 	return result
 }
 
+func matchesVirtualPrefix(nicName, prefix string) bool {
+	if !strings.HasPrefix(nicName, prefix) {
+		return false
+	}
+	if len(nicName) == len(prefix) {
+		return true
+	}
+	next := nicName[len(prefix)]
+	return (next >= '0' && next <= '9') || next == '-' || next == '_' || next == '.'
+}
+
 func shouldInclude(nicName string, includeNics, excludeNics map[string]struct{}) bool {
-	// 默认排除回环接口
-	for loopbackName := range loopbackNames {
-		if strings.HasPrefix(nicName, loopbackName) {
-			return false
-		}
+	// 始终排除回环接口
+	if matchesVirtualPrefix(nicName, "lo") {
+		return false
 	}
 
-	// 如果定义了白名单，则只包括白名单中的接口（允许显式放行隧道网卡）
+	// 如果定义了白名单，则只包括白名单中的接口（允许显式放行隧道/网桥网卡）
 	for pattern := range includeNics {
 		if matched, _ := filepath.Match(pattern, nicName); matched {
 			return true
+		}
+	}
+
+	// 默认排除虚拟网桥/容器接口（按边界匹配，避免误杀 broadcom0/local0）
+	for loopbackName := range loopbackNames {
+		if matchesVirtualPrefix(nicName, loopbackName) {
+			return false
 		}
 	}
 

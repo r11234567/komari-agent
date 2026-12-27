@@ -183,3 +183,29 @@ func TestReauthRequiresEnrolledIdentity(t *testing.T) {
 		t.Fatal("expected error when AgentID is empty")
 	}
 }
+
+func TestPinLocalPanelKeyReportsMissingEnrollmentAndInvalidBase64(t *testing.T) {
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinLocalPanelKey(store, "AAAA"); err == nil || !strings.Contains(err.Error(), "no stored enrollment") {
+		t.Fatalf("expected missing enrollment error, got %v", err)
+	}
+	public, private, keyID, err := credentials.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(credentials.Identity{
+		Endpoint:   "https://panel.invalid",
+		AgentID:    "agent-1",
+		PublicKey:  public,
+		PrivateKey: private,
+		KeyID:      keyID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinLocalPanelKey(store, "!!!not-base64!!!"); err == nil || !strings.Contains(err.Error(), "invalid base64") {
+		t.Fatalf("expected invalid base64 error, got %v", err)
+	}
+}

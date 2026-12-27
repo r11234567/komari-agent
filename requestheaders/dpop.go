@@ -30,16 +30,21 @@ const (
 	fileTransferPath = "/api/clients/transfer/"
 )
 
+type cachedNonce struct {
+	value     string
+	updatedAt time.Time
+}
+
 // NonceStore caches server-provided DPoP-Nonce values per HTTP origin across
 // unary and streaming transports.
 type NonceStore struct {
 	mu     sync.RWMutex
-	nonces map[string]string
+	nonces map[string]cachedNonce
 }
 
 // NewNonceStore returns an empty origin-keyed DPoP-Nonce store.
 func NewNonceStore() *NonceStore {
-	return &NonceStore{nonces: make(map[string]string)}
+	return &NonceStore{nonces: make(map[string]cachedNonce)}
 }
 
 func (s *NonceStore) Get(origin string) string {
@@ -48,7 +53,21 @@ func (s *NonceStore) Get(origin string) string {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.nonces[origin]
+	return s.nonces[origin].value
+}
+
+// IsStale reports whether the cached nonce for origin is missing or older than maxAge.
+func (s *NonceStore) IsStale(origin string, maxAge time.Duration) bool {
+	if s == nil || origin == "" {
+		return true
+	}
+	s.mu.RLock()
+	entry, ok := s.nonces[origin]
+	s.mu.RUnlock()
+	if !ok || entry.value == "" || entry.updatedAt.IsZero() {
+		return true
+	}
+	return maxAge <= 0 || time.Since(entry.updatedAt) >= maxAge
 }
 
 func (s *NonceStore) Set(origin, nonce string) {
@@ -58,7 +77,7 @@ func (s *NonceStore) Set(origin, nonce string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.nonces == nil {
-		s.nonces = make(map[string]string)
+		s.nonces = make(map[string]cachedNonce)
 	}
 	if len(s.nonces) >= maxCachedNonces {
 		for k := range s.nonces {
@@ -66,7 +85,7 @@ func (s *NonceStore) Set(origin, nonce string) {
 			break
 		}
 	}
-	s.nonces[origin] = nonce
+	s.nonces[origin] = cachedNonce{value: nonce, updatedAt: time.Now()}
 }
 
 func validDPoPNonce(nonce string) bool {
@@ -367,7 +386,7 @@ func (d *DPoPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	isStream := req.Body != nil && req.Body != http.NoBody &&
 		((isFileTransfer && req.ContentLength != 0) || (req.ContentLength < 0 && req.GetBody == nil))
 	sentNonce := nonces.Get(origin)
-	if isStream && (isFileTransfer || (d.BootstrapNonce && sentNonce == "")) && identity.AgentID != "" {
+	if isStream && (isFileTransfer || (d.BootstrapNonce && (sentNonce == "" || nonces.IsStale(origin, 90*time.Second)))) && identity.AgentID != "" {
 		sentNonce, err = fetchStreamNonce(d.Base, req, identity.AgentID)
 		if err != nil {
 			_ = req.Body.Close()

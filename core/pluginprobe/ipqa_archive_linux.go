@@ -180,18 +180,18 @@ func listIPQAExport(root *os.Root, family uint32, limit int) ([]*pluginjobv1.Ipq
 		return nil, err
 	}
 	defer file.Close()
-	names, err := file.Readdirnames(pluginjob.MaxIPQAArchiveFiles + 1)
+	names, err := file.Readdirnames(pluginjob.MaxIPQAArchiveFiles*2 + 64)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if len(names) > limit {
-		return nil, errors.New("IPQA export contains too many archives")
-	}
-	entries := make([]*pluginjobv1.IpqaArchiveEntry, 0, len(names))
+	entries := make([]*pluginjobv1.IpqaArchiveEntry, 0, min(len(names), limit))
 	for _, name := range names {
 		key := &pluginjobv1.IpqaArchiveKey{IpFamily: family, Name: name}
 		if !pluginjob.ValidIPQAArchiveKey(key) {
 			continue
+		}
+		if len(entries) >= limit {
+			return nil, errors.New("IPQA export contains too many archives")
 		}
 		entry, err := loadIPQAEntry(root, key, pluginjob.MaxSnapshotBytes, false)
 		if errors.Is(err, os.ErrNotExist) {

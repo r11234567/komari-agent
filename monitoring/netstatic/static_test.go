@@ -242,3 +242,17 @@ func TestInvalidConfigPreservesTraffic(t *testing.T) {
 		})
 	}
 }
+
+func TestSampleOnceLockedPrunesVanishedNICs(t *testing.T) {
+	mu.Lock()
+	defer mu.Unlock()
+	prev := lastCounters
+	lastCounters = map[string]struct{ Tx, Rx uint64 }{
+		"veth-ephemeral-gone": {Tx: 100, Rx: 200},
+	}
+	defer func() { lastCounters = prev }()
+	sampleOnceLocked()
+	if _, exists := lastCounters["veth-ephemeral-gone"]; exists {
+		t.Fatal("expected vanished NIC to be pruned from lastCounters")
+	}
+}

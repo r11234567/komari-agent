@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -174,9 +175,13 @@ func retryAfterHint(err error) (time.Duration, bool) {
 	if raw == "" {
 		return 0, false
 	}
-	if seconds, convErr := strconv.Atoi(raw); convErr == nil {
+	if seconds, convErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); convErr == nil {
 		if seconds <= 0 {
 			return 0, false
+		}
+		const maxSeconds = int64(retryServerHintCap / time.Second)
+		if seconds >= maxSeconds {
+			return retryServerHintCap, true
 		}
 		return clampHint(time.Duration(seconds) * time.Second), true
 	}
