@@ -121,18 +121,7 @@ func prepareInterfaceIsolation(config ActionConfig, mode rescuev1.NetworkIsolati
 	return ActionResult{
 		Stdout: []byte(fmt.Sprintf("network_isolation=scheduled\ninterfaces=%s\n", strings.Join(interfaces, ","))),
 		AfterReport: func(ctx context.Context) error {
-			if err := waitForCommit(ctx); err != nil {
-				return err
-			}
-			state := isolationState{Mode: mode, Interfaces: interfaces, AppliedAt: time.Now().UTC()}
-			if err := saveIsolationState(config, state); err != nil {
-				return fmt.Errorf("save network isolation state: %w", err)
-			}
-			if err := applyNftScript(ctx, config, script); err != nil {
-				_ = os.Remove(isolationPath(config))
-				return err
-			}
-			return nil
+			return applyAndSaveIsolationState(ctx, config, script, isolationState{Mode: mode, Interfaces: interfaces})
 		},
 	}, nil
 }
@@ -149,20 +138,23 @@ func prepareControlPlaneIsolation(ctx context.Context, config ActionConfig) (Act
 	return ActionResult{
 		Stdout: []byte("network_isolation=control-plane-only-scheduled\n"),
 		AfterReport: func(ctx context.Context) error {
-			if err := waitForCommit(ctx); err != nil {
-				return err
-			}
-			state := isolationState{Mode: rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_CONTROL_PLANE_ONLY, AppliedAt: time.Now().UTC()}
-			if err := saveIsolationState(config, state); err != nil {
-				return fmt.Errorf("save network isolation state: %w", err)
-			}
-			if err := applyNftScript(ctx, config, script); err != nil {
-				_ = os.Remove(isolationPath(config))
-				return err
-			}
-			return nil
+			return applyAndSaveIsolationState(ctx, config, script, isolationState{Mode: rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_CONTROL_PLANE_ONLY})
 		},
 	}, nil
+}
+
+func applyAndSaveIsolationState(ctx context.Context, config ActionConfig, script string, state isolationState) error {
+	if err := waitForCommit(ctx); err != nil {
+		return err
+	}
+	if err := applyNftScript(ctx, config, script); err != nil {
+		return err
+	}
+	state.AppliedAt = time.Now().UTC()
+	if err := saveIsolationState(config, state); err != nil {
+		return fmt.Errorf("save network isolation state: %w", err)
+	}
+	return nil
 }
 
 func restoreNetwork(ctx context.Context, config ActionConfig) (ActionResult, error) {
