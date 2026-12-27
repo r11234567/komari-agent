@@ -168,6 +168,8 @@ func prepareIPQAArchive(root *os.Root, request *pluginjobv1.IpqaArchiveRequest) 
 	return input, nil
 }
 
+const maxIPQAExportDirEntries = pluginjob.MaxIPQAArchiveFiles*2 + 64
+
 func listIPQAExport(root *os.Root, family uint32, limit int) ([]*pluginjobv1.IpqaArchiveEntry, error) {
 	dir := fmt.Sprintf("v%d", family)
 	if err := hostops.TrustedPath(filepath.Join(root.Name(), dir)); errors.Is(err, os.ErrNotExist) {
@@ -180,9 +182,12 @@ func listIPQAExport(root *os.Root, family uint32, limit int) ([]*pluginjobv1.Ipq
 		return nil, err
 	}
 	defer file.Close()
-	names, err := file.Readdirnames(pluginjob.MaxIPQAArchiveFiles*2 + 64)
+	names, err := file.Readdirnames(maxIPQAExportDirEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
+	}
+	if len(names) > maxIPQAExportDirEntries {
+		return nil, errors.New("IPQA export directory contains too many entries")
 	}
 	entries := make([]*pluginjobv1.IpqaArchiveEntry, 0, min(len(names), limit))
 	for _, name := range names {
