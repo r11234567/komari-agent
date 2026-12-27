@@ -105,3 +105,95 @@ exit 0
 		t.Fatalf("expected atomic flush prefix %q, got:\n%s", wantPrefix, applied)
 	}
 }
+
+func TestApplyAndSaveIsolationStatePreservesExistingStateOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "rescue-isolation.json")
+	cfg := ActionConfig{IsolationStatePath: statePath}
+	initial := isolationState{
+		Mode:       rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_PUBLIC_INTERFACES,
+		Interfaces: []string{"eth0"},
+		AppliedAt:  time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
+	}
+	if err := saveIsolationState(cfg, initial); err != nil {
+		t.Fatalf("save initial state: %v", err)
+	}
+
+	fakeNft := filepath.Join(dir, "nft")
+	body := `#!/bin/sh
+if [ "$1" = "-c" ]; then
+  exit 0
+fi
+echo "simulated nft apply failure" >&2
+exit 1
+`
+	if err := os.WriteFile(fakeNft, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	next := isolationState{
+		Mode: rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_CONTROL_PLANE_ONLY,
+	}
+	rules := controlPlaneIsolationRules([]net.IP{net.ParseIP("203.0.113.10")}, 443)
+	if err := applyAndSaveIsolationState(context.Background(), cfg, rules, next); err == nil {
+		t.Fatal("expected applyAndSaveIsolationState to return error when nft apply fails")
+	}
+	mode, ifaces := networkIsolationStatus(cfg)
+	if mode != initial.Mode || len(ifaces) != 1 || ifaces[0] != "eth0" {
+		t.Fatalf("existing state mutated on failure: got mode=%v ifaces=%v, want mode=%v ifaces=%v", mode, ifaces, initial.Mode, initial.Interfaces)
+	}
+}
+
+func TestApplyAndSaveIsolationStateUpdatesOnlyAfterNftSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "rescue-isolation.json")
+	observedPath := filepath.Join(dir, "observed-state.json")
+	cfg := ActionConfig{IsolationStatePath: statePath}
+	initial := isolationState{
+		Mode:       rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_PUBLIC_INTERFACES,
+		Interfaces: []string{"eth0"},
+		AppliedAt:  time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
+	}
+	if err := saveIsolationState(cfg, initial); err != nil {
+		t.Fatalf("save initial state: %v", err)
+	}
+
+	fakeNft := filepath.Join(dir, "nft")
+	body := `#!/bin/sh
+if [ "$1" = "-f" ]; then
+  cat "` + statePath + `" > "` + observedPath + `"
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeNft, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	next := isolationState{
+		Mode: rescuev1.NetworkIsolationMode_NETWORK_ISOLATION_MODE_CONTROL_PLANE_ONLY,
+	}
+	rules := controlPlaneIsolationRules([]net.IP{net.ParseIP("203.0.113.10")}, 443)
+	if err := applyAndSaveIsolationState(context.Background(), cfg, rules, next); err != nil {
+		t.Fatalf("applyAndSaveIsolationState: %v", err)
+	}
+
+	// Verify state file was still the old state when nft -f ran.
+	observedRaw, err := os.ReadFile(observedPath)
+	if err != nil {
+		t.Fatalf("read observed state: %v", err)
+	}
+	var observed isolationState
+	if err := json.Unmarshal(observedRaw, &observed); err != nil {
+		t.Fatalf("unmarshal observed state: %v", err)
+	}
+	if observed.Mode != initial.Mode {
+		t.Fatalf("state updated before nft -f ran: got %v, want %v", observed.Mode, initial.Mode)
+	}
+
+	mode, ifaces := networkIsolationStatus(cfg)
+	if mode != next.Mode || len(ifaces) != 0 {
+		t.Fatalf("state not updated after nft success: got mode=%v ifaces=%v, want mode=%v", mode, ifaces, next.Mode)
+	}
+}
