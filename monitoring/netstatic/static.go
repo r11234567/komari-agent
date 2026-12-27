@@ -225,12 +225,14 @@ func sampleOnceLocked() {
 		return
 	}
 	ts := nowUnix()
+	seen := make(map[string]struct{}, len(ios))
 	for _, io := range ios {
 		name := io.Name
 		// 仅监控指定网卡（当配置了 Nics 时）
 		if !isNicAllowed(name) {
 			continue
 		}
+		seen[name] = struct{}{}
 		curTx := io.BytesSent
 		curRx := io.BytesRecv
 		prev, ok := lastCounters[name]
@@ -245,6 +247,11 @@ func sampleOnceLocked() {
 			}
 		}
 		lastCounters[name] = struct{ Tx, Rx uint64 }{Tx: curTx, Rx: curRx}
+	}
+	for name := range lastCounters {
+		if _, ok := seen[name]; !ok {
+			delete(lastCounters, name)
+		}
 	}
 }
 

@@ -411,9 +411,15 @@ session. Root-managed installations also use a separate local host trust policy.
 }
 
 func pinLocalPanelKey(store *credentials.Store, value string) (credentials.PinnedKey, error) {
-	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(value))
 	identity, ok := store.Identity()
-	if err != nil || !ok || signatures.PublicAlgorithm(raw) != identity.Algorithm() {
+	if !ok {
+		return credentials.PinnedKey{}, errors.New("no stored enrollment found; run komari-agent login first")
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(value))
+	if err != nil {
+		return credentials.PinnedKey{}, errors.New("invalid base64 --public-key")
+	}
+	if signatures.PublicAlgorithm(raw) != identity.Algorithm() {
 		return credentials.PinnedKey{}, errors.New("--public-key must match the signing algorithm of the stored enrollment")
 	}
 	digest := sha256.Sum256(raw)

@@ -246,7 +246,9 @@ func buildPluginJobGrants(pluginID, digest string, keys []pluginjob.TaskKey) ([]
 	grants := make([]pluginprobe.Grant, 0, len(keys))
 	for _, key := range keys {
 		var id [16]byte
-		rand.Read(id[:])
+		if _, err := rand.Read(id[:]); err != nil {
+			return nil, fmt.Errorf("generate plugin grant id: %w", err)
+		}
 		grant := pluginprobe.Grant{PluginID: pluginID, SHA256: digest, TaskName: key.Name, TaskVersion: key.Version, ID: hex.EncodeToString(id[:])}
 		if err := pluginprobe.ValidateGrant(grant); err != nil {
 			return nil, err

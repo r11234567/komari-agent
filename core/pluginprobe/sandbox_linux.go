@@ -799,6 +799,8 @@ func dropSandboxPrivilegesFromFD(fd uintptr) error {
 	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, seccompSetModeFilter, seccompFilterFlagTsync, uintptr(unsafe.Pointer(&fprog))); errno != 0 {
 		return fmt.Errorf("install TSYNC seccomp filter: %w", errno)
 	}
+	runtime.KeepAlive(program)
+	runtime.KeepAlive(&fprog)
 	if nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err != nil || nnp != 1 {
 		return errors.New("sandbox NO_NEW_PRIVS verification failed")
 	}

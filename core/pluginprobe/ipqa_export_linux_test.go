@@ -70,3 +70,34 @@ func TestIPQAExportPublishesBoundedFilesAndRejectsLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestListIPQAExportIgnoresTempFilesWhenCountingLimit(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("KOMARI_TEST_TRUSTED_TEMP") != "1" {
+		t.Skip("requires root and KOMARI_TEST_TRUSTED_TEMP=1 for hostops.TrustedPath")
+	}
+	dir := t.TempDir()
+	v4 := filepath.Join(dir, "v4")
+	if err := os.Mkdir(v4, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v4, "2026-12-05_080500.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(v4, "tmp-"+string(rune('a'+i))+".tmp"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	entries, err := listIPQAExport(root, 4, 2)
+	if err != nil {
+		t.Fatalf("listIPQAExport failed due to temp files: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("got %d entries, want 1", len(entries))
+	}
+}

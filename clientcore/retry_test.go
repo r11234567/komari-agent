@@ -274,3 +274,16 @@ func TestUnsupportedIsNotTransient(t *testing.T) {
 		t.Fatal("CodeNotFound must not be treated as permanently unsupported")
 	}
 }
+
+func TestRetryAfterHintPreventsInt64Overflow(t *testing.T) {
+	huge := connectErrorWithHeader(connect.CodeResourceExhausted, http.Header{"Retry-After": {"9223372036854775807"}})
+	delay, ok := retryAfterHint(huge)
+	if !ok || delay != retryServerHintCap {
+		t.Fatalf("huge Retry-After = (%v, %t), want (%v, true)", delay, ok, retryServerHintCap)
+	}
+	overflow := connectErrorWithHeader(connect.CodeResourceExhausted, http.Header{"Retry-After": {"9999999999"}})
+	delay, ok = retryAfterHint(overflow)
+	if !ok || delay != retryServerHintCap {
+		t.Fatalf("overflow Retry-After = (%v, %t), want (%v, true)", delay, ok, retryServerHintCap)
+	}
+}
