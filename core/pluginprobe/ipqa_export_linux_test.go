@@ -2,8 +2,10 @@ package pluginprobe
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/r11234567/komari-proto/pluginjob"
@@ -99,5 +101,32 @@ func TestListIPQAExportIgnoresTempFilesWhenCountingLimit(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Fatalf("got %d entries, want 1", len(entries))
+	}
+}
+
+func TestListIPQAExportErrorsOnDirectoryEntryOverflow(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("KOMARI_TEST_TRUSTED_TEMP") != "1" {
+		t.Skip("requires root and KOMARI_TEST_TRUSTED_TEMP=1 for hostops.TrustedPath")
+	}
+	dir := t.TempDir()
+	v4 := filepath.Join(dir, "v4")
+	if err := os.Mkdir(v4, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxIPQAExportDirEntries; i++ {
+		if err := os.WriteFile(filepath.Join(v4, fmt.Sprintf("tmp-%04d.tmp", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(v4, "2026-12-05_080500.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err := listIPQAExport(root, 4, pluginjob.MaxIPQAArchiveFiles); err == nil || !strings.Contains(err.Error(), "too many entries") {
+		t.Fatalf("expected directory overflow error, got %v", err)
 	}
 }
