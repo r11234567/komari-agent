@@ -23,8 +23,9 @@ var cgroupMkdirLE []byte
 var cgroupMkdirBE []byte
 
 type cgroupTracer struct {
-	col *ebpf.Collection
-	tp  link.Link
+	col      *ebpf.Collection
+	tp       link.Link
+	lookupFn func(id uint64, root string) (string, bool)
 }
 
 // validateCgroupMkdirFormat verifies the kernel tracepoint field layout before
@@ -100,7 +101,13 @@ func openCgroupTracer() (*cgroupTracer, error) {
 }
 
 func (ct *cgroupTracer) lookup(id uint64, root string) (string, bool) {
-	if ct == nil || ct.col == nil || id == 0 {
+	if ct == nil || id == 0 {
+		return "", false
+	}
+	if ct.lookupFn != nil {
+		return ct.lookupFn(id, root)
+	}
+	if ct.col == nil {
 		return "", false
 	}
 	m := ct.col.Maps["cgroup_paths"]

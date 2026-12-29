@@ -322,3 +322,64 @@ func TestShouldWatchCgroupDirDeepHierarchy(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveTracedNameCachesAndAvoidsIncompleteExchange(t *testing.T) {
+	now := time.Now()
+	lookups := 0
+	w := &workloadsCollector{
+		root: "/sys/fs/cgroup",
+		cgroupTrace: &cgroupTracer{
+			lookupFn: func(id uint64, _ string) (string, bool) {
+				lookups++
+				if id == 777 {
+					return "komari-trust-renew-komari-agent.service", true
+				}
+				return "", false
+			},
+		},
+		names: make(map[uint64]string),
+		seen:  make(map[uint64]time.Time),
+	}
+	if got := w.resolveTracedName(777, now); got != "komari-trust-renew-komari-agent.service" {
+		t.Fatalf("resolveTracedName(777) = %q", got)
+	}
+	if w.names[777] != "komari-trust-renew-komari-agent.service" || !w.seen[777].Equal(now) {
+		t.Fatalf("expected traced label to be cached in w.names and w.seen, got names=%q seen=%v", w.names[777], w.seen[777])
+	}
+	// Cached hit must not re-query cgroupTrace.
+	if got := w.groupName(777); got != "komari-trust-renew-komari-agent.service" {
+		t.Fatalf("groupName(777) = %q", got)
+	}
+	if lookups != 1 {
+		t.Fatalf("expected 1 cgroupTrace lookup after caching, got %d", lookups)
+	}
+	// Root cgroup (id=1) resolves to "root-cgroup", never unknownCgroupLabel.
+	if got := w.groupName(1); got != "root-cgroup" || got == unknownCgroupLabel {
+		t.Fatalf("groupName(1) = %q, want root-cgroup", got)
+	}
+	// Unresolved ID still resolves to unknownCgroupLabel.
+	if got := w.groupName(999); got != unknownCgroupLabel {
+		t.Fatalf("groupName(999) = %q, want %q", got, unknownCgroupLabel)
+	}
+	// Cache pruning respects maxCachedCgroups when inserting traced entries.
+	w2 := &workloadsCollector{
+		root: "/sys/fs/cgroup",
+		cgroupTrace: &cgroupTracer{
+			lookupFn: func(id uint64, _ string) (string, bool) {
+				return fmt.Sprintf("ephemeral-%d.service", id), true
+			},
+		},
+		names: make(map[uint64]string),
+		seen:  make(map[uint64]time.Time),
+	}
+	for i := 0; i < maxCachedCgroups+5; i++ {
+		w2.names[uint64(1000+i)] = fmt.Sprintf("old-%d.service", i)
+		w2.seen[uint64(1000+i)] = now.Add(-time.Duration(i+1) * time.Second)
+	}
+	if got := w2.resolveTracedName(424242, now); got != "ephemeral-424242.service" {
+		t.Fatalf("resolveTracedName overflow case got %q", got)
+	}
+	if len(w2.names) > maxCachedCgroups {
+		t.Fatalf("cache exceeded maxCachedCgroups: %d > %d", len(w2.names), maxCachedCgroups)
+	}
+}

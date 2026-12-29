@@ -240,14 +240,32 @@ func (w *workloadsCollector) Close() {
 
 var unsafeWorkloadName = regexp.MustCompile(`[^a-zA-Z0-9_.@:-]`)
 
-func (w *workloadsCollector) groupName(id uint64) string {
+func (w *workloadsCollector) resolveTracedName(id uint64, now time.Time) string {
 	if label := w.names[id]; label != "" {
 		return label
 	}
 	if w.cgroupTrace != nil {
-		if label, ok := w.cgroupTrace.lookup(id, w.root); ok {
+		if label, ok := w.cgroupTrace.lookup(id, w.root); ok && label != "" {
+			if w.names == nil {
+				w.names = make(map[uint64]string)
+			}
+			if w.seen == nil {
+				w.seen = make(map[uint64]time.Time)
+			}
+			w.names[id] = label
+			w.seen[id] = now
+			if len(w.names) > maxCachedCgroups {
+				w.pruneCachedNames(now, map[uint64]bool{id: true})
+			}
 			return label
 		}
+	}
+	return ""
+}
+
+func (w *workloadsCollector) groupName(id uint64) string {
+	if label := w.resolveTracedName(id, time.Now()); label != "" {
+		return label
 	}
 	if id == 1 {
 		return "root-cgroup"
@@ -438,19 +456,7 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, 
 		}
 		groups[key.Group] = groups[key.Group].add(counts)
 		wanted[key.Group] = true
-		if w.names[key.Group] == "" && w.cgroupTrace != nil {
-			if label, ok := w.cgroupTrace.lookup(key.Group, w.root); ok {
-				if w.names == nil {
-					w.names = make(map[uint64]string)
-				}
-				if w.seen == nil {
-					w.seen = make(map[uint64]time.Time)
-				}
-				w.names[key.Group] = label
-				w.seen[key.Group] = now
-			}
-		}
-		missing = missing || w.names[key.Group] == ""
+		missing = missing || w.resolveTracedName(key.Group, now) == ""
 	}
 	elapsed := now.Sub(w.refreshed)
 	if w.refreshed.IsZero() || elapsed >= time.Minute || ((missing || overflow) && elapsed >= 10*time.Second) {
