@@ -123,11 +123,12 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 	}
 	var edges []observedEdge
 	wanted := make(map[uint64]bool)
+	now := time.Now()
 	add := func(from, to uint64, kind string, n uint64) {
 		if from != to && n > 0 {
 			edges = append(edges, observedEdge{from, to, kind, n})
 			for _, id := range []uint64{from, to} {
-				if w.names[id] == "" && len(wanted) < 4096 {
+				if w.resolveTracedName(id, now) == "" && len(wanted) < 4096 {
 					wanted[id] = true
 				}
 			}
@@ -189,10 +190,9 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 		}
 	}
 	if len(wanted) > 0 {
-		now := time.Now()
 		overflow := w.drainObserved(now)
 		for id := range wanted {
-			if w.names[id] != "" {
+			if w.resolveTracedName(id, now) != "" {
 				delete(wanted, id)
 			}
 		}
@@ -211,7 +211,7 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 		} else if a == unknownCgroupLabel {
 			s.Other += edge.n
 		}
-		if w.names[edge.from] == "" || w.names[edge.to] == "" {
+		if a == unknownCgroupLabel || b == unknownCgroupLabel {
 			s.System.Incomplete = true
 		}
 	}
