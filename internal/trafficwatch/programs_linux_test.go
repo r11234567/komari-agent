@@ -2,6 +2,7 @@ package trafficwatch
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net"
 	"os"
@@ -155,5 +156,41 @@ func TestBoundSocketPrograms(t *testing.T) {
 func TestSameSecondCreatorAndPIDReuse(t *testing.T) {
 	if !priorProcessTick(101, 1_025_000_000, 100) || priorProcessTick(102, 1_025_000_000, 100) || priorProcessTick(103, 1_025_000_000, 100) || priorProcessTick(0, 1, 0) {
 		t.Fatal("creator start time proof")
+	}
+}
+
+func TestProgramSummaryLimitReservesUnknownSlots(t *testing.T) {
+	s := programSummary{State: "healthy"}
+	var wantTotal uint64
+	for i := 0; i < 20; i++ {
+		tx := uint64(1000 + i)
+		wantTotal += tx
+		s.Rows = append(s.Rows, programRow{"root-cgroup", fmt.Sprintf("rootproc%02d", i), Traffic{TX: tx}})
+	}
+	for i := 0; i < 4; i++ {
+		tx := uint64(10 + i)
+		wantTotal += tx
+		s.Rows = append(s.Rows, programRow{unknownCgroupLabel, fmt.Sprintf("unk%d", i), Traffic{TX: tx}})
+	}
+	s.limit()
+	if len(s.Rows) != 16 {
+		t.Fatalf("len(s.Rows) = %d, want 16", len(s.Rows))
+	}
+	unknownCount := 0
+	rootCount := 0
+	gotTotal := s.Other.TX
+	for _, r := range s.Rows {
+		gotTotal += r.Bytes.TX
+		if r.Workload == unknownCgroupLabel {
+			unknownCount++
+		} else if r.Workload == "root-cgroup" {
+			rootCount++
+		}
+	}
+	if unknownCount != 4 || rootCount != 12 {
+		t.Fatalf("got unknown=%d root=%d, want unknown=4 root=12", unknownCount, rootCount)
+	}
+	if gotTotal != wantTotal {
+		t.Fatalf("total bytes mismatch: got %d, want %d", gotTotal, wantTotal)
 	}
 }
