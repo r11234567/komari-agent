@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -378,9 +379,55 @@ func compareSemver(a, b string) (int, error) {
 	return 0, nil
 }
 
+func parseSnapshotTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < len("Snapshot-0000000000") || !strings.HasPrefix(strings.ToLower(s), "snapshot-") {
+		return time.Time{}, false
+	}
+	digits := s[len("Snapshot-"):]
+	var layout string
+	switch len(digits) {
+	case 10:
+		layout = "0601021504"
+	case 12:
+		layout = "200601021504"
+	case 14:
+		layout = "20060102150405"
+	default:
+		return time.Time{}, false
+	}
+	parsed, err := time.ParseInLocation(layout, digits, time.UTC)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parsed.UTC(), true
+}
+
+func currentReleaseBuildTime() time.Time {
+	if raw := strings.TrimSpace(ReleaseBuildTime); raw != "" {
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed.UTC()
+		}
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.time" {
+				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(setting.Value)); err == nil {
+					return parsed.UTC()
+				}
+			}
+		}
+	}
+	return time.Time{}
+}
+
 // checkPanelUpgradePolicy enforces nonce/issued_at replay protection and
 // monotonic semver upgrades unless allowDowngrade is explicitly set.
 func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, applied *appliedUpgradeRecord, allowDowngrade bool) (bool, error) {
+	return checkPanelUpgradePolicyWithBuildTime(intent, currentVersion, currentReleaseBuildTime(), applied, allowDowngrade)
+}
+
+func checkPanelUpgradePolicyWithBuildTime(intent PanelUpgradeIntent, currentVersion string, currentBuildTime time.Time, applied *appliedUpgradeRecord, allowDowngrade bool) (bool, error) {
 	effectiveCurrent := strings.TrimSpace(currentVersion)
 	if effectiveCurrent == "" && applied != nil {
 		effectiveCurrent = strings.TrimSpace(applied.Version)
@@ -425,6 +472,15 @@ func checkPanelUpgradePolicy(intent PanelUpgradeIntent, currentVersion string, a
 				_, currentErr := parseSemver(effectiveCurrent)
 				if targetErr == nil && currentErr != nil {
 					// Proceed to applied.Version deduplication check below.
+				} else if targetIsSnap && currentErr == nil {
+					if targetSnapTime, ok := parseSnapshotTime(intent.TargetVersion); ok && !currentBuildTime.IsZero() {
+						if !targetSnapTime.After(currentBuildTime) && !allowDowngrade {
+							return false, fmt.Errorf("refusing to downgrade from %s (built %s) to older snapshot %s without --allow-downgrade", effectiveCurrent, currentBuildTime.UTC().Format(time.RFC3339), intent.TargetVersion)
+						}
+						// Newer snapshot (or explicit --allow-downgrade) proceeds to applied.Version check.
+					} else if !allowDowngrade {
+						return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
+					}
 				} else if !allowDowngrade {
 					return false, fmt.Errorf("cannot verify monotonic upgrade from %q to %q: %w (pass --allow-downgrade to override)", effectiveCurrent, intent.TargetVersion, err)
 				}
