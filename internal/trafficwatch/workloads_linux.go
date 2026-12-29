@@ -34,6 +34,7 @@ type workloadsCollector struct {
 	collection          *ebpf.Collection
 	links               []link.Link
 	root                string
+	cgroupTrace         *cgroupTracer
 	watcher             *cgroupWatcher
 	names               map[uint64]string
 	seen                map[uint64]time.Time
@@ -101,6 +102,10 @@ func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool)
 	if err := w.setAddresses(addresses); err != nil {
 		w.Close()
 		return nil, err
+	}
+	w.cgroupTrace, err = openCgroupTracer()
+	if err != nil {
+		log.Printf("Optional eBPF cgroup_mkdir tracer unavailable: %v", err)
 	}
 	w.watcher, err = startCgroupWatcher(w.root)
 	if err != nil {
@@ -219,6 +224,7 @@ func (w *workloadsCollector) setAddresses(addresses []netip.Addr) error {
 }
 
 func (w *workloadsCollector) Close() {
+	w.cgroupTrace.Close()
 	w.watcher.Close()
 	w.programs.Close()
 	w.tcpEdges.Close()
@@ -237,6 +243,11 @@ var unsafeWorkloadName = regexp.MustCompile(`[^a-zA-Z0-9_.@:-]`)
 func (w *workloadsCollector) groupName(id uint64) string {
 	if label := w.names[id]; label != "" {
 		return label
+	}
+	if w.cgroupTrace != nil {
+		if label, ok := w.cgroupTrace.lookup(id, w.root); ok {
+			return label
+		}
 	}
 	if id == 1 {
 		return "root-cgroup"
@@ -427,6 +438,18 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, 
 		}
 		groups[key.Group] = groups[key.Group].add(counts)
 		wanted[key.Group] = true
+		if w.names[key.Group] == "" && w.cgroupTrace != nil {
+			if label, ok := w.cgroupTrace.lookup(key.Group, w.root); ok {
+				if w.names == nil {
+					w.names = make(map[uint64]string)
+				}
+				if w.seen == nil {
+					w.seen = make(map[uint64]time.Time)
+				}
+				w.names[key.Group] = label
+				w.seen[key.Group] = now
+			}
+		}
 		missing = missing || w.names[key.Group] == ""
 	}
 	elapsed := now.Sub(w.refreshed)

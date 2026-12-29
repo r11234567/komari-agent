@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,8 +20,39 @@ const (
 	unknownCgroupLabel = "cgroup-unknown"
 	maxCachedCgroups   = 4096
 	cachedCgroupTTL    = 10 * time.Minute
-	maxCgroupWatches   = 256
+	maxCgroupWatches   = 1024
 )
+
+var (
+	userSliceRe        = regexp.MustCompile(`^user-(\d+)\.slice$`)
+	sessionScopeRe     = regexp.MustCompile(`^session-\d+\.scope$`)
+	systemdRunScopeRe  = regexp.MustCompile(`^run-(?:r[0-9a-f]+|p\d+-i\d+)\.scope$`)
+	connTemplateUnitRe = regexp.MustCompile(`^([a-zA-Z0-9_.-]+)@\d+-[^/]+\.service$`)
+)
+
+func normalizeDynamicLabel(label string, parts []string) string {
+	if sessionScopeRe.MatchString(label) {
+		for _, part := range parts {
+			if m := userSliceRe.FindStringSubmatch(part); len(m) == 2 {
+				return "user-" + m[1] + ":sessions"
+			}
+		}
+		return "session-user.scope"
+	}
+	if systemdRunScopeRe.MatchString(label) {
+		return "systemd-run.scope"
+	}
+	if strings.HasPrefix(label, "sshd@") && strings.HasSuffix(label, ".service") {
+		return "sshd@.service"
+	}
+	if strings.HasPrefix(label, "systemd-coredump@") && strings.HasSuffix(label, ".service") {
+		return "systemd-coredump@.service"
+	}
+	if m := connTemplateUnitRe.FindStringSubmatch(label); len(m) == 2 && m[1] != "user" {
+		return m[1] + "@.service"
+	}
+	return label
+}
 
 type observedCgroup struct {
 	label string
@@ -56,6 +88,7 @@ func workloadLabel(root, path string, _ uint64) string {
 			return unknownCgroupLabel
 		}
 	}
+	label = normalizeDynamicLabel(label, parts)
 	label = unsafeWorkloadName.ReplaceAllString(label, "_")
 	if label == "" {
 		return unknownCgroupLabel
@@ -76,7 +109,7 @@ func shouldWatchCgroupDir(root, dir string) bool {
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	depth := len(parts)
-	if depth > 3 {
+	if depth > 6 {
 		return false
 	}
 	base := parts[depth-1]

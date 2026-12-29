@@ -76,7 +76,12 @@ func openPrograms(w *workloadsCollector) (*programCollector, error) {
 }
 
 func ambiguousWorkload(s string) bool {
-	return s == "root-cgroup" || strings.HasPrefix(s, "cgroup-") || strings.HasPrefix(s, "session-") || strings.HasSuffix(s, ".slice")
+	return s == "root-cgroup" ||
+		strings.HasPrefix(s, "cgroup-") ||
+		strings.HasPrefix(s, "session-") ||
+		strings.HasSuffix(s, ":sessions") ||
+		s == "systemd-run.scope" ||
+		strings.HasSuffix(s, ".slice")
 }
 
 // AT_CLKTCK is the kernel ABI used by /proc/PID/stat, including on 32-bit hosts.
@@ -233,8 +238,14 @@ func programCoverageMatches(parents, counted map[string]Traffic) bool {
 	}
 	return true
 }
+
+const (
+	maxProgramRows        = 16
+	unknownProgramReserve = 6
+)
+
 func (s *programSummary) limit() {
-	slices.SortFunc(s.Rows, func(a, b programRow) int {
+	compareRows := func(a, b programRow) int {
 		aa, bb := a.Bytes.RX+a.Bytes.TX, b.Bytes.RX+b.Bytes.TX
 		if aa > bb {
 			return -1
@@ -246,13 +257,46 @@ func (s *programSummary) limit() {
 			return strings.Compare(a.Workload, b.Workload)
 		}
 		return strings.Compare(a.Comm, b.Comm)
-	})
-	if len(s.Rows) > 16 {
-		for _, v := range s.Rows[16:] {
-			s.Other = s.Other.add(v.Bytes)
-		}
-		s.Rows = s.Rows[:16]
 	}
+	slices.SortFunc(s.Rows, compareRows)
+	if len(s.Rows) <= maxProgramRows {
+		return
+	}
+	picked := make([]bool, len(s.Rows))
+	kept := make([]programRow, 0, maxProgramRows)
+	unknownPicked := 0
+	for i, r := range s.Rows {
+		if r.Workload == unknownCgroupLabel && unknownPicked < unknownProgramReserve {
+			picked[i] = true
+			kept = append(kept, r)
+			unknownPicked++
+		}
+	}
+	for i, r := range s.Rows {
+		if len(kept) >= maxProgramRows {
+			break
+		}
+		if !picked[i] && r.Workload != unknownCgroupLabel {
+			picked[i] = true
+			kept = append(kept, r)
+		}
+	}
+	for i, r := range s.Rows {
+		if len(kept) >= maxProgramRows {
+			break
+		}
+		if !picked[i] {
+			picked[i] = true
+			kept = append(kept, r)
+		}
+	}
+	for i, r := range s.Rows {
+		if !picked[i] {
+			s.Other = s.Other.add(r.Bytes)
+		}
+	}
+	slices.SortFunc(kept, compareRows)
+	s.Rows = kept
 }
 func (s *programSummary) merge(v programSummary) {
 	if s.State == "" {

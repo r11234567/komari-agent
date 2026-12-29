@@ -1,13 +1,17 @@
 package trafficwatch
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 )
 
 func waitForObserved(t *testing.T, w *workloadsCollector, ino uint64, want string) {
@@ -103,15 +107,15 @@ func TestCgroupWatcherNestedSliceRace(t *testing.T) {
 	if err := syscall.Stat(childScope, &st); err != nil {
 		t.Fatal(err)
 	}
-	waitForObserved(t, w, st.Ino, "session-42.scope")
+	waitForObserved(t, w, st.Ino, "user-1000:sessions")
 	if err := os.Remove(childScope); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.refreshNames(time.Now(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.groupName(st.Ino); got != "session-42.scope" {
-		t.Fatalf("nested scope inode %d resolved to %q, want session-42.scope", st.Ino, got)
+	if got := w.groupName(st.Ino); got != "user-1000:sessions" {
+		t.Fatalf("nested scope inode %d resolved to %q, want user-1000:sessions", st.Ino, got)
 	}
 }
 
@@ -144,7 +148,7 @@ func TestWorkloadLabelStability(t *testing.T) {
 	}{
 		{root, "root-cgroup"},
 		{filepath.Join(root, "system.slice", "komari-trust-renew-komari-agent.service"), "komari-trust-renew-komari-agent.service"},
-		{filepath.Join(root, "user.slice", "user-1000.slice", "session-9.scope"), "session-9.scope"},
+		{filepath.Join(root, "user.slice", "user-1000.slice", "session-9.scope"), "user-1000:sessions"},
 		{filepath.Join(root, "system.slice"), "system.slice"},
 		{filepath.Join(root, "system.slice", "docker", dockerID), "docker-" + dockerID + ".scope"},
 		{filepath.Join(root, "custom-pool"), "cgroup-custom-pool"},
@@ -231,5 +235,90 @@ func TestCgroupWatcherCloseIdempotent(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cgroupWatcher.Close hung")
+	}
+}
+
+func TestCgroupMkdirSpecLoads(t *testing.T) {
+	for name, raw := range map[string][]byte{"bpfel": cgroupMkdirLE, "bpfeb": cgroupMkdirBE} {
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s spec failed to load: %v", name, err)
+		}
+		if spec.Programs["trace_cgroup_mkdir"] == nil {
+			t.Fatalf("%s missing trace_cgroup_mkdir program", name)
+		}
+		if spec.Maps["cgroup_paths"] == nil {
+			t.Fatalf("%s missing cgroup_paths map", name)
+		}
+	}
+}
+
+func TestValidateCgroupMkdirFormat(t *testing.T) {
+	valid := `name: cgroup_mkdir
+ID: 234
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:int root;	offset:8;	size:4;	signed:1;
+	field:int level;	offset:12;	size:4;	signed:1;
+	field:u64 id;	offset:16;	size:8;	signed:0;
+	field:__data_loc char[] path;	offset:24;	size:4;	signed:1;
+`
+	if err := validateCgroupMkdirFormat(valid); err != nil {
+		t.Fatalf("expected valid format to pass: %v", err)
+	}
+	shifted := strings.ReplaceAll(valid, "offset:24;", "offset:28;")
+	if err := validateCgroupMkdirFormat(shifted); err == nil {
+		t.Fatal("expected shifted path offset to fail")
+	}
+	if err := validateCgroupMkdirFormat("format:\n"); err == nil {
+		t.Fatal("expected empty format to fail")
+	}
+}
+
+func TestWorkloadLabelNormalization(t *testing.T) {
+	panelRe := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,95}$`)
+	root := "/sys/fs/cgroup"
+	cases := []struct {
+		path string
+		want string
+	}{
+		{filepath.Join(root, "user.slice", "user-1000.slice", "session-12.scope"), "user-1000:sessions"},
+		{filepath.Join(root, "session-42.scope"), "session-user.scope"},
+		{filepath.Join(root, "system.slice", "run-r12ab34cd.scope"), "systemd-run.scope"},
+		{filepath.Join(root, "system.slice", "run-p123-i456.scope"), "systemd-run.scope"},
+		{filepath.Join(root, "system.slice", "sshd@12-1.2.3.4:22-5.6.7.8:1234.service"), "sshd@.service"},
+		{filepath.Join(root, "system.slice", "systemd-coredump@0-123-0.service"), "systemd-coredump@.service"},
+		{filepath.Join(root, "system.slice", "dropbear@42-1.2.3.4:22.service"), "dropbear@.service"},
+		{filepath.Join(root, "system.slice", "xray@hk.service"), "xray@hk.service"},
+		{filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service"), "user@1000.service"},
+	}
+	for _, tc := range cases {
+		got := workloadLabel(root, tc.path, 12345)
+		if got != tc.want {
+			t.Fatalf("workloadLabel(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+		if !panelRe.MatchString(got) {
+			t.Fatalf("workloadLabel(%q) = %q violates panel workload regex", tc.path, got)
+		}
+	}
+	for _, label := range []string{"user-1000:sessions", "session-user.scope", "systemd-run.scope", unknownCgroupLabel} {
+		if !ambiguousWorkload(label) {
+			t.Fatalf("expected %q to be treated as ambiguousWorkload", label)
+		}
+	}
+}
+
+func TestShouldWatchCgroupDirDeepHierarchy(t *testing.T) {
+	root := "/sys/fs/cgroup"
+	for _, rel := range []string{
+		"user.slice",
+		"user.slice/user-1000.slice",
+		"user.slice/user-1000.slice/user@1000.service",
+		"user.slice/user-1000.slice/user@1000.service/app.slice",
+		"machine.slice/libpod-parent.slice/nested.slice/inner.slice",
+	} {
+		if !shouldWatchCgroupDir(root, filepath.Join(root, filepath.FromSlash(rel))) {
+			t.Fatalf("expected %q to be watched", rel)
+		}
 	}
 }
