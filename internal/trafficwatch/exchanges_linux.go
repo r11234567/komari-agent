@@ -188,8 +188,17 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 			s.TCP = "partial"
 		}
 	}
-	if len(wanted) > 0 && time.Since(w.refreshed) >= 10*time.Second {
-		_ = w.refreshNames(time.Now(), wanted)
+	if len(wanted) > 0 {
+		now := time.Now()
+		overflow := w.drainObserved(now)
+		for id := range wanted {
+			if w.names[id] != "" {
+				delete(wanted, id)
+			}
+		}
+		if (len(wanted) > 0 || overflow) && now.Sub(w.refreshed) >= 10*time.Second {
+			_ = w.refreshNames(now, wanted)
+		}
 	}
 	if s.TCP != "unavailable" || s.Unix != "unavailable" {
 		s.System = &systemExchangeTotals{Incomplete: s.TCP != "healthy" || s.Unix != "healthy"}
@@ -199,6 +208,8 @@ func (w *workloadsCollector) readExchanges(at time.Time) exchangeSummary {
 		if a != b {
 			counts[exchangeKey{a, b, edge.kind}] += edge.n
 			s.System.add(a, b, edge.n)
+		} else if a == unknownCgroupLabel {
+			s.Other += edge.n
 		}
 		if w.names[edge.from] == "" || w.names[edge.to] == "" {
 			s.System.Incomplete = true

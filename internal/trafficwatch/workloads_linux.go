@@ -33,6 +33,8 @@ const cgroupRoot = "/sys/fs/cgroup"
 type workloadsCollector struct {
 	collection          *ebpf.Collection
 	links               []link.Link
+	root                string
+	watcher             *cgroupWatcher
 	names               map[uint64]string
 	seen                map[uint64]time.Time
 	programs            *programCollector
@@ -88,10 +90,21 @@ func openWorkloads(index int, offset int64, addresses []netip.Addr, compat bool)
 	if err != nil {
 		return nil, &collectorFailure{"workloads_load_failed", err}
 	}
-	w := &workloadsCollector{collection: col, compat: compat, config: workloadConfig{Offset: uint64(offset), NetNS: cookie, Index: uint32(index)}}
+	w := &workloadsCollector{
+		collection: col,
+		compat:     compat,
+		root:       cgroupRoot,
+		names:      make(map[uint64]string),
+		seen:       make(map[uint64]time.Time),
+		config:     workloadConfig{Offset: uint64(offset), NetNS: cookie, Index: uint32(index)},
+	}
 	if err := w.setAddresses(addresses); err != nil {
 		w.Close()
 		return nil, err
+	}
+	w.watcher, err = startCgroupWatcher(w.root)
+	if err != nil {
+		log.Printf("Optional cgroup lifecycle watcher unavailable: %v", err)
 	}
 	prefix := "workload_"
 	if compat {
@@ -206,6 +219,7 @@ func (w *workloadsCollector) setAddresses(addresses []netip.Addr) error {
 }
 
 func (w *workloadsCollector) Close() {
+	w.watcher.Close()
 	w.programs.Close()
 	w.tcpEdges.Close()
 	w.unixEdges.Close()
@@ -227,16 +241,94 @@ func (w *workloadsCollector) groupName(id uint64) string {
 	if id == 1 {
 		return "root-cgroup"
 	}
-	return fmt.Sprintf("cgroup-%d", id)
+	return unknownCgroupLabel
+}
+
+func (w *workloadsCollector) drainObserved(now time.Time) bool {
+	observed, overflow := w.watcher.drain()
+	if len(observed) == 0 {
+		return overflow
+	}
+	if w.names == nil {
+		w.names = make(map[uint64]string)
+	}
+	if w.seen == nil {
+		w.seen = make(map[uint64]time.Time)
+	}
+	for id, entry := range observed {
+		if entry.label == "" {
+			continue
+		}
+		if prev, ok := w.seen[id]; !ok || !entry.seen.Before(prev) {
+			w.names[id] = entry.label
+			w.seen[id] = entry.seen
+		}
+	}
+	w.pruneCachedNames(now, nil)
+	return overflow
+}
+
+func (w *workloadsCollector) pruneCachedNames(now time.Time, wanted map[uint64]bool) {
+	if len(w.names) <= maxCachedCgroups {
+		return
+	}
+	for id, stamp := range w.seen {
+		if !wanted[id] && now.Sub(stamp) >= cachedCgroupTTL {
+			delete(w.names, id)
+			delete(w.seen, id)
+		}
+	}
+	if len(w.names) <= maxCachedCgroups {
+		return
+	}
+	type candidate struct {
+		id     uint64
+		stamp  time.Time
+		wanted bool
+	}
+	ranked := make([]candidate, 0, len(w.names))
+	for id := range w.names {
+		ranked = append(ranked, candidate{id: id, stamp: w.seen[id], wanted: wanted[id]})
+	}
+	slices.SortFunc(ranked, func(a, b candidate) int {
+		if a.wanted != b.wanted {
+			if a.wanted {
+				return -1
+			}
+			return 1
+		}
+		if a.stamp.After(b.stamp) {
+			return -1
+		}
+		if a.stamp.Before(b.stamp) {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	for _, item := range ranked[maxCachedCgroups:] {
+		delete(w.names, item.id)
+		delete(w.seen, item.id)
+	}
 }
 
 func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool) error {
 	w.refreshed = now // Rate limit failed scans and misses as well as successful scans.
+	root := w.root
+	if root == "" {
+		root = cgroupRoot
+	}
+	_ = w.drainObserved(now)
 	names := make(map[uint64]string)
 	seen := make(map[uint64]time.Time)
-	err := filepath.WalkDir(cgroupRoot, func(path string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			if path != cgroupRoot && errors.Is(err, os.ErrNotExist) {
+			if path != root && errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
@@ -246,51 +338,61 @@ func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool)
 		}
 		var st syscall.Stat_t
 		if err := syscall.Stat(path, &st); err != nil {
-			if path != cgroupRoot && errors.Is(err, os.ErrNotExist) {
+			if path != root && errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
 		}
-		rel, _ := filepath.Rel(cgroupRoot, path)
-		parts := strings.Split(rel, string(filepath.Separator))
-		label := ""
-		for i, part := range parts {
-			if i > 0 && parts[i-1] == "docker" && containerID.MatchString(part) {
-				label = "docker-" + part + ".scope"
-				break
-			}
-			if strings.HasSuffix(part, ".service") || strings.HasSuffix(part, ".scope") || (label == "" && strings.HasSuffix(part, ".slice")) {
-				label = part
-			}
-		}
-		if path == cgroupRoot {
-			label = "root-cgroup"
-		}
-		if label == "" {
-			label = "cgroup-" + fmt.Sprint(st.Ino)
-			if leaf := filepath.Base(rel); leaf != "" && leaf != "." {
-				label += ":" + leaf
-			}
-		}
-		label = unsafeWorkloadName.ReplaceAllString(label, "_")
-		if label[0] == '_' || strings.ContainsRune(".@:-", rune(label[0])) {
-			label = "unit-" + label
-		}
-		if wanted[st.Ino] || len(names) < 4096-len(wanted) {
-			names[st.Ino] = label[:min(len(label), 96)]
+		label := workloadLabel(root, path, st.Ino)
+		if wanted[st.Ino] || len(names) < maxCachedCgroups-len(wanted) {
+			names[st.Ino] = label
 			seen[st.Ino] = now
 		}
 		return nil
 	})
 	if err == nil {
+		type retained struct {
+			id     uint64
+			stamp  time.Time
+			wanted bool
+		}
+		var extras []retained
 		for id, stamp := range w.seen {
-			if len(names) >= 4096 {
+			if _, ok := names[id]; ok {
+				continue
+			}
+			if w.names[id] == "" || now.Sub(stamp) >= cachedCgroupTTL {
+				continue
+			}
+			extras = append(extras, retained{id: id, stamp: stamp, wanted: wanted[id]})
+		}
+		slices.SortFunc(extras, func(a, b retained) int {
+			if a.wanted != b.wanted {
+				if a.wanted {
+					return -1
+				}
+				return 1
+			}
+			if a.stamp.After(b.stamp) {
+				return -1
+			}
+			if a.stamp.Before(b.stamp) {
+				return 1
+			}
+			if a.id < b.id {
+				return -1
+			}
+			if a.id > b.id {
+				return 1
+			}
+			return 0
+		})
+		for _, item := range extras {
+			if len(names) >= maxCachedCgroups {
 				break
 			}
-			if _, ok := names[id]; !ok && now.Sub(stamp) < 10*time.Minute {
-				names[id] = w.names[id]
-				seen[id] = stamp
-			}
+			names[item.id] = w.names[item.id]
+			seen[item.id] = item.stamp
 		}
 		w.names, w.seen = names, seen
 		if w.paths != nil {
@@ -302,6 +404,8 @@ func (w *workloadsCollector) refreshNames(now time.Time, wanted map[uint64]bool)
 
 func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, uint64) {
 	state := "healthy"
+	now := time.Now()
+	overflow := w.drainObserved(now)
 	current := uint64(stamp.UnixNano() / int64(captureSlice))
 	type bucket struct{ Stamp, Group uint64 }
 	var key bucket
@@ -325,8 +429,9 @@ func (w *workloadsCollector) read(stamp time.Time) (map[string]Traffic, string, 
 		wanted[key.Group] = true
 		missing = missing || w.names[key.Group] == ""
 	}
-	if elapsed := time.Since(w.refreshed); elapsed >= time.Minute || (missing && elapsed >= 10*time.Second) {
-		if w.refreshNames(time.Now(), wanted) != nil {
+	elapsed := now.Sub(w.refreshed)
+	if w.refreshed.IsZero() || elapsed >= time.Minute || ((missing || overflow) && elapsed >= 10*time.Second) {
+		if w.refreshNames(now, wanted) != nil {
 			state = "partial"
 		}
 	}
