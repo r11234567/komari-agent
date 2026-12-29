@@ -299,6 +299,51 @@ func TestCheckPanelUpgradePolicy(t *testing.T) {
 			t.Fatalf("expected explicit snapshot downgrade to proceed, got skip=%v err=%v", skip, err)
 		}
 	})
+
+	t.Run("compares stable build time against Snapshot timestamp", func(t *testing.T) {
+		builtAt := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		// Newer snapshot is allowed automatically without allowDowngrade.
+		skip, err := checkPanelUpgradePolicyWithBuildTime(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612290514",
+			Nonce:         "nonce-stable-to-newer-snap",
+			IssuedAt:      t2,
+		}, "1.3.0", builtAt, nil, false)
+		if err != nil || skip {
+			t.Fatalf("1.3.0 (built %s) -> Snapshot-2612290514 expected allowed, got skip=%v err=%v", builtAt, skip, err)
+		}
+		// Older snapshot is rejected unless allowDowngrade is set.
+		if _, err := checkPanelUpgradePolicyWithBuildTime(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612270514",
+			Nonce:         "nonce-stable-to-older-snap",
+			IssuedAt:      t2,
+		}, "1.3.0", builtAt, nil, false); err == nil {
+			t.Fatal("expected older snapshot to be rejected without allowDowngrade")
+		}
+		skip, err = checkPanelUpgradePolicyWithBuildTime(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612270514",
+			Nonce:         "nonce-stable-to-older-snap",
+			IssuedAt:      t2,
+		}, "1.3.0", builtAt, nil, true)
+		if err != nil || skip {
+			t.Fatalf("expected explicit downgrade to older snapshot to proceed, got skip=%v err=%v", skip, err)
+		}
+		// Zero build time cannot verify ordering and preserves conservative refusal.
+		if _, err := checkPanelUpgradePolicyWithBuildTime(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612290514",
+			Nonce:         "nonce-stable-unknown-build-time",
+			IssuedAt:      t2,
+		}, "1.3.0", time.Time{}, nil, false); err == nil {
+			t.Fatal("expected unknown build time stable -> Snapshot to be rejected without allowDowngrade")
+		}
+		skip, err = checkPanelUpgradePolicyWithBuildTime(PanelUpgradeIntent{
+			TargetVersion: "Snapshot-2612290514",
+			Nonce:         "nonce-stable-unknown-build-time",
+			IssuedAt:      t2,
+		}, "1.3.0", time.Time{}, nil, true)
+		if err != nil || skip {
+			t.Fatalf("expected allowDowngrade=true to override unknown build time, got skip=%v err=%v", skip, err)
+		}
+	})
 }
 
 func TestSignPanelUpgradeStatus(t *testing.T) {

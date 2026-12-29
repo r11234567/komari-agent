@@ -16,6 +16,10 @@ import (
 // privileged install, or infer executable authority from daemon-writable data.
 var ReleaseVersion string
 
+// ReleaseBuildTime is set by release and snapshot builds (RFC3339 UTC) so
+// komari-host can compare a SemVer release against newer Snapshot builds.
+var ReleaseBuildTime string
+
 func Run(args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: komari-host diagnose|migrate|migrate-pq|update|trust|apply|resume|restore|setup-rescue-ssh|setup-qga-audit|setup-plugin-sandbox|authorize-sandbox-egress|deny-sandbox-egress|authorize-plugin-job|install-media-unlock|sync-ipqa-export|sync-panel-upgrade|prepare-plugin|import-evidence")
